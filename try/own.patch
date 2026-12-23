@@ -823,6 +823,1214 @@ index c09f4e9..61a7a72 100644
  
  [target.'cfg(target_os = "macos")'.dependencies]
  core-foundation = { version = "=0.10.1", optional = true, default-features = false }
+diff --git a/crates/deskweave/src/daemon.rs b/crates/deskweave/src/daemon.rs
+index 7cf5e34..9d37404 100644
+--- a/crates/deskweave/src/daemon.rs
++++ b/crates/deskweave/src/daemon.rs
+@@ -306,6 +306,10 @@ fn icon_view(app: &AppState) -> Option<icon::View> {
+         let moving = moving.map(|(id, device, comes)| (id, name(&device), comes));
+         view.moving = moving.collect();
+     }
++    #[cfg(feature = "drag")]
++    {
++        (view.note, view.again) = crate::dropped::note(app);
++    }
+     Some(view)
+ }
+ 
+diff --git a/crates/deskweave/src/devices.rs b/crates/deskweave/src/devices.rs
+index 70b1f0f..d076738 100644
+--- a/crates/deskweave/src/devices.rs
++++ b/crates/deskweave/src/devices.rs
+@@ -62,6 +62,8 @@ pub enum FilesEvent {
+         device_id: String,
+         peer_ip: IpAddr,
+         packet: Packet,
++        /// When it came: before or after files were let go here.
++        at: Instant,
+     },
+     /// The device may not send us files any more, or not get any. Also when it is unpaired.
+     NotAllowed {
+@@ -69,6 +71,9 @@ pub enum FilesEvent {
+         feature: &'static str,
+     },
+     Renamed,
++    /// It lets files go here, and sends them next.
++    #[cfg(feature = "drag")]
++    Dropped(String),
+ }
+ 
+ pub enum KvmEvent {
+@@ -92,6 +97,8 @@ pub enum KvmEvent {
+     IncomingPacket {
+         device_id: String,
+         packet: Packet,
++        /// When it came. Files that come right after it may be handled earlier.
++        at: Instant,
+     },
+ }
+ 
+@@ -897,6 +904,7 @@ impl Registry {
+                         device_id: device_id.to_owned(),
+                         peer_ip,
+                         packet: pkt,
++                        at: Instant::now(),
+                     });
+                 } else {
+                     debug!("files: ignoring a packet from {device_id}, files are off");
+@@ -909,10 +917,18 @@ impl Registry {
+                     .on_packet(device_id, peer_ip, peer_cert_der, is_phone, pkt);
+             }
+             other if other.starts_with(packet::KVM_PREFIX) => {
++                #[cfg(feature = "drag")]
++                if other == packet::TYPE_KVM_PING
++                    && pkt.body_i64("files") > Some(0)
++                    && let Some(tx) = &self.files_tx
++                {
++                    let _ = tx.send(FilesEvent::Dropped(device_id.to_owned()));
++                }
+                 if let Some(ref tx) = self.kvm_tx {
+                     let _ = tx.send(KvmEvent::IncomingPacket {
+                         device_id: device_id.to_owned(),
+                         packet: pkt,
++                        at: Instant::now(),
+                     });
+                 }
+             }
+diff --git a/crates/deskweave/src/dropped.rs b/crates/deskweave/src/dropped.rs
+new file mode 100644
+index 0000000..aa600ea
+--- /dev/null
++++ b/crates/deskweave/src/dropped.rs
+@@ -0,0 +1,296 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++//! The pop-up about files that are dragged over the edge: that they are coming, where they are, or why they
++//! are not. It is made anew from what `kvm` and `files` know whenever the icon looks.
++
++use std::path::{Path, PathBuf};
++use std::rc::Rc;
++use std::time::{Duration, Instant};
++
++use crate::app::AppState;
++use crate::changes;
++use crate::features::{self, Reason};
++use crate::files::{Dropped, Progress};
++use crate::icon::{Note, Stage};
++use crate::kvm::news::Coming;
++use crate::packet::is_harmful;
++
++/// After the button was let go: what is here in this time needs no word in between. GNOME shows each
++/// change like something new.
++const AT_ONCE: Duration = Duration::from_secs(1);
++
++/// What there is to say now, and when to look again if nothing else happens.
++pub fn note(app: &AppState) -> (Option<Note>, Option<Instant>) {
++    let (Ok(kvm), Ok(files)) = (&app.kvm, &app.files) else {
++        return (None, None);
++    };
++    let mut news = kvm.news.borrow_mut();
++    let news = &mut *news;
++    let number = news.number;
++    let Some(coming) = &mut news.coming else {
++        return (None, None);
++    };
++    let registry = app.link_ctx.registry.borrow();
++    let device = &coming.device;
++    if !registry.allows(device, features::FILES_RECEIVE) {
++        return (None, None);
++    }
++    let dropped = coming.let_go.map(|at| (at, files.dropped(device, at)));
++    let progress = dropped.as_ref().map(|(at, dropped)| {
++        let dropped = dropped.as_ref();
++        (*at, dropped.map(|d| d.progress).map_err(|until| *until))
++    });
++    let (stage, again) = stage(progress, Instant::now());
++    let dropped = dropped.and_then(|(_, dropped)| dropped.ok());
++    let from = registry.shown_name(device).unwrap_or("?");
++    let note = match (stage, &coming.folder, dropped) {
++        (Some(Stage::End), _, Some(dropped)) => Some(ended(number, from, dropped)),
++        (Some(stage), Some(folder), _) => Some(under_way(number, stage, from, coming, folder)),
++        (Some(_), None, _) => {
++            if !std::mem::replace(&mut news.asks, true) {
++                let (files, news) = (Rc::clone(files), Rc::clone(&kvm.news));
++                let changes = registry.changes.clone();
++                tokio::task::spawn_local(async move {
++                    let folder = files.receive_folder().await;
++                    let mut news = news.borrow_mut();
++                    news.asks = false;
++                    // Maybe others by now, but they go to the same folder.
++                    if let Some(coming) = &mut news.coming {
++                        coming.folder = Some(name_of(folder.as_deref()));
++                        changes.mark(changes::KVM);
++                    }
++                });
++            }
++            None
++        }
++        (None, ..) => None,
++    };
++    (note, again)
++}
++
++/// `None`: nothing comes any more, or it was stopped here.
++///
++/// `let_go`: when they were let go, and what `Files::dropped` says to that.
++fn stage(
++    let_go: Option<(Instant, Result<Progress, Option<Instant>>)>,
++    now: Instant,
++) -> (Option<Stage>, Option<Instant>) {
++    let Some((let_go, progress)) = let_go else {
++        return (Some(Stage::Held), None);
++    };
++    let until = match progress {
++        Ok(Progress::Done | Progress::Failed) => return (Some(Stage::End), None),
++        Ok(Progress::Cancelled) => return (None, None),
++        Ok(Progress::Waiting | Progress::Running) => None,
++        Err(until) => until,
++    };
++    if now < let_go + AT_ONCE {
++        (Some(Stage::Held), Some(let_go + AT_ONCE))
++    } else if until.is_none_or(|until| now < until) {
++        (Some(Stage::OnTheWay), until)
++    } else {
++        (None, None)
++    }
++}
++
++fn under_way(number: u64, stage: Stage, from: &str, coming: &Coming, folder: &str) -> Note {
++    let them = if coming.files == 1 { "it" } else { "them" };
++    Note {
++        number,
++        stage,
++        title: format!("{} from {from}", count(coming.files, 0)),
++        body: match stage {
++            Stage::Held => format!("Let go to put {them} into {folder}."),
++            _ => format!("On the way to {folder}."),
++        },
++        files: Vec::new(),
++    }
++}
++
++fn ended(number: u64, from: &str, dropped: Dropped) -> Note {
++    let (files, done) = (dropped.files, dropped.done);
++    let all = count(files, dropped.folders);
++    if done >= files && dropped.error.is_none() {
++        let folder = dropped.paths.last().and_then(|path| path.parent());
++        let are = if files == 1 { "is" } else { "are" };
++        let title = format!("{all} {are} in {}", name_of(folder));
++        return end(number, title, format!("From {from}."), dropped.paths);
++    }
++    // After a file that fails, the others go on in a transfer of their own: nobody knows yet how many come.
++    let title = match files {
++        1 => format!("{all} did not arrive"),
++        _ => format!("Not all of the {all} arrived"),
++    };
++    let why = why(dropped.error.as_ref());
++    end(number, title, format!("From {from}. {why}"), dropped.paths)
++}
++
++fn end(number: u64, title: String, body: String, files: Vec<PathBuf>) -> Note {
++    Note {
++        number,
++        stage: Stage::End,
++        title,
++        body,
++        files,
++    }
++}
++
++fn count(files: u64, folders: u64) -> String {
++    match (files, folders) {
++        (1, 0) => "1 file".to_owned(),
++        (1, _) => "1 folder".to_owned(),
++        (n, 0) => format!("{n} files"),
++        (n, folders) if n == folders => format!("{n} folders"),
++        (n, _) => format!("{n} files and folders"),
++    }
++}
++
++/// For people. The window has more words for the same.
++fn why(error: Option<&Reason>) -> String {
++    let Some(error) = error else {
++        return "The rest did not come.".to_owned();
++    };
++    let text = match error.why {
++        Some("disk_full") => "The disk here is full.",
++        Some("cannot_write") => "Nothing can be saved in the folder for received files.",
++        Some("folder_too_big") => "The folder is too big.",
++        Some("no_answer") => "They could not be fetched. A firewall there may block it.",
++        Some("broken_off" | "timeout") => "The connection broke off, or it was stopped there.",
++        Some("left_out") => "They were too many at once.",
++        // Its own text is for the log, and for the window.
++        _ => "Something went wrong on the way.",
++    };
++    text.to_owned()
++}
++
++/// Some desktops read markup in a pop-up.
++fn harmless(text: &str) -> String {
++    let good = text
++        .chars()
++        .filter(|&c| !is_harmful(c) && !['<', '>'].contains(&c));
++    good.take(200).collect()
++}
++
++/// The last part of the path, as a file manager shows it.
++fn name_of(folder: Option<&Path>) -> String {
++    let name = folder.and_then(Path::file_name);
++    let name = name.map(|name| harmless(&name.to_string_lossy()));
++    let name = name.filter(|name| !name.trim().is_empty());
++    name.unwrap_or_else(|| "the folder for received files".to_owned())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn dropped(files: u64, done: u64, progress: Progress) -> Dropped {
++        let path = |n: u64| PathBuf::from(format!("/home/me/Down loads/{n}"));
++        Dropped {
++            progress,
++            error: None,
++            files,
++            done,
++            paths: (0..done).map(path).collect(),
++            folders: 0,
++        }
++    }
++
++    #[test]
++    fn no_word_stays_when_nothing_comes() {
++        use Stage::{End, Held, OnTheWay};
++        let begin = Instant::now();
++        let at = |ms| begin + Duration::from_millis(ms);
++        let state = |let_go: Option<Result<Progress, Option<u64>>>, ms| {
++            let let_go = let_go.map(|progress| (begin, progress.map_err(|until| until.map(at))));
++            let (stage, again) = stage(let_go, at(ms));
++            // Each time to look again is still to come, or the icon would never rest.
++            assert!(again.is_none_or(|again| again > at(ms)), "{ms}");
++            (stage, again.map(|at| (at - begin).as_millis()))
++        };
++        // Somebody can hold the button for long.
++        assert_eq!(state(None, 100_000), (Some(Held), None));
++        let nothing = Some(Err(Some(10_000)));
++        assert_eq!(state(nothing, 0), (Some(Held), Some(1000)));
++        assert_eq!(state(nothing, 1000), (Some(OnTheWay), Some(10_000)));
++        assert_eq!(state(nothing, 9999), (Some(OnTheWay), Some(10_000)));
++        assert_eq!(state(nothing, 10_000), (None, None));
++        // They are here, or behind something else.
++        for waits in [Ok(Progress::Waiting), Ok(Progress::Running), Err(None)] {
++            assert_eq!(state(Some(waits), 999), (Some(Held), Some(1000)));
++            assert_eq!(state(Some(waits), 100_000), (Some(OnTheWay), None));
++        }
++        for progress in [Progress::Done, Progress::Failed] {
++            assert_eq!(state(Some(Ok(progress)), 5), (Some(End), None));
++        }
++        assert_eq!(state(Some(Ok(Progress::Cancelled)), 5), (None, None));
++    }
++
++    #[test]
++    fn the_words_are_right_for_one_and_for_many() {
++        let coming = |files| Coming {
++            device: String::new(),
++            files,
++            let_go: None,
++            folder: None,
++        };
++        let say = |files, stage| {
++            let note = under_way(1, stage, "Studio", &coming(files), "Bilder");
++            (note.title, note.body)
++        };
++        let pair = |title: &str, body: &str| (title.to_owned(), body.to_owned());
++        let one = pair("1 file from Studio", "Let go to put it into Bilder.");
++        assert_eq!(say(1, Stage::Held), one);
++        let many = pair("3 files from Studio", "Let go to put them into Bilder.");
++        assert_eq!(say(3, Stage::Held), many);
++        let way = pair("3 files from Studio", "On the way to Bilder.");
++        assert_eq!(say(3, Stage::OnTheWay), way);
++
++        let say = |dropped: &Dropped| {
++            let note = ended(1, "Studio", dropped.clone());
++            (note.title, note.body)
++        };
++        let done = Progress::Done;
++        let mut one = dropped(1, 1, done);
++        assert_eq!(say(&one), pair("1 file is in Down loads", "From Studio."));
++        one.folders = 1;
++        assert_eq!(say(&one), pair("1 folder is in Down loads", "From Studio."));
++        let three = pair("3 files are in Down loads", "From Studio.");
++        let mut all = dropped(3, 3, done);
++        assert_eq!(say(&all), three);
++        all.folders = 2;
++        let mixed = pair("3 files and folders are in Down loads", "From Studio.");
++        assert_eq!(say(&all), mixed);
++        all.folders = 3;
++        assert_eq!(
++            say(&all),
++            pair("3 folders are in Down loads", "From Studio.")
++        );
++        let mut some = dropped(3, 2, done);
++        let rest = "From Studio. The rest did not come.";
++        assert_eq!(say(&some), pair("Not all of the 3 files arrived", rest));
++        some.error = Some(Reason::new("disk_full", "not enough free disk space"));
++        let full = "From Studio. The disk here is full.";
++        for done in [0, 2, 3] {
++            some.done = done;
++            assert_eq!(say(&some), pair("Not all of the 3 files arrived", full));
++        }
++        (some.files, some.done) = (1, 0);
++        assert_eq!(say(&some), pair("1 file did not arrive", full));
++        some.error = Some("os error 5".into());
++        let strange = "From Studio. Something went wrong on the way.";
++        assert_eq!(say(&some), pair("1 file did not arrive", strange));
++    }
++
++    #[test]
++    fn names_do_no_harm() {
++        let name = |path: &str| name_of(Some(Path::new(path)));
++        assert_eq!(
++            name("/home/me/T\u{e9}l\u{e9}chargements"),
++            "T\u{e9}l\u{e9}chargements"
++        );
++        assert_eq!(name("/a/R&D <b>\u{202e}x"), "R&D bx");
++        for none in ["/", "/a/\u{202e}", ""] {
++            assert_eq!(name(none), "the folder for received files", "{none:?}");
++        }
++    }
++}
+diff --git a/crates/deskweave/src/files/mod.rs b/crates/deskweave/src/files/mod.rs
+index 0d62351..b34b88e 100644
+--- a/crates/deskweave/src/files/mod.rs
++++ b/crates/deskweave/src/files/mod.rs
+@@ -62,6 +62,9 @@ const BATCH_GAP: Duration = Duration::from_secs(10);
+ const FOLDER_WAIT: Duration = Duration::from_secs(5 * 60);
+ /// While a device works on a folder, it says so this many times in that time: every 10 s.
+ const BUSY_PER_WAIT: u32 = 30;
++/// So long after files were let go here, they can still begin to come. What comes later is something else.
++#[cfg(all(target_os = "linux", feature = "icon", feature = "drag"))]
++pub const DROP_WAIT: Duration = Duration::from_secs(10);
+ /// How long turning off, or the end of the program, waits for the disk.
+ const OFF_WAIT: Duration = Duration::from_secs(2);
+ const EXIT_WAIT: Duration = Duration::from_secs(1);
+@@ -115,8 +118,8 @@ struct Device {
+     _worker: Task<()>,
+ }
+ 
+-#[derive(Clone, Copy, PartialEq, Eq)]
+-enum Progress {
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Progress {
+     Waiting,
+     Running,
+     Done,
+@@ -151,6 +154,25 @@ struct Received {
+     bytes: u64,
+     /// The sender did not know the size, so nobody can say whether the file is complete.
+     size_unknown: bool,
++    #[cfg_attr(
++        not(all(target_os = "linux", feature = "icon", feature = "drag")),
++        expect(dead_code)
++    )]
++    is_folder: bool,
++}
++
++/// What became of files that were dragged over the edge.
++#[cfg(all(target_os = "linux", feature = "icon", feature = "drag"))]
++#[cfg_attr(test, derive(Clone))]
++pub struct Dropped {
++    pub progress: Progress,
++    pub error: Option<Reason>,
++    /// How many the sender has said, and how many are here.
++    pub files: u64,
++    pub done: u64,
++    /// Those that are here, or the last ones of many, and how many of them are folders.
++    pub paths: Vec<PathBuf>,
++    pub folders: u64,
+ }
+ 
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -178,7 +200,7 @@ struct Batch {
+     folders: Vec<u64>,
+     /// All of a folder is on the way, and the other side still saves it.
+     is_saving: bool,
+-    /// When the last file ended, or the batch began.
++    /// When the last file ended, or the batch itself, or when it began.
+     last_end: Instant,
+ }
+ 
+@@ -208,6 +230,8 @@ struct Transfer {
+     direction: Direction,
+     /// Unix time in ms.
+     at: i64,
++    /// The same moment, for a clock that nobody sets. What is left of a job that failed has that of the job.
++    begin: Instant,
+     progress: Progress,
+     error: Option<Reason>,
+     what: What,
+@@ -241,6 +265,7 @@ impl State {
+             device: device.to_owned(),
+             direction,
+             at: packet::now_millis(),
++            begin: Instant::now(),
+             progress,
+             error: None,
+             what,
+@@ -291,6 +316,7 @@ impl State {
+             if let What::Files(batch) = &mut t.what {
+                 batch.name = None;
+                 batch.waiting = 0;
++                batch.last_end = Instant::now();
+                 (batch.folders, batch.is_saving) = (Vec::new(), false);
+             }
+             // The last one that ended is the last one that is forgotten.
+@@ -322,6 +348,20 @@ impl State {
+         }
+     }
+ 
++    /// The device lets files go here. A job that stopped between two files would take them in, until its time
++    /// is over. One that goes on is idle between two files, too, but not for long. `end_overdue` ends none that
++    /// has a file.
++    #[cfg(feature = "drag")]
++    fn end_stopped(&mut self, device: &str, gap: Duration) {
++        if let Some((_, batch)) = self.open_batch(device)
++            && batch.last_end.elapsed() > Duration::from_secs(1)
++            && let Some(over) = batch.last_end.checked_sub(gap)
++        {
++            batch.last_end = over;
++            self.end_overdue(gap);
++        }
++    }
++
+     /// Ends everything that a device sends us now, or we it.
+     fn end_device(
+         &mut self,
+@@ -341,6 +381,41 @@ impl State {
+         }
+     }
+ 
++    /// See [`Files::dropped`].
++    #[cfg(all(target_os = "linux", feature = "icon", feature = "drag"))]
++    fn dropped(&self, device: &str, let_go: Instant) -> Result<Dropped, Option<Instant>> {
++        // The device sends one job after the other: the time runs only while no other one goes on.
++        let mut until = Some(let_go + DROP_WAIT);
++        let mut first: Option<(&Transfer, &Batch)> = None;
++        for t in &self.transfers {
++            let What::Files(batch) = &t.what else {
++                continue;
++            };
++            if t.direction != In || t.device != device {
++                continue;
++            }
++            if t.begin < let_go {
++                until = match t.progress.is_active() {
++                    true => None,
++                    false => until.map(|until| until.max(batch.last_end + DROP_WAIT)),
++                };
++            } else if first.is_none_or(|(first, _)| t.id < first.id) {
++                // Those that have ended are behind the others.
++                first = Some((t, batch));
++            }
++        }
++        let in_time = |(t, _): &(&Transfer, _)| until.is_none_or(|until| t.begin < until);
++        let (t, batch) = first.filter(in_time).ok_or(until)?;
++        Ok(Dropped {
++            progress: t.progress,
++            error: t.error.clone(),
++            files: batch.files,
++            done: batch.files_done,
++            paths: batch.received.iter().map(|r| r.path.clone()).collect(),
++            folders: batch.received.iter().map(|r| u64::from(r.is_folder)).sum(),
++        })
++    }
++
+     /// One file of a batch has ended.
+     fn file_ended(&mut self, id: u64, result: Result<Received, Reason>) {
+         let Some(batch) = self.batch(id) else {
+@@ -363,13 +438,17 @@ impl State {
+                 // Its files that already wait go on in a batch of their own.
+                 let missing = (batch.files - batch.files_done).saturating_sub(1);
+                 let waiting = batch.waiting;
+-                let device = self.transfers.iter().find(|t| t.id == id);
+-                let device = device.map(|t| t.device.clone()).unwrap_or_default();
++                let failed = self.transfers.iter().find(|t| t.id == id);
++                let device = failed.map(|t| t.device.clone()).unwrap_or_default();
++                let begin = failed.map_or_else(Instant::now, |t| t.begin);
+                 self.end(id, Progress::Failed, Some(error));
+                 if waiting > 0 {
+                     let mut rest = new_batch(missing, None);
+                     rest.waiting = waiting;
+                     let rest = self.add(&device, In, Progress::Waiting, What::Files(rest));
++                    if let Some(t) = self.transfers.back_mut() {
++                        t.begin = begin;
++                    }
+                     let entries = self.devices.get_mut(&device);
+                     for entry in entries.into_iter().flat_map(|d| &mut d.waiting) {
+                         if entry.transfer == id {
+@@ -592,6 +671,7 @@ impl Files {
+                 device_id,
+                 peer_ip,
+                 packet,
++                at,
+             } => {
+                 let body = &packet.body;
+                 if packet.packet_type == packet::TYPE_SHARE_UPDATE {
+@@ -601,7 +681,7 @@ impl Files {
+                     || packet.payload_transfer_info.is_some()
+                     || body.contains_key("filename")
+                 {
+-                    self.add_file(&device_id, peer_ip, &packet);
++                    self.add_file(&device_id, peer_ip, &packet, at);
+                 } else if let Some(text) = packet.body_str("text") {
+                     self.add_text(&device_id, text);
+                 } else if let Some(url) = packet.body_str("url") {
+@@ -620,6 +700,11 @@ impl Files {
+                 self.update_menus();
+             }
+             FilesEvent::Renamed => self.update_menus(),
++            #[cfg(feature = "drag")]
++            FilesEvent::Dropped(device_id) => {
++                let mut state = self.state.borrow_mut();
++                state.end_stopped(&device_id, self.batch_gap);
++            }
+         }
+     }
+ 
+@@ -679,7 +764,7 @@ impl Files {
+         }
+     }
+ 
+-    fn add_file(self: &Rc<Self>, device: &str, peer_ip: IpAddr, packet: &Packet) {
++    fn add_file(self: &Rc<Self>, device: &str, peer_ip: IpAddr, packet: &Packet, at: Instant) {
+         let Some(guard) = self.guard(In) else {
+             return;
+         };
+@@ -703,7 +788,11 @@ impl Files {
+                 let files = number_of_files(packet);
+                 let bytes = total_bytes(packet).or(size.filter(|_| files == 1));
+                 let batch = What::Files(new_batch(files, bytes));
+-                state.add(device, In, Progress::Waiting, batch)
++                let id = state.add(device, In, Progress::Waiting, batch);
++                if let Some(t) = state.transfers.back_mut() {
++                    t.begin = at;
++                }
++                id
+             }
+         };
+         if let Some(batch) = state.batch(transfer) {
+@@ -813,6 +902,7 @@ impl Files {
+                 path: path?,
+                 bytes: 0,
+                 size_unknown: false,
++                is_folder: false,
+             });
+         }
+ 
+@@ -869,6 +959,7 @@ impl Files {
+             path,
+             bytes,
+             size_unknown: entry.size.is_none() && !is_folder,
++            is_folder,
+         })
+     }
+ 
+@@ -978,6 +1069,23 @@ impl Files {
+         active.map(about).collect()
+     }
+ 
++    /// The files that were let go here at `let_go`: what this device began to send first after that.
++    /// `Err`: nothing yet, and until when it can still come. `None`: that is open, because the device still sends
++    /// something else.
++    #[cfg(all(target_os = "linux", feature = "icon", feature = "drag"))]
++    pub fn dropped(&self, device: &str, let_go: Instant) -> Result<Dropped, Option<Instant>> {
++        let mut state = self.state.borrow_mut();
++        state.end_overdue(self.batch_gap);
++        state.dropped(device, let_go)
++    }
++
++    /// Where received files go now. It asks the disk.
++    #[cfg(all(target_os = "linux", feature = "icon", feature = "drag"))]
++    pub async fn receive_folder(&self) -> Option<PathBuf> {
++        let chosen = self.folder.borrow().clone();
++        disk::run(None, move || disk::folder(&chosen)).await.ok()
++    }
++
+     /// The newest received text, if it is still in the list.
+     pub fn text(&self) -> Option<String> {
+         let state = self.state.borrow();
+@@ -1137,6 +1245,122 @@ mod tests {
+         assert_eq!((total(5), total(-1)), (Some(5), None));
+     }
+ 
++    #[test]
++    #[cfg(all(target_os = "linux", feature = "icon", feature = "drag"))]
++    fn only_the_first_files_after_the_button_was_let_go_are_the_drop() {
++        /// The device, the direction, when it began and ended, in seconds after that, and its number of files.
++        type Job = (&'static str, Direction, i64, Option<i64>, u64);
++        let let_go = Instant::now() + Duration::from_secs(100);
++        let begin = let_go - Duration::from_secs(10);
++        let at = |s: i64| begin + Duration::from_secs((10 + s).unsigned_abs());
++        // The number of files of the drop, or until when it can still come.
++        let drop = |jobs: &[Job]| {
++            let mut state = State::default();
++            for &(device, direction, .., files) in jobs {
++                let batch = What::Files(new_batch(files, None));
++                state.add(device, direction, Progress::Waiting, batch);
++            }
++            for (id, &(_, _, began, ended, _)) in (1..).zip(jobs) {
++                if ended.is_some() {
++                    state.end(id, Progress::Done, None);
++                }
++                let job = state.transfers.iter_mut().find(|t| t.id == id);
++                let job = job.expect("it is there");
++                job.begin = at(began);
++                if let (What::Files(batch), Some(ended)) = (&mut job.what, ended) {
++                    batch.last_end = at(ended);
++                }
++            }
++            state.add("a", In, Progress::Done, What::Link(String::new()));
++            let dropped = state.dropped("a", let_go);
++            dropped
++                .map(|dropped| dropped.files)
++                .map_err(|until| until.map(|until| until.duration_since(let_go).as_secs()))
++        };
++        let nothing_yet = Err(Some(10));
++        assert_eq!(drop(&[]), nothing_yet);
++        assert_eq!(drop(&[("a", In, 0, None, 3)]), Ok(3));
++        assert_eq!(drop(&[("a", In, 9, Some(11), 3)]), Ok(3));
++        // Too late, from another device, to it, or older.
++        assert_eq!(drop(&[("a", In, 10, None, 3)]), nothing_yet);
++        assert_eq!(drop(&[("b", In, 1, None, 3)]), nothing_yet);
++        assert_eq!(drop(&[("a", Out, 1, None, 3)]), nothing_yet);
++        assert_eq!(drop(&[("a", In, -9, Some(-5), 3)]), nothing_yet);
++        // The first one, also when the second has not ended.
++        let first = ("a", In, 1, Some(2), 3);
++        assert_eq!(drop(&[first, ("a", In, 2, None, 4)]), Ok(3));
++        // Behind something else the time begins when that has ended.
++        let large = ("a", In, -9, Some(60), 1);
++        assert_eq!(drop(&[("a", In, -9, None, 1)]), Err(None));
++        assert_eq!(drop(&[large]), Err(Some(70)));
++        assert_eq!(drop(&[large, ("a", In, 69, None, 3)]), Ok(3));
++        assert_eq!(drop(&[large, ("a", In, 70, None, 3)]), Err(Some(70)));
++        // Two behind it.
++        let second = ("a", In, -8, None, 2);
++        assert_eq!(drop(&[large, second]), Err(None));
++        // What goes on from another device, or to it, does not count.
++        for other in [("b", In, -9, None, 1), ("a", Out, -9, None, 1)] {
++            assert_eq!(drop(&[other]), nothing_yet);
++        }
++        // What is left of an older job, whose first file fails now, is no drop.
++        let let_go = Instant::now();
++        let mut state = State::default();
++        let mut older = new_batch(3, None);
++        older.waiting = 1;
++        let id = state.add("a", In, Progress::Running, What::Files(older));
++        state.transfers[0].begin -= Duration::from_secs(1);
++        state.file_ended(id, Err("a test".into()));
++        assert_eq!(state.transfers.len(), 2);
++        assert_eq!(state.dropped("a", let_go).err(), Some(None));
++        // It ends long after its last file did, and only then the time begins.
++        for t in &mut state.transfers {
++            if let What::Files(batch) = &mut t.what {
++                batch.last_end -= Duration::from_secs(1);
++            }
++        }
++        state.end(id + 1, Progress::Done, None);
++        let until = state.dropped("a", let_go).err().flatten();
++        assert!(until > Some(let_go + DROP_WAIT));
++    }
++
++    #[test]
++    #[cfg(all(target_os = "linux", feature = "icon", feature = "drag"))]
++    fn a_drop_ends_only_a_job_that_has_stopped() {
++        let received = || Received {
++            path: PathBuf::new(),
++            bytes: 0,
++            size_unknown: false,
++            is_folder: false,
++        };
++        // Idle for so many seconds, and how many files wait. Three of five are here.
++        for (idle, waiting, goes_on) in [(0, 0, true), (5, 1, true), (5, 0, false)] {
++            let mut state = State::default();
++            let batch = What::Files(new_batch(5, None));
++            let id = state.add("a", In, Progress::Running, batch);
++            for _ in 0..3 {
++                state.file_ended(id, Ok(received()));
++            }
++            let batch = state.batch(id).expect("a batch");
++            batch.waiting = waiting;
++            batch.last_end -= Duration::from_secs(idle);
++            let let_go = Instant::now();
++            state.end_stopped("a", BATCH_GAP);
++            let open = state.open_batch("a").map(|(id, _)| id);
++            assert_eq!(open, goes_on.then_some(id), "{idle} {waiting}");
++            if goes_on {
++                // The last two, and then the one that was dropped.
++                for _ in 0..2 {
++                    state.file_ended(id, Ok(received()));
++                }
++                assert!(state.open_batch("a").is_none());
++            }
++            let batch = What::Files(new_batch(1, None));
++            state.add("a", In, Progress::Waiting, batch);
++            let dropped = state.dropped("a", let_go).ok();
++            assert_eq!(dropped.map(|dropped| dropped.files), Some(1));
++        }
++    }
++
+     #[test]
+     #[cfg(feature = "drag")]
+     fn a_look_whether_it_can_be_read_waits_for_nobody() {
+diff --git a/crates/deskweave/src/icon.rs b/crates/deskweave/src/icon.rs
+index f6afd3a..2a6296b 100644
+--- a/crates/deskweave/src/icon.rs
++++ b/crates/deskweave/src/icon.rs
+@@ -2,12 +2,13 @@
+ // Derived from TwinDesk (GPL-3.0-only) @ 1004343: shared/traymenu.js
+ 
+ //! The icon in the Linux panel (`org.kde.StatusNotifierItem`) and its menu
+-//! (`com.canonical.dbusmenu`), on a D-Bus connection of their own. Over the same one goes the pop-up
+-//! when somebody wants to connect.
++//! (`com.canonical.dbusmenu`), on a D-Bus connection of their own. Over the same one go two pop-ups:
++//! when somebody wants to connect, and about files that are dragged over the edge.
+ 
+ use deskweave_core::name;
+ use std::collections::HashMap;
+ use std::num::NonZeroU32;
++use std::path::{Path, PathBuf};
+ use std::time::{Duration, Instant};
+ 
+ use log::info;
+@@ -32,6 +33,8 @@ const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+ const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+ const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
+ const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
++const FILE_MANAGER: &str = "org.freedesktop.FileManager1";
++const FILE_MANAGER_PATH: &str = "/org/freedesktop/FileManager1";
+ const RULES: [&str; 3] = [
+     "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',\
+      arg0='org.kde.StatusNotifierWatcher'",
+@@ -49,7 +52,7 @@ const AGAIN: Duration = Duration::from_secs(30);
+ pub const TIME_TO_LEAVE: Duration = Duration::from_millis(1500);
+ /// What a panel sends is far smaller. A larger one would need a hundred times its size to read.
+ const MAX_BODY: u32 = 16 * 1024;
+-/// So that nobody in the network can fill the screen.
++/// So that nobody in the network can fill the screen. For each of the two kinds.
+ const BETWEEN_POP_UPS: Duration = Duration::from_secs(10);
+ 
+ /// What there is to see.
+@@ -66,6 +69,33 @@ pub struct View {
+     pub window: bool,
+     /// Those who want to connect now.
+     pub requests: Vec<Request>,
++    /// About dragged files.
++    pub note: Option<Note>,
++    /// When there will be something else to see, if nothing changes before.
++    pub again: Option<Instant>,
++}
++
++/// What a pop-up says about dragged files.
++pub struct Note {
++    /// Another drag has a higher one.
++    pub number: u64,
++    pub stage: Stage,
++    pub title: String,
++    pub body: String,
++    /// What "Show in folder" shows.
++    pub files: Vec<PathBuf>,
++}
++
++/// A pop-up goes only on from one to the next, so each drag changes it twice at most.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
++pub enum Stage {
++    /// The button is still held.
++    #[default]
++    Held,
++    #[cfg_attr(not(feature = "drag"), expect(dead_code))]
++    OnTheWay,
++    /// It stays until the user closes it. All others go when there is nothing more to say.
++    End,
+ }
+ 
+ pub struct Request {
+@@ -282,6 +312,9 @@ async fn show(
+     let mut changed = changes.subscribe();
+     // Before anything is read: else a panel that comes now gets an empty menu.
+     let Some(first) = view() else { return Ok(()) };
++    // How a drag ended before this connection may have been told long ago.
++    let ended = first.note.as_ref().filter(|n| n.stage == Stage::End);
++    icon.said = ended.map_or_else(Default::default, |n| (n.number, n.stage));
+     icon.update(first);
+     icon.register();
+     icon.send(to_bus("NameHasOwner", &WATCHER));
+@@ -292,11 +325,17 @@ async fn show(
+         }
+         icon.wishes.drain(..).for_each(press);
+         icon.has_panel.into_iter().for_each(shown);
++        let again = icon.view.again;
+         let look = async {
+             tokio::time::sleep_until(next_look.into()).await;
+-            let _ = changed.changed().await;
++            let change = changed.changed();
++            match again {
++                Some(at) => _ = tokio::time::timeout_at(at.into(), change).await,
++                None => _ = change.await,
++            }
+         };
+-        let turn = icon.next_pop_up();
++        let turn = [icon.next_request(), icon.next_note()];
++        let turn = turn.into_iter().flatten().min();
+         tokio::select! {
+             message = dbus::next(&mut stream) => icon.read(&message?),
+             () = look => {
+@@ -305,17 +344,19 @@ async fn show(
+                 next_look = Instant::now() + PAUSE;
+             }
+             () = tokio::time::sleep_until(turn.unwrap_or_else(Instant::now).into()),
+-                if turn.is_some() => icon.show_pop_up(),
++                if turn.is_some() => icon.show_pop_ups(),
+         }
+     }
+     // A pop-up would stay with a button that does nothing.
+-    icon.close_pop_up();
++    for kind in [REQUEST, FILES] {
++        icon.close_pop_up(kind);
++    }
+     let leave = async {
+         loop {
+             for message in std::mem::take(&mut icon.out) {
+                 dbus::send(&stream, &message).await?;
+             }
+-            if icon.pop_up.is_none() {
++            if icon.pop_ups.iter().all(Option::is_none) {
+                 return Ok(());
+             }
+             icon.read(&dbus::next(&mut stream).await?);
+@@ -339,16 +380,24 @@ struct Icon {
+     items: Vec<Item>,
+     /// Of the menu.
+     revision: u32,
+-    pop_up: Option<PopUp>,
++    /// One [`REQUEST`] and one about [`FILES`].
++    pop_ups: [Option<PopUp>; 2],
++    /// The request that has the pop-up.
++    asks: (String, String),
+     /// The requests that had their pop-up.
+     told: Vec<(String, String)>,
+-    last_pop_up: Option<Instant>,
++    /// What the pop-up about files said last, and of which drag.
++    said: (u64, Stage),
++    /// When the last ones came, not counting their changes.
++    last: [Option<Instant>; 2],
+     between_pop_ups: Duration,
+ }
+ 
+-/// The one on the screen.
++const REQUEST: usize = 0;
++const FILES: usize = 1;
++
++/// One on the screen.
+ struct PopUp {
+-    request: (String, String),
+     /// Of our last call for it.
+     serial: NonZeroU32,
+     /// Its number, and the unique name of the program that shows it.
+@@ -357,6 +406,9 @@ struct PopUp {
+     is_sure: bool,
+     /// It is closed as soon as we know its number.
+     is_over: bool,
++    /// What its button shows, and what lets the file manager come to the front.
++    files: Vec<PathBuf>,
++    token: String,
+ }
+ 
+ impl Icon {
+@@ -367,10 +419,9 @@ impl Icon {
+ 
+     /// If no panel shows icons, the bus drops this.
+     fn register(&mut self) {
+-        let call = Message::method_call("/StatusNotifierWatcher", "RegisterStatusNotifierItem")
+-            .and_then(|m| m.with_flags(Flags::NoReplyExpected))
+-            .and_then(|m| m.with_flags(Flags::NoAutoStart))
+-            .and_then(|m| m.destination(WATCHER)?.interface(WATCHER));
++        let path = "/StatusNotifierWatcher";
++        let call = call(WATCHER, path, WATCHER, "RegisterStatusNotifierItem")
++            .and_then(|m| m.with_flags(Flags::NoAutoStart));
+         self.send(build(call, vec![self.name.clone().into()]));
+     }
+ 
+@@ -391,21 +442,72 @@ impl Icon {
+         }
+         let waits = |key: &(String, String)| self.view.requests.iter().any(|r| r.key == *key);
+         self.told.retain(waits);
+-        if self.pop_up.as_ref().is_some_and(|p| !waits(&p.request)) {
+-            self.close_pop_up();
++        if !waits(&self.asks) {
++            self.close_pop_up(REQUEST);
++        }
++        let now = self.view.note.as_ref().map(|note| note.number);
++        if self.said.1 != Stage::End && now != Some(self.said.0) {
++            self.close_pop_up(FILES);
+         }
+     }
+ 
++    fn after_a_pause(&self, kind: usize) -> Instant {
++        self.last[kind].map_or_else(Instant::now, |last| last + self.between_pop_ups)
++    }
++
+     /// When the next request may show itself. One pop-up at a time.
+-    fn next_pop_up(&self) -> Option<Instant> {
++    fn next_request(&self) -> Option<Instant> {
+         let is_new = |r: &Request| !self.told.contains(&r.key);
+-        let waits = self.pop_up.is_none() && self.view.requests.iter().any(is_new);
+-        let last = self.last_pop_up;
+-        waits.then(|| last.map_or_else(Instant::now, |last| last + self.between_pop_ups))
++        let waits = self.pop_ups[REQUEST].is_none() && self.view.requests.iter().any(is_new);
++        waits.then(|| self.after_a_pause(REQUEST))
++    }
++
++    /// When the news about dragged files may show itself. A change of the same drag does not wait, except
++    /// for the number of the pop-up.
++    fn next_note(&self) -> Option<Instant> {
++        let note = self.view.note.as_ref()?;
++        let has_number = self.pop_ups[FILES]
++            .as_ref()
++            .is_none_or(|p| p.shown.is_some());
++        let is_new = (note.number, note.stage) > self.said;
++        (has_number && is_new).then(|| match note.number == self.said.0 {
++            true => Instant::now(),
++            false => self.after_a_pause(FILES),
++        })
++    }
++
++    fn show_pop_ups(&mut self) {
++        let is_due = |at: Option<Instant>| at.is_some_and(|at| at <= Instant::now());
++        if is_due(self.next_request()) {
++            self.show_request();
++        }
++        if is_due(self.next_note()) {
++            self.show_note();
++        }
++    }
++
++    /// The one about files is always the same one, as long as it is there: so its button never belongs to
++    /// something that is forgotten.
++    fn show_note(&mut self) {
++        let Some(note) = self.view.note.take() else {
++            return;
++        };
++        if note.number != self.said.0 {
++            self.last[FILES] = Some(Instant::now());
++        }
++        self.said = (note.number, note.stage);
++        let actions = match note.files.is_empty() {
++            true => Vec::new(),
++            false => vec!["show", "Show in folder"],
++        };
++        self.notify(FILES, note.title, note.body, actions);
++        if let Some(pop_up) = &mut self.pop_ups[FILES] {
++            pop_up.files = note.files;
++        }
+     }
+ 
+     /// There is no "Yes" in it: that is worth nothing before the user has seen the code.
+-    fn show_pop_up(&mut self) {
++    fn show_request(&mut self) {
+         let mut requests = self.view.requests.iter();
+         let Some(request) = requests.find(|r| !self.told.contains(&r.key)) else {
+             return;
+@@ -423,13 +525,22 @@ impl Icon {
+         } else {
+             ("To see the code, type:  deskweave devices", Vec::new())
+         };
++        self.asks = request.key.clone();
++        self.told.push(request.key.clone());
++        self.last[REQUEST] = Some(Instant::now());
++        self.notify(REQUEST, title, body.to_owned(), actions);
++    }
++
++    /// Shows a pop-up, or changes the one of this kind that is there.
++    fn notify(&mut self, kind: usize, title: String, body: String, actions: Vec<&'static str>) {
++        let before = self.pop_ups[kind].take().and_then(|p| p.shown);
+         // Resident: else one click makes GNOME close all of ours.
+         let hints = vec![("urgency", Value::U8(1)), ("resident", true.into())];
+         let notify = Message::method_call(NOTIFICATIONS_PATH, "Notify")
+             .and_then(|m| m.destination(NOTIFICATIONS)?.interface(NOTIFICATIONS));
+         let arguments = vec![
+             name!().into(),
+-            0u32.into(),
++            before.map_or(0, |shown| shown.0).into(),
+             "".into(),
+             title.into(),
+             body.into(),
+@@ -438,25 +549,30 @@ impl Icon {
+             (-1i32).into(),
+         ];
+         let notify = build(notify, arguments);
+-        self.told.push(request.key.clone());
+-        self.last_pop_up = Some(Instant::now());
+-        self.pop_up = notify.as_ref().ok().map(|notify| PopUp {
+-            request: request.key.clone(),
++        self.pop_ups[kind] = notify.as_ref().ok().map(|notify| PopUp {
+             serial: notify.primary_header().serial_num(),
+             shown: None,
+             is_sure: false,
+             is_over: false,
++            files: Vec::new(),
++            token: String::new(),
+         });
+         self.send(notify);
+     }
+ 
+-    fn close_pop_up(&mut self) {
+-        if let Some(pop_up) = self.pop_up.as_mut().filter(|p| p.shown.is_none()) {
++    /// The file manager comes by itself if it does not run yet. Nobody waits for it.
++    fn show_files(&mut self, files: &[PathBuf], token: String) {
++        let files: Vec<String> = files.iter().map(|path| uri(path)).collect();
++        let call = call(FILE_MANAGER, FILE_MANAGER_PATH, FILE_MANAGER, "ShowItems");
++        self.send(build(call, vec![files.into(), token.into()]));
++    }
++
++    fn close_pop_up(&mut self, kind: usize) {
++        if let Some(pop_up) = self.pop_ups[kind].as_mut().filter(|p| p.shown.is_none()) {
+             pop_up.is_over = true;
+-        } else if let Some((id, service)) = self.pop_up.take().and_then(|pop_up| pop_up.shown) {
+-            let close = Message::method_call(NOTIFICATIONS_PATH, "CloseNotification")
+-                .and_then(|m| m.with_flags(Flags::NoReplyExpected))
+-                .and_then(|m| m.destination(service)?.interface(NOTIFICATIONS));
++        } else if let Some((id, service)) = self.pop_ups[kind].take().and_then(|p| p.shown) {
++            let (path, name) = (NOTIFICATIONS_PATH, NOTIFICATIONS);
++            let close = call(&service, path, name, "CloseNotification");
+             self.send(build(close, vec![id.into()]));
+         }
+     }
+@@ -466,8 +582,11 @@ impl Icon {
+     fn read_answer(&mut self, message: &Message, fields: &[Value]) {
+         let header = message.header();
+         let sender = header.sender().map_or("", |s| s.as_str());
+-        let answers = |pop_up: &&mut PopUp| header.reply_serial() == Some(pop_up.serial);
+-        let Some(pop_up) = self.pop_up.as_mut().filter(answers) else {
++        let answers = |p: &Option<PopUp>| p.as_ref().map(|p| p.serial) == header.reply_serial();
++        let Some(kind) = self.pop_ups.iter().position(answers) else {
++            return;
++        };
++        let Some(pop_up) = &mut self.pop_ups[kind] else {
+             return;
+         };
+         let is_answer = message.message_type() == Type::MethodReturn;
+@@ -480,13 +599,13 @@ impl Icon {
+             (None, [Value::U32(id)]) if is_answer => {
+                 pop_up.shown = Some((*id, sender.to_owned()));
+                 if pop_up.is_over {
+-                    self.close_pop_up();
++                    self.close_pop_up(kind);
+                 } else if let Ok(ask) = to_bus("GetNameOwner", &NOTIFICATIONS) {
+                     pop_up.serial = ask.primary_header().serial_num();
+                     self.out.push(ask);
+                 }
+             }
+-            (None, _) => self.pop_up = None,
++            (None, _) => self.pop_ups[kind] = None,
+         }
+     }
+ 
+@@ -512,22 +631,42 @@ impl Icon {
+                     }
+                 }
+                 // What it has shown went with it.
+-                let shown = self.pop_up.as_ref().and_then(|p| p.shown.as_ref());
+-                if name == NOTIFICATIONS && shown.is_some_and(|s| s.1 == old.as_str()) {
+-                    self.pop_up = None;
++                for pop_up in &mut self.pop_ups {
++                    let shown = pop_up.as_ref().and_then(|p| p.shown.as_ref());
++                    if name == NOTIFICATIONS && shown.is_some_and(|s| s.1 == old.as_str()) {
++                        *pop_up = None;
++                    }
+                 }
+             }
+             (Type::Signal, [Value::U32(id), what]) => {
+-                let shown = self.pop_up.as_ref().filter(|pop_up| pop_up.is_sure);
+-                let shown = shown.and_then(|pop_up| pop_up.shown.as_ref());
+-                if !shown.is_some_and(|(i, service)| i == id && sender == Some(service)) {
++                let is_it = |pop_up: &Option<PopUp>| {
++                    let pop_up = pop_up.as_ref().filter(|pop_up| pop_up.is_sure);
++                    let shown = pop_up.and_then(|pop_up| pop_up.shown.as_ref());
++                    shown.is_some_and(|(i, service)| i == id && sender == Some(service))
++                };
++                let Some(kind) = self.pop_ups.iter().position(is_it) else {
+                     return;
+-                }
+-                if member == "ActionInvoked" && *what == "look".into() {
+-                    self.close_pop_up();
+-                    self.wishes.push(Press::Open);
+-                } else if member == "NotificationClosed" {
+-                    self.pop_up = None;
++                };
++                let Some(pop_up) = &mut self.pop_ups[kind] else {
++                    return;
++                };
++                match (member, what) {
++                    ("ActionInvoked", Value::Str(key)) if kind == REQUEST && key == "look" => {
++                        self.close_pop_up(kind);
++                        self.wishes.push(Press::Open);
++                    }
++                    ("ActionInvoked", Value::Str(key)) if key == "show" => {
++                        let (files, token) = (&mut pop_up.files, &mut pop_up.token);
++                        let (files, token) = (std::mem::take(files), std::mem::take(token));
++                        if !files.is_empty() {
++                            self.close_pop_up(kind);
++                            self.show_files(&files, token);
++                        }
++                    }
++                    // It comes before the press.
++                    ("ActivationToken", Value::Str(token)) => pop_up.token = token.to_string(),
++                    ("NotificationClosed", _) => self.pop_ups[kind] = None,
++                    _ => {}
+                 }
+             }
+             (Type::Signal, _) => {}
+@@ -686,6 +825,30 @@ impl Icon {
+     }
+ }
+ 
++fn uri(path: &Path) -> String {
++    use std::os::unix::ffi::OsStrExt;
++    let mut uri = "file://".to_owned();
++    for &b in path.as_os_str().as_bytes() {
++        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
++            uri.push(char::from(b));
++        } else {
++            uri.push_str(&format!("%{b:02X}"));
++        }
++    }
++    uri
++}
++
++/// A call that nobody answers.
++fn call<'a>(
++    to: &'a str,
++    path: &'a str,
++    interface: &'a str,
++    member: &'a str,
++) -> zbus::Result<Builder<'a>> {
++    let call = Message::method_call(path, member)?.with_flags(Flags::NoReplyExpected)?;
++    call.destination(to)?.interface(interface)
++}
++
+ /// All messages have the same type of body: each other type is a kilobyte of code or more.
+ fn build(message: zbus::Result<Builder>, fields: Vec<Value<'static>>) -> zbus::Result<Message> {
+     message?.build(&match structure(fields) {
+@@ -948,4 +1111,10 @@ mod tests {
+         ids.dedup();
+         assert_eq!(ids.len(), view.menu().len());
+     }
++
++    #[test]
++    fn a_strange_name_is_still_one_address() {
++        let strange = uri(Path::new("/a b/\u{e4}#?%.txt"));
++        assert_eq!(strange, "file:///a%20b/%C3%A4%23%3F%25.txt");
++    }
+ }
 diff --git a/crates/deskweave/src/kvm/capture.rs b/crates/deskweave/src/kvm/capture.rs
 index d0990f6..5033e84 100644
 --- a/crates/deskweave/src/kvm/capture.rs
@@ -2098,7 +3306,7 @@ index 0000000..dc08424
 +    }
 +}
 diff --git a/crates/deskweave/src/kvm/mod.rs b/crates/deskweave/src/kvm/mod.rs
-index 65715b0..93d41ec 100644
+index 65715b0..eb5a8dc 100644
 --- a/crates/deskweave/src/kvm/mod.rs
 +++ b/crates/deskweave/src/kvm/mod.rs
 @@ -5,6 +5,8 @@ pub mod capture;
@@ -2110,8 +3318,286 @@ index 65715b0..93d41ec 100644
  pub mod keys;
  pub mod lane;
  #[cfg(any(target_os = "macos", test))]
+@@ -17,6 +19,8 @@ mod mac_events;
+ pub mod macos;
+ #[cfg(target_os = "macos")]
+ mod macos_capture;
++#[cfg(feature = "drag")]
++pub mod news;
+ pub mod receiver;
+ pub mod sending;
+ pub mod service;
+@@ -31,6 +35,8 @@ pub mod x11;
+ #[cfg(target_os = "linux")]
+ pub mod x11_capture;
+ 
++#[cfg(feature = "drag")]
++use std::cell::RefCell;
+ use std::collections::HashMap;
+ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+ use std::rc::Rc;
+@@ -410,6 +416,8 @@ pub struct KvmManager {
+     pub on_first_crossing: Option<FirstCrossing>,
+     #[cfg(feature = "drag")]
+     pub files: Option<carry::Files>,
++    #[cfg(feature = "drag")]
++    pub news: Rc<RefCell<news::News>>,
+ }
+ 
+ impl KvmManager {
+@@ -431,6 +439,8 @@ impl KvmManager {
+             on_first_crossing: None,
+             #[cfg(feature = "drag")]
+             files: None,
++            #[cfg(feature = "drag")]
++            news: Rc::default(),
+         }
+     }
+ 
+@@ -483,7 +493,7 @@ impl KvmManager {
+             #[cfg(feature = "drag")]
+             KvmCtl::DragAnswered(answer) => self.on_drag_answered(answer, Instant::now()).await,
+             #[cfg(feature = "drag")]
+-            KvmCtl::DropRefused(device, reason) => self.say_why(Some(&device), &reason),
++            KvmCtl::DropRefused(device, reason) => self.on_drop_refused(&device, &reason),
+         }
+         if !(self.opening && self.receive || self.sending.opening) {
+             for reply in std::mem::take(&mut self.waiting) {
+@@ -664,7 +674,13 @@ impl KvmManager {
+         self.update_capture().await;
+     }
+ 
+-    pub async fn handle_packet(&mut self, device_id: &str, pkt: Packet) {
++    /// `at`: when it came.
++    pub async fn handle_packet(
++        &mut self,
++        device_id: &str,
++        pkt: Packet,
++        #[cfg_attr(not(feature = "drag"), expect(unused_variables))] at: Instant,
++    ) {
+         if self.on_driven_packet(device_id, &pkt).await {
+             return;
+         }
+@@ -718,6 +734,11 @@ impl KvmManager {
+                     return;
+                 };
+                 self.backend.clear_scroll();
++                #[cfg(feature = "drag")]
++                {
++                    let files = pkt.body.get("files").and_then(Value::as_u64);
++                    self.news.borrow_mut().entered(device_id, files);
++                }
+                 let port = peer.lane.as_ref().map_or(0, |_| self.lane_port);
+                 let body = json!({ "lanePort": port });
+                 self.send_tls(device_id, Packet::kvm(packet::TYPE_KVM_LANE, route, body));
+@@ -768,6 +789,11 @@ impl KvmManager {
+             }
+             // Only while it drives us: without an answer it goes home.
+             packet::TYPE_KVM_PING if peer.receiver.active_route() == Some(route) => {
++                #[cfg(feature = "drag")]
++                if let Some(files) = pkt.body.get("files").and_then(Value::as_u64) {
++                    self.news.borrow_mut().let_go(device_id, files, at);
++                    self.mark();
++                }
+                 let pong = Packet::kvm(packet::TYPE_KVM_PONG, route, json!({}));
+                 self.send_tls(device_id, pong);
+                 return;
+@@ -1037,7 +1063,7 @@ pub(crate) mod tests {
+                 panic!("object")
+             };
+             let pkt = Packet::new(packet_type, body);
+-            self.mgr.handle_packet(PEER, pkt).await;
++            self.mgr.handle_packet(PEER, pkt, Instant::now()).await;
+         }
+ 
+         pub async fn hold_key(&mut self, route: u32) {
+diff --git a/crates/deskweave/src/kvm/news.rs b/crates/deskweave/src/kvm/news.rs
+new file mode 100644
+index 0000000..bb207cd
+--- /dev/null
++++ b/crates/deskweave/src/kvm/news.rs
+@@ -0,0 +1,179 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++//! What there is to tell about dragged files that came along with the pointer of another computer. On Linux
++//! `dropped.rs` makes a pop-up of it. Only the newest drag is known.
++
++use std::time::Instant;
++
++#[derive(Debug, Default)]
++pub struct News {
++    /// Goes up with each drag.
++    pub number: u64,
++    pub coming: Option<Coming>,
++    /// The disk is asked for the name of the receive folder: one question at a time.
++    pub asks: bool,
++}
++
++#[derive(Debug)]
++pub struct Coming {
++    pub device: String,
++    pub files: u64,
++    /// When the button was let go. Only what begins soon after that is the drop.
++    pub let_go: Option<Instant>,
++    /// The name of the receive folder, as soon as the disk has said it.
++    pub folder: Option<String>,
++}
++
++impl News {
++    /// The pointer of `device` came in. `files`: how many it says that it brings.
++    pub fn entered(&mut self, device: &str, files: Option<u64>) {
++        self.left();
++        if let Some(files) = files.filter(|n| (1..=super::carry::MAX_FILES as u64).contains(n)) {
++            self.number += 1;
++            self.coming = Some(Coming {
++                device: device.to_owned(),
++                files,
++                let_go: None,
++                folder: None,
++            });
++        }
++    }
++
++    /// `device` says what became of its files: they were let go here, or (0) none will come.
++    pub fn let_go(&mut self, device: &str, files: u64, now: Instant) {
++        match &mut self.coming {
++            Some(c) if c.device == device => match files {
++                0 => self.coming = None,
++                _ => _ = c.let_go.get_or_insert(now),
++            },
++            _ => {}
++        }
++    }
++
++    /// Nobody drives this computer any more. What was not let go here goes home with the pointer.
++    pub fn left(&mut self) {
++        self.coming.take_if(|c| c.let_go.is_none());
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use serde_json::{Value, json};
++    use std::time::Duration;
++
++    use super::super::tests::{PEER, Rig};
++    use super::*;
++    use crate::packet;
++
++    /// The files of the drag that is known, and whether they were let go here.
++    fn coming(rig: &Rig) -> Option<(u64, bool)> {
++        let news = rig.mgr.news.borrow();
++        let coming = news.coming.as_ref();
++        coming.map(|c| (c.files, c.let_go.is_some()))
++    }
++
++    async fn enter(rig: &mut Rig, route: u32, files: Value) {
++        let body = json!({ "route": route, "edge": "left", "files": files });
++        rig.packet(packet::TYPE_KVM_ENTER, body).await;
++    }
++
++    async fn says(rig: &mut Rig, route: u32, files: Value) {
++        let body = json!({ "route": route, "files": files });
++        rig.packet(packet::TYPE_KVM_PING, body).await;
++    }
++
++    #[tokio::test]
++    async fn only_a_number_that_makes_sense_is_a_drag() {
++        let mut rig = Rig::new().await;
++        let wrong = [
++            json!(0),
++            json!(10_001),
++            json!(-1),
++            json!(1.5),
++            json!("3"),
++            Value::Null,
++        ];
++        for (route, files) in (1..).zip(wrong) {
++            enter(&mut rig, route, files.clone()).await;
++            assert_eq!(coming(&rig), None, "{files}");
++            assert_eq!(rig.mgr.pointer().0, "driven", "{files}");
++        }
++        for (route, files) in [(11, 1), (12, 10_000)] {
++            enter(&mut rig, route, json!(files)).await;
++            assert_eq!(coming(&rig), Some((files, false)));
++        }
++        assert_eq!(rig.mgr.news.borrow().number, 2);
++        // The bare pointer comes in.
++        enter(&mut rig, 13, Value::Null).await;
++        assert_eq!(coming(&rig), None);
++    }
++
++    #[tokio::test]
++    async fn the_drag_ends_with_whatever_ends_the_visit() {
++        for case in [
++            "leave",
++            "link",
++            "off",
++            "broken",
++            "given back",
++            "another",
++            "none come",
++        ] {
++            for is_let_go in [false, true] {
++                let mut rig = Rig::new().await;
++                enter(&mut rig, 1, json!(3)).await;
++                if is_let_go {
++                    says(&mut rig, 1, json!(3)).await;
++                }
++                assert_eq!(coming(&rig), Some((3, is_let_go)), "{case}");
++                match case {
++                    "leave" => {
++                        rig.packet(packet::TYPE_KVM_LEAVE, json!({ "route": 1 }))
++                            .await
++                    }
++                    "link" => rig.mgr.on_link_lost(PEER).await,
++                    "off" => rig.mgr.stop_receiving().await,
++                    "broken" => {
++                        rig.rec.broken.set(true);
++                        let to = json!({ "route": 1, "moveSeq": 1, "dx": 1.0, "dy": 0.0 });
++                        rig.packet(packet::TYPE_KVM_MOVE, to).await;
++                    }
++                    "given back" => rig.mgr.give_back("a test", None).await,
++                    "another" => {
++                        rig.link("other", None).await;
++                        let body = json!({ "route": 1, "edge": "left" });
++                        let body = body.as_object().cloned().expect("a map");
++                        let packet = packet::Packet::new(packet::TYPE_KVM_ENTER, body);
++                        rig.mgr.handle_packet("other", packet, Instant::now()).await;
++                    }
++                    _ => says(&mut rig, 1, json!(0)).await,
++                }
++                // What was let go can still be on its way, unless the other computer says no.
++                let after = (is_let_go && case != "none come").then_some((3, true));
++                assert_eq!(coming(&rig), after, "{case}");
++            }
++        }
++    }
++
++    #[tokio::test]
++    async fn only_who_brought_the_files_can_say_that_they_were_let_go() {
++        let mut rig = Rig::new().await;
++        enter(&mut rig, 5, json!(3)).await;
++        says(&mut rig, 4, json!(3)).await;
++        says(&mut rig, 5, json!("3")).await;
++        assert_eq!(coming(&rig), Some((3, false)));
++        let now = Instant::now();
++        rig.mgr.news.borrow_mut().let_go("other", 0, now);
++        assert_eq!(coming(&rig), Some((3, false)));
++        // The first time counts, and when it came: the files may be handled before it.
++        for later in [0, 5] {
++            let body = json!({ "route": 5, "files": 3 });
++            let body = body.as_object().cloned().expect("a map");
++            let packet = packet::Packet::new(packet::TYPE_KVM_PING, body);
++            let at = now - Duration::from_secs(9) + Duration::from_secs(later);
++            rig.mgr.handle_packet(PEER, packet, at).await;
++        }
++        let let_go = rig.mgr.news.borrow().coming.as_ref().and_then(|c| c.let_go);
++        assert_eq!(let_go, Some(now - Duration::from_secs(9)));
++    }
++}
 diff --git a/crates/deskweave/src/kvm/sending.rs b/crates/deskweave/src/kvm/sending.rs
-index 523bcdb..63b8880 100644
+index 523bcdb..0ad9d2e 100644
 --- a/crates/deskweave/src/kvm/sending.rs
 +++ b/crates/deskweave/src/kvm/sending.rs
 @@ -274,6 +274,12 @@ impl KvmManager {
@@ -2127,8 +3613,334 @@ index 523bcdb..63b8880 100644
              Captured::Lost(reason) => {
                  self.remember_end(reason.why.unwrap_or("lost"));
                  self.go_home(&reason.text, None).await;
+@@ -502,7 +508,8 @@ impl KvmManager {
+         let (edge, device) = (asked.edge, Some(asked.device.as_str()));
+         let result = match answer {
+             Ok((paths, clicks)) => {
+-                let driving = self.drive(edge, asked.position, Held::default(), Some(clicks), now);
++                let carried = Some((clicks, paths.len()));
++                let driving = self.drive(edge, asked.position, Held::default(), carried, now);
+                 driving.await.map(|()| paths)
+             }
+             // A window, or marked text: that happens all the time.
+@@ -515,6 +522,26 @@ impl KvmManager {
+         }
+     }
+ 
++    /// The files that were let go over there do not go there after all.
++    #[cfg(feature = "drag")]
++    pub(super) fn on_drop_refused(&mut self, device: &str, reason: &Reason) {
++        // It may drive another one by now, or bring the next files.
++        if self.is_driving_device(device) && !self.sending.carry.has_files() {
++            self.say_let_go(0);
++        }
++        self.say_why(Some(device), reason);
++    }
++
++    /// Tells the driven computer that the files were let go there, and how many, or that none will come.
++    #[cfg(feature = "drag")]
++    fn say_let_go(&self, files: usize) {
++        if let Some(d) = &self.sending.driving {
++            let body = json!({ "files": files });
++            let ping = Packet::kvm(packet::TYPE_KVM_PING, d.drive.route(), body);
++            self.send_tls(&d.device, ping);
++        }
++    }
++
+     /// Whether an input belongs to the files that are carried, and not to the other computer.
+     #[cfg(feature = "drag")]
+     fn is_for_the_drag(&mut self, kind: EventKind) -> bool {
+@@ -532,17 +559,26 @@ impl KvmManager {
+         {
+             debug!("kvm: Escape ends the drag");
+             self.sending.carry.cancel();
++            self.say_let_go(0);
+             return true;
+         }
++        let had_files = self.sending.carry.has_files();
+         match self.sending.carry.input(kind) {
+-            carry::Input::Send => return false,
++            carry::Input::Send => {
++                if had_files && !self.sending.carry.has_files() {
++                    self.say_let_go(0);
++                }
++                return false;
++            }
+             carry::Input::Keep => {}
+             // It may still say no to the pointer.
+             carry::Input::Drop(_) if !d.drive.is_accepted() => {
+                 debug!("kvm: dropped before the other computer answered");
++                self.say_let_go(0);
+             }
+             carry::Input::Drop(paths) => {
+                 let (device, ctl_tx) = (d.device.clone(), self.ctl_tx.clone());
++                self.say_let_go(paths.len());
+                 if let Some(files) = self.files.clone() {
+                     info!("kvm: {} dropped on {device}", paths.len());
+                     carry::spawn(Box::pin(async move {
+@@ -556,13 +592,14 @@ impl KvmManager {
+         true
+     }
+ 
+-    /// Starts to drive the neighbour at `edge`. `clicks`: only if the button is held since that number.
++    /// Starts to drive the neighbour at `edge`. `carried`: so many files come along, but only if the button is
++    /// held since that number of clicks.
+     async fn drive(
+         &mut self,
+         edge: Edge,
+         position: Option<f64>,
+         held: Held,
+-        #[cfg_attr(not(feature = "drag"), expect(unused_variables))] clicks: Option<u64>,
++        #[cfg_attr(not(feature = "drag"), expect(unused_variables))] carried: Option<(u64, usize)>,
+         now: Instant,
+     ) -> Result<(), Reason> {
+         let device = self.sending.neighbour(edge).ok_or("no neighbour there")?;
+@@ -582,7 +619,7 @@ impl KvmManager {
+         let position = position.unwrap_or(0.5);
+         // While the capture starts, no release is reported.
+         #[cfg(feature = "drag")]
+-        if let Some(clicks) = clicks {
++        if let Some((clicks, _)) = carried {
+             let system = self.sending.capture.drags();
+             if !system.is_some_and(|system| system.button() == (true, clicks)) {
+                 self.sending.capture.stop(edge, position).await;
+@@ -591,7 +628,12 @@ impl KvmManager {
+             }
+         }
+         let port = self.lane_port;
+-        let body = json!({ "edge": edge.opposite(), "position": position, "lanePort": port });
++        #[cfg_attr(not(feature = "drag"), expect(unused_mut))]
++        let mut body = json!({ "edge": edge.opposite(), "position": position, "lanePort": port });
++        #[cfg(feature = "drag")]
++        if let Some((_, files)) = carried {
++            body["files"] = json!(files);
++        }
+         self.send_tls(&device, Packet::kvm(packet::TYPE_KVM_ENTER, route, body));
+         info!("kvm: driving {device}");
+         self.sending.driving = Some(Driving {
+@@ -782,6 +824,8 @@ impl KvmManager {
+                 let now = Instant::now();
+                 self.sending.ended = self.sending.driven.take().map(|driven| (driven, now));
+                 self.sending.crossing.arrived(None, now);
++                #[cfg(feature = "drag")]
++                self.news.borrow_mut().left();
+                 self.mark();
+                 self.update_capture().await;
+             }
+@@ -1056,6 +1100,7 @@ mod tests {
+         let device_id = PEER.to_owned();
+         let user = async {
+             tell(KvmEvent::IncomingPacket {
++                at: Instant::now(),
+                 device_id: device_id.clone(),
+                 packet: ping,
+             });
+@@ -1091,7 +1136,11 @@ mod tests {
+             let device_id = PEER.to_owned();
+             assert!(
+                 event_tx
+-                    .send(KvmEvent::IncomingPacket { device_id, packet })
++                    .send(KvmEvent::IncomingPacket {
++                        device_id,
++                        packet,
++                        at: Instant::now()
++                    })
+                     .is_ok()
+             );
+             while pointer.borrow().0 != "driving" {
+@@ -1884,7 +1933,10 @@ mod tests {
+         let enter = json!({"route": 1, "edge": "top", "position": 0.5});
+         let body = enter.as_object().expect("object").clone();
+         let enter = Packet::new(packet::TYPE_KVM_ENTER, body);
+-        h.rig.mgr.handle_packet("other", enter).await;
++        h.rig
++            .mgr
++            .handle_packet("other", enter, Instant::now())
++            .await;
+         assert_eq!(h.rig.rec.take()[0], key(false), "released first");
+         assert_eq!(h.sent_types(), ["lane", "return"]);
+         let status = h.rig.mgr.status_json();
+@@ -2074,7 +2126,10 @@ mod tests {
+                 drags.answered().await;
+                 assert_eq!(drags.home.state(), "driving");
+                 assert_eq!(drags.home.capture.take(), ["start"]);
+-                assert_eq!(drags.home.sent_types(), ["enter"], "nothing of a button");
++                let sent = drags.home.rig.sent();
++                let types: Vec<_> = sent.iter().map(|(name, _)| name.as_str()).collect();
++                assert_eq!(types, ["enter"], "nothing of a button");
++                assert_eq!(sent[0].1["files"], 2);
+                 if accepted {
+                     let lane = json!({ "route": 1, "lanePort": 0 });
+                     drags.home.rig.packet(packet::TYPE_KVM_LANE, lane).await;
+@@ -2087,13 +2142,21 @@ mod tests {
+                 self.home.captured(Captured::Event(kind)).await;
+             }
+ 
+-            /// Lets go. Nothing of it may reach the other computer.
+-            async fn assert_let_go(&mut self, sent: usize, case: &str) {
++            /// Lets go. The other computer hears of no button, only `says`: how many files come now.
++            async fn assert_let_go(&mut self, sent: usize, says: &[u64], case: &str) {
+                 self.home.rig.sent();
+                 self.button(LEFT, false).await;
+                 tokio::task::yield_now().await;
+                 assert_eq!(self.sent.borrow().len(), sent, "{case}");
+-                assert!(self.home.sent_types().is_empty(), "{case}");
++                self.assert_says(says, case);
++            }
++
++            /// Nothing else was sent since the last look.
++            fn assert_says(&mut self, files: &[u64], case: &str) {
++                let sent = self.home.rig.sent();
++                let ping = |n: &u64| ("ping".to_owned(), json!({ "route": 1, "files": n }));
++                let expected: Vec<_> = files.iter().map(ping).collect();
++                assert_eq!(sent, expected, "{case}");
+             }
+         }
+ 
+@@ -2111,7 +2174,7 @@ mod tests {
+                     drags.button(273, pressed).await;
+                 }
+                 assert_eq!(drags.home.sent_types().len(), 3, "a move and a click");
+-                drags.assert_let_go(1, "a drop").await;
++                drags.assert_let_go(1, &[2], "a drop").await;
+                 assert_eq!(*drags.sent.borrow(), [(PEER.to_owned(), 2)]);
+                 assert_eq!(drags.home.state(), "driving", "the pointer stays there");
+                 // From now on it is an ordinary button.
+@@ -2131,7 +2194,8 @@ mod tests {
+                 for pressed in [true, false] {
+                     drags.button(LEFT, pressed).await;
+                 }
+-                assert_eq!(drags.home.sent_types(), ["events", "events"], "a click");
++                let sent = drags.home.sent_types();
++                assert_eq!(sent, ["ping", "events", "events"], "a click");
+                 assert!(drags.sent.borrow().is_empty());
+             })
+             .await;
+@@ -2144,9 +2208,9 @@ mod tests {
+                 for pressed in [true, false] {
+                     drags.home.key(ESC, pressed).await;
+                 }
+-                assert!(drags.home.sent_types().is_empty());
++                drags.assert_says(&[0], "Escape");
+                 assert_eq!(drags.home.state(), "driving");
+-                drags.assert_let_go(0, "after Escape").await;
++                drags.assert_let_go(0, &[], "after Escape").await;
+                 // The next one is for the other computer.
+                 for pressed in [true, false] {
+                     drags.home.key(ESC, pressed).await;
+@@ -2186,7 +2250,7 @@ mod tests {
+                         _ => home.rig.mgr.apply_config(KvmConfig::default()).await,
+                     }
+                     assert_eq!(home.state(), "home", "{case}");
+-                    drags.assert_let_go(0, case).await;
++                    drags.assert_let_go(0, &[], case).await;
+                 }
+             })
+             .await;
+@@ -2199,7 +2263,7 @@ mod tests {
+                 drags.home.key(SCROLL_LOCK, true).await;
+                 drags.home.key(SCROLL_LOCK, false).await;
+                 assert_eq!(drags.home.sent_types(), ["lock"]);
+-                drags.assert_let_go(1, "locked").await;
++                drags.assert_let_go(1, &[2], "locked").await;
+             })
+             .await;
+         }
+@@ -2225,10 +2289,18 @@ mod tests {
+                 // At the drop.
+                 let mut drags = Drags::carrying(true).await;
+                 drags.refuses.set(Some("too_many"));
+-                drags.assert_let_go(1, "refused").await;
++                drags.assert_let_go(1, &[2], "refused").await;
+                 drags.answered().await;
++                drags.assert_says(&[0], "none will come");
+                 assert_eq!(drags.home.last_end(), "too_many");
+                 assert_eq!(drags.home.state(), "driving");
++                // The pointer is on another one by now, or brings the next files.
++                let reason = Reason::new("too_many", "a test");
++                drags.home.rig.mgr.on_drop_refused("other", &reason);
++                drags.assert_says(&[], "another one");
++                let mut drags = Drags::carrying(true).await;
++                drags.home.rig.mgr.on_drop_refused(PEER, &reason);
++                drags.assert_says(&[], "the next files");
+             })
+             .await;
+         }
+@@ -2257,7 +2329,7 @@ mod tests {
+         async fn nothing_is_sent_to_a_computer_that_did_not_answer_yet() {
+             local(async {
+                 let mut drags = Drags::carrying(false).await;
+-                drags.assert_let_go(0, "not accepted").await;
++                drags.assert_let_go(0, &[0], "not accepted").await;
+             })
+             .await;
+         }
+@@ -2325,7 +2397,7 @@ mod tests {
+                     }
+                     drags.answered().await;
+                     assert_eq!(drags.home.state(), "home", "{case}");
+-                    drags.assert_let_go(0, case).await;
++                    drags.assert_let_go(0, &[], case).await;
+                 }
+             })
+             .await;
+@@ -2351,7 +2423,7 @@ mod tests {
+                     };
+                     assert_eq!(drags.home.capture.take(), started, "{case}");
+                     assert!(drags.home.sent_types().is_empty(), "{case}");
+-                    drags.assert_let_go(0, case).await;
++                    drags.assert_let_go(0, &[], case).await;
+                 }
+             })
+             .await;
+diff --git a/crates/deskweave/src/kvm/service.rs b/crates/deskweave/src/kvm/service.rs
+index 7654582..1bd3080 100644
+--- a/crates/deskweave/src/kvm/service.rs
++++ b/crates/deskweave/src/kvm/service.rs
+@@ -29,6 +29,8 @@ pub struct KvmService {
+     task: RefCell<Option<(oneshot::Sender<()>, JoinHandle<()>)>>,
+     emergency: Rc<Notify>,
+     pub pointer: Pointer,
++    #[cfg(feature = "drag")]
++    pub news: Rc<RefCell<super::news::News>>,
+ }
+ 
+ /// Where the pointer is, as in the status: "home", or with the other device "driving" or "driven".
+@@ -59,6 +61,8 @@ impl KvmService {
+                 tokio::task::spawn_local(crate::notify::linux::say_where(name.to_owned()));
+             }));
+         }
++        #[cfg(feature = "drag")]
++        let news = Rc::clone(&mgr.news);
+         let pointer = Rc::new(RefCell::new(("home", None)));
+         let show = Rc::clone(&pointer);
+         let task = tokio::task::spawn_local(async move {
+@@ -70,6 +74,8 @@ impl KvmService {
+             task: RefCell::new(Some((stop_tx, task))),
+             emergency,
+             pointer,
++            #[cfg(feature = "drag")]
++            news,
+         }
+     }
+ 
+@@ -165,8 +171,12 @@ pub(super) async fn on_event(mgr: &mut KvmManager, ev: KvmEvent) {
+             }
+             mgr.on_link_lost(&device_id).await;
+         }
+-        KvmEvent::IncomingPacket { device_id, packet } => {
+-            mgr.handle_packet(&device_id, packet).await;
++        KvmEvent::IncomingPacket {
++            device_id,
++            packet,
++            at,
++        } => {
++            mgr.handle_packet(&device_id, packet, at).await;
+         }
+     }
+ }
 diff --git a/crates/deskweave/src/kvm/wayland_capture.rs b/crates/deskweave/src/kvm/wayland_capture.rs
-index 9985307..c405696 100644
+index 9985307..52c7503 100644
 --- a/crates/deskweave/src/kvm/wayland_capture.rs
 +++ b/crates/deskweave/src/kvm/wayland_capture.rs
 @@ -1,9 +1,10 @@
@@ -2194,11 +4006,12 @@ index 9985307..c405696 100644
      watch: Watch,
      mode: Mode,
      held: Held,
-@@ -232,9 +257,22 @@ pub struct WaylandCapture {
+@@ -232,9 +257,23 @@ pub struct WaylandCapture {
  
  type Next = Option<Result<(CaptureHandle, CaptureEvent), CaptureError>>;
  
 +/// Just inside the edge, so that the next touch counts.
++#[cfg(feature = "kvm-portal")]
 +const INSIDE: f64 = 1.0;
 +
  impl WaylandCapture {
@@ -2217,7 +4030,7 @@ index 9985307..c405696 100644
          // It tries the portal, then layer-shell, but not if the user said no.
          let inner = InputCapture::new(None).await.map_err(|e| {
              // Its only other error is that the user said no.
-@@ -249,18 +287,16 @@ impl WaylandCapture {
+@@ -249,18 +288,16 @@ impl WaylandCapture {
              };
              Reason::new(why, text)
          })?;
@@ -2242,7 +4055,7 @@ index 9985307..c405696 100644
              watch: Watch::default(),
              mode: Mode::Free,
              held: Held::default(),
-@@ -276,33 +312,18 @@ impl WaylandCapture {
+@@ -276,33 +313,18 @@ impl WaylandCapture {
          }
      }
  
@@ -2284,7 +4097,7 @@ index 9985307..c405696 100644
      }
  
      /// Everything that comes from now on is for the other computer.
-@@ -338,17 +359,13 @@ impl WaylandCapture {
+@@ -338,17 +360,13 @@ impl WaylandCapture {
          }
          self.asking = None;
          self.held = Held::default();
@@ -2306,7 +4119,7 @@ index 9985307..c405696 100644
      pub async fn next(&mut self) -> Captured {
          if self.ended {
              return std::future::pending().await;
-@@ -359,9 +376,15 @@ impl WaylandCapture {
+@@ -359,9 +377,15 @@ impl WaylandCapture {
                  Mode::Repairing(repair) => Some(repair.until),
                  _ => None,
              };
@@ -2325,7 +4138,7 @@ index 9985307..c405696 100644
                  held = answer(&mut self.asking) => {
                      self.asking = None;
                      let held = match held {
-@@ -408,23 +431,22 @@ impl WaylandCapture {
+@@ -408,23 +432,22 @@ impl WaylandCapture {
                      continue;
                  }
              };
@@ -2362,7 +4175,7 @@ index 9985307..c405696 100644
                      (Some(captured), _) => Some(captured),
                      (_, Mode::Free | Mode::Repairing(_)) => None,
                      (_, Mode::Pushing(edge, _)) => self.push(edge, event).await,
-@@ -572,9 +594,84 @@ impl WaylandCapture {
+@@ -572,9 +595,84 @@ impl WaylandCapture {
          self.mode = Mode::Free;
          self.strip = None;
          self.give_back().await;
@@ -2449,7 +4262,7 @@ index 9985307..c405696 100644
                  if let Err(e) = result {
                      debug!("kvm: Wayland: {e}");
                  }
-@@ -582,9 +679,9 @@ impl WaylandCapture {
+@@ -582,9 +680,9 @@ impl WaylandCapture {
                  return;
              }
              // It may be waiting for room for one more event.
@@ -2461,7 +4274,7 @@ index 9985307..c405696 100644
              }
          }
          // Dropping it now would panic, so it stays.
-@@ -673,6 +770,7 @@ mod tests {
+@@ -673,6 +771,7 @@ mod tests {
      async fn gnome(ask: Ask) -> WaylandCapture {
          let backend = input_capture::Backend::Dummy;
          let inner = InputCapture::new(Some(backend)).await.expect("dummy");
@@ -2502,10 +4315,10 @@ index 67db5c0..6e549f6 100644
      }
      let aux = CreateWindowAux::new()
 diff --git a/crates/deskweave/src/lib.rs b/crates/deskweave/src/lib.rs
-index f618e74..d0e2d06 100644
+index f618e74..d914adf 100644
 --- a/crates/deskweave/src/lib.rs
 +++ b/crates/deskweave/src/lib.rs
-@@ -8,7 +8,10 @@ pub mod changes;
+@@ -8,10 +8,15 @@ pub mod changes;
  pub mod clipboard;
  mod control;
  pub mod daemon;
@@ -2517,6 +4330,475 @@ index f618e74..d0e2d06 100644
  mod dbus;
  pub mod devices;
  pub mod discovery;
++#[cfg(all(target_os = "linux", feature = "icon", feature = "drag"))]
++mod dropped;
+ pub mod features;
+ #[cfg(feature = "files")]
+ pub mod files;
+diff --git a/crates/deskweave/tests/common/desktop.rs b/crates/deskweave/tests/common/desktop.rs
+index eac5523..0728315 100644
+--- a/crates/deskweave/tests/common/desktop.rs
++++ b/crates/deskweave/tests/common/desktop.rs
+@@ -204,6 +204,11 @@ impl Desktop {
+         self.signal(signal("ActionInvoked", None, &(id, key)));
+     }
+ 
++    /// What lets another program come to the front. It comes before the press.
++    pub fn token(&self, id: u32, token: &str) {
++        self.signal(signal("ActivationToken", None, &(id, token)));
++    }
++
+     pub fn reply(&self, id: u32, text: &str) {
+         self.signal(signal("NotificationReplied", None, &(id, text)));
+     }
+diff --git a/crates/deskweave/tests/common/peer.rs b/crates/deskweave/tests/common/peer.rs
+index e357bbd..6fa9382 100644
+--- a/crates/deskweave/tests/common/peer.rs
++++ b/crates/deskweave/tests/common/peer.rs
+@@ -449,9 +449,14 @@ impl RawLinkPeer {
+     }
+ 
+     pub fn send(&self, pkt: &Packet) {
+-        self.send_tx
+-            .send(packet::encode(pkt))
+-            .expect("send packet to peer");
++        self.send_together(std::slice::from_ref(pkt));
++    }
++
++    /// They arrive in one piece.
++    pub fn send_together(&self, packets: &[Packet]) {
++        let bytes: Vec<_> = packets.iter().map(packet::encode).collect();
++        let sent = self.send_tx.send(bytes.concat());
++        sent.expect("send packet to peer");
+     }
+ }
+ 
+diff --git a/crates/deskweave/tests/icon.rs b/crates/deskweave/tests/icon.rs
+index bb60bca..063fc7b 100644
+--- a/crates/deskweave/tests/icon.rs
++++ b/crates/deskweave/tests/icon.rs
+@@ -549,3 +549,421 @@ fn an_answer_that_is_not_from_the_service_opens_nothing() {
+     thread::sleep(Duration::from_millis(300));
+     assert!(!log.exists());
+ }
++
++/// Files that another computer drags over the edge. These tests need a screen that can be controlled, so
++/// `scripts/desktop-tests.sh` runs them.
++#[cfg(feature = "drag")]
++mod dragged {
++    use super::*;
++    use common::desktop::Shown;
++
++    const HOVER: &str = "Let go to put them into Downloads.";
++
++    fn is_skipped() -> bool {
++        let is = std::env::var("DESKWEAVE_TEST_KVM").as_deref() != Ok("x11");
++        if is {
++            println!("skipped (requires DESKWEAVE_TEST_KVM=x11)");
++        }
++        is
++    }
++
++    /// `pause`: the least time between two drags that are shown, in ms.
++    fn start(desktop: &Desktop, allow: &'static [&'static str], pause: u32) -> DaemonGuard {
++        let mut options = options(desktop);
++        options.allow = allow;
++        options.env[1].1 = pause.to_string();
++        DaemonGuard::start(options)
++    }
++
++    fn pair(daemon: &DaemonGuard, id: &str) -> RawLinkPeer {
++        let peer = RawLinkPeer::connect_and_pair(daemon, &id.repeat(32), "St<b>udio\u{202e}");
++        wait_until("the screen can be controlled", || {
++            call(daemon, "kvm", json!({}))["backend"] == "x11"
++        });
++        peer
++    }
++
++    fn say(peer: &RawLinkPeer, packet_type: &str, body: serde_json::Value) {
++        let body = body.as_object().cloned().expect("a map");
++        peer.send(&Packet::new(packet_type, body));
++    }
++
++    fn enter(peer: &RawLinkPeer, route: u32, files: u32) {
++        let body = json!({ "route": route, "edge": "left", "files": files });
++        say(peer, packet::TYPE_KVM_ENTER, body);
++    }
++
++    /// They were let go here. `0`: none will come.
++    fn let_go(peer: &RawLinkPeer, route: u32, files: u32) {
++        let body = json!({ "route": route, "files": files });
++        say(peer, packet::TYPE_KVM_PING, body);
++    }
++
++    /// One of `files` empty files, which need no connection.
++    fn file(peer: &RawLinkPeer, name: &str, files: u32) {
++        let body = json!({ "filename": name, "numberOfFiles": files });
++        say(peer, packet::TYPE_SHARE, body);
++    }
++
++    /// Without those that ask about pairing: on a slow computer the icon sees that, too.
++    fn about_files(desktop: &Desktop) -> Vec<Shown> {
++        let mut shown = desktop.shown();
++        shown.retain(|s| !s.title.ends_with("wants to connect"));
++        shown
++    }
++
++    fn closed(desktop: &Desktop) -> Vec<u32> {
++        let shown = about_files(desktop);
++        let mut closed = desktop.closed();
++        closed.retain(|id| shown.iter().any(|s| s.id == *id));
++        closed
++    }
++
++    /// Waits until this is the newest that is shown.
++    fn wait_for(desktop: &Desktop, title: &str, body: &str) -> Shown {
++        wait_until(&format!("{title}: {body}"), || {
++            let shown = about_files(desktop);
++            shown
++                .last()
++                .is_some_and(|s| s.title == title && s.body == body)
++        });
++        about_files(desktop).pop().expect("one")
++    }
++
++    /// The file manager of the test: the files that it is to show, and what lets it come to the front.
++    fn shown_files(desktop: &Desktop, press: impl FnOnce()) -> (Vec<String>, String) {
++        use zbus::export::futures_core::Stream;
++        let runtime = runtime();
++        let bus = runtime.block_on(connect(&desktop.address()));
++        let bus = bus.expect("the bus");
++        let mut calls = zbus::MessageStream::from(&bus);
++        let name = bus.request_name("org.freedesktop.FileManager1");
++        runtime.block_on(name).expect("the name");
++        press();
++        let call = async {
++            loop {
++                let next = std::future::poll_fn(|cx| std::pin::Pin::new(&mut calls).poll_next(cx));
++                let message = next.await.expect("open");
++                let message = message.expect("a message");
++                if message.header().member().is_some_and(|m| m == "ShowItems") {
++                    return message.body().deserialize().expect("files and a token");
++                }
++            }
++        };
++        let call = async { tokio::time::timeout(Duration::from_secs(10), call).await };
++        runtime.block_on(call).expect("nobody asked")
++    }
++
++    #[test]
++    fn dragged_files_have_one_pop_up_until_they_are_shown() {
++        if is_skipped() {
++            return;
++        }
++        let desktop = Desktop::start(PLASMA);
++        let daemon = start(&desktop, &["files", "be-controlled"], 3000);
++        let peer = pair(&daemon, "a");
++        enter(&peer, 1, 3);
++        let hover = wait_for(&desktop, "3 files from Stbudio", HOVER);
++        assert!(hover.actions.is_empty());
++        let_go(&peer, 1, 3);
++        // It says so by itself when they need long.
++        wait_for(&desktop, "3 files from Stbudio", "On the way to Downloads.");
++        for name in ["a b.txt", "2", "3"] {
++            file(&peer, name, 3);
++        }
++        let end = wait_for(&desktop, "3 files are in Downloads", "From Stbudio.");
++        assert_eq!(end.actions, ["show", "Show in folder"]);
++        let shown = about_files(&desktop);
++        assert_eq!(shown.len(), 3, "{shown:?}");
++        assert!(shown.iter().all(|s| s.id == hover.id), "{shown:?}");
++        // Going home changes nothing any more.
++        say(&peer, packet::TYPE_KVM_LEAVE, json!({ "route": 1 }));
++
++        let (files, token) = shown_files(&desktop, || {
++            wait_until("the press counts", || {
++                desktop.token(end.id, "front");
++                desktop.press(end.id, "show");
++                closed(&desktop) == [end.id]
++            });
++        });
++        let folder = daemon.tmp.path().join("Downloads");
++        let at = |name: &str| format!("file://{}/{name}", folder.display());
++        assert_eq!(files, ["a%20b.txt", "2", "3"].map(at));
++        assert_eq!(token, "front");
++    }
++
++    #[test]
++    fn dragged_files_are_not_told_again_by_a_new_icon() {
++        if is_skipped() {
++            return;
++        }
++        let desktop = Desktop::start(PLASMA);
++        let daemon = start(&desktop, &["files", "be-controlled"], 100);
++        let peer = pair(&daemon, "a");
++        enter(&peer, 1, 1);
++        let_go(&peer, 1, 1);
++        file(&peer, "a", 1);
++        let end = wait_for(&desktop, "1 file is in Downloads", "From Stbudio.");
++        let icon = |on: bool| call(&daemon, "settings", json!({ "icon": on }));
++        icon(false);
++        wait_until("it goes with the icon", || closed(&desktop) == [end.id]);
++        wait_until("the icon has left", || desktop.connections() == 1);
++        let before = about_files(&desktop).len();
++        icon(true);
++        wait_until("the icon is back", || desktop.connections() == 2);
++        enter(&peer, 2, 2);
++        wait_for(&desktop, "2 files from Stbudio", HOVER);
++        assert_eq!(about_files(&desktop).len(), before + 1);
++    }
++
++    #[test]
++    fn dragged_files_are_not_mixed_with_others() {
++        if is_skipped() {
++            return;
++        }
++        let desktop = Desktop::start(PLASMA);
++        let daemon = start(&desktop, &["files", "be-controlled"], 100);
++        let peer = pair(&daemon, "a");
++        // The second one never comes.
++        file(&peer, "old", 2);
++        wait_until("the first one is here", || {
++            call(&daemon, "files", json!({}))["transfers"][0]["filesDone"] == 1
++        });
++        thread::sleep(Duration::from_millis(1100));
++        enter(&peer, 1, 1);
++        let_go(&peer, 1, 1);
++        file(&peer, "a", 1);
++        wait_for(&desktop, "1 file is in Downloads", "From Stbudio.");
++
++        // What comes together with "let go", but before it, is not the drop.
++        enter(&peer, 2, 2);
++        wait_for(&desktop, "2 files from Stbudio", HOVER);
++        let packet = |packet_type: &str, body: serde_json::Value| {
++            let body = body.as_object().cloned().expect("a map");
++            Packet::new(packet_type, body)
++        };
++        let ordinary = json!({ "filename": "ordinary" });
++        peer.send_together(&[
++            packet(packet::TYPE_SHARE, ordinary),
++            packet(packet::TYPE_KVM_PING, json!({ "route": 2, "files": 2 })),
++        ]);
++        for name in ["b", "c"] {
++            file(&peer, name, 2);
++        }
++        wait_for(&desktop, "2 files are in Downloads", "From Stbudio.");
++    }
++
++    #[test]
++    fn dragged_files_and_a_pop_up_that_is_gone() {
++        if is_skipped() {
++            return;
++        }
++        let mut desktop = Desktop::start(PLASMA);
++        let daemon = start(&desktop, &["files", "be-controlled"], 100);
++        let peer = pair(&daemon, "a");
++        enter(&peer, 1, 2);
++        wait_for(&desktop, "2 files from Stbudio", HOVER);
++        // The icon has read the number.
++        thread::sleep(A_MOMENT);
++        desktop.stop_service();
++        desktop.start_service(PLASMA, true);
++        let_go(&peer, 1, 2);
++        for name in ["a", "b"] {
++            file(&peer, name, 2);
++        }
++        let end = wait_for(&desktop, "2 files are in Downloads", "From Stbudio.");
++        assert_eq!(end.replaces, 0, "the old one is gone");
++
++        let mut route = 2;
++        let mut next = || {
++            route += 1;
++            enter(&peer, route, route);
++            let hover = wait_for(&desktop, &format!("{route} files from Stbudio"), HOVER);
++            let_go(&peer, route, 1);
++            file(&peer, "c", 1);
++            let end = wait_for(&desktop, "1 file is in Downloads", "From Stbudio.");
++            (hover, end)
++        };
++        // The user closes it. That counts as soon as the icon knows who shows it: later in each round.
++        let (mut last, mut pause) = (end, Duration::ZERO);
++        wait_until("a new one", || {
++            pause += Duration::from_millis(200);
++            thread::sleep(pause);
++            desktop.close(last.id, 2);
++            let (hover, end) = next();
++            last = end;
++            hover.replaces == 0
++        });
++        // The desktop does not show it after all.
++        desktop.during(During::Refuse);
++        assert_eq!(next().1.replaces, 0);
++    }
++
++    #[test]
++    fn dragged_files_and_a_slow_disk_that_says_the_folder_late() {
++        if is_skipped() {
++            return;
++        }
++        let desktop = Desktop::start(PLASMA);
++        let mut options = options(&desktop);
++        options.allow = &["files", "be-controlled"];
++        options
++            .env
++            .push(("DESKWEAVE_DISK_DELAY_MS", "3000".to_owned()));
++        let daemon = DaemonGuard::start(options);
++        let peer = pair(&daemon, "a");
++        enter(&peer, 1, 2);
++        thread::sleep(A_MOMENT);
++        enter(&peer, 2, 3);
++        wait_for(&desktop, "3 files from Stbudio", HOVER);
++        assert_eq!(about_files(&desktop).len(), 1, "the first one was over");
++    }
++
++    #[test]
++    fn dragged_files_that_do_not_arrive_say_why() {
++        if is_skipped() {
++            return;
++        }
++        let desktop = Desktop::start(PLASMA);
++        let daemon = start(&desktop, &["files", "be-controlled"], 100);
++        let peer = pair(&daemon, "a");
++        // The end comes before the desktop has said the number of the pop-up.
++        desktop.during(During::Wait(Duration::from_secs(1)));
++        enter(&peer, 1, 3);
++        let hover = wait_for(&desktop, "3 files from Stbudio", HOVER);
++        let_go(&peer, 1, 3);
++        file(&peer, "a", 3);
++        // The second one cannot be fetched: it has no port. The third one comes all the same.
++        let mut packet = Packet::ping(None);
++        packet.packet_type = packet::TYPE_SHARE.to_owned();
++        let body = json!({ "filename": "b", "numberOfFiles": 3 });
++        packet.body = body.as_object().cloned().expect("a map");
++        packet.payload_size = Some(5);
++        peer.send(&packet);
++        file(&peer, "c", 3);
++        let why = "From Stbudio. Something went wrong on the way.";
++        let end = wait_for(&desktop, "Not all of the 3 files arrived", why);
++        assert_eq!(end.id, hover.id);
++        assert_eq!(
++            end.actions,
++            ["show", "Show in folder"],
++            "the one that is here"
++        );
++        // The next drag takes the same one.
++        enter(&peer, 2, 1);
++        let body = "Let go to put it into Downloads.";
++        let next = wait_for(&desktop, "1 file from Stbudio", body);
++        assert_eq!(next.id, hover.id);
++        assert!(closed(&desktop).is_empty());
++    }
++
++    #[test]
++    fn dragged_files_that_never_come_leave_no_pop_up() {
++        if is_skipped() {
++            return;
++        }
++        let desktop = Desktop::start(PLASMA);
++        let daemon = start(&desktop, &["files", "be-controlled"], 100);
++        let mut peer = pair(&daemon, "a");
++        for (n, case) in (1..).zip(["escape", "leave", "late", "stopped", "silent", "link"]) {
++            if case == "late" {
++                // It is over before the desktop has said the number of the pop-up.
++                desktop.during(During::Wait(Duration::from_secs(1)));
++            }
++            enter(&peer, n, n + 1);
++            let shown = wait_for(&desktop, &format!("{} files from Stbudio", n + 1), HOVER);
++            match case {
++                "escape" => let_go(&peer, n, 0),
++                "leave" | "late" => say(&peer, packet::TYPE_KVM_LEAVE, json!({ "route": n })),
++                // The user stops the transfer.
++                "stopped" => {
++                    let_go(&peer, n, 4);
++                    file(&peer, "a", 4);
++                    wait_until("it is stopped", || {
++                        let list = call(&daemon, "files", json!({}));
++                        let id = list["transfers"][0]["id"].clone();
++                        let args = json!({ "cancel": id });
++                        let args = args.as_object().cloned().expect("a map");
++                        daemon.ipc_call("files", args).ok
++                    });
++                }
++                // The other computer said that they are let go, and then nothing.
++                "silent" => let_go(&peer, n, 5),
++                _ => peer.hang_up(),
++            }
++            let begin = Instant::now();
++            while !closed(&desktop).contains(&shown.id) {
++                assert!(begin.elapsed() < Duration::from_secs(30), "{case} stays");
++                thread::sleep(Duration::from_millis(20));
++            }
++            let closed = desktop
++                .closed()
++                .iter()
++                .filter(|id| **id == shown.id)
++                .count();
++            assert_eq!(closed, 1, "{case}");
++        }
++    }
++
++    #[test]
++    fn dragged_files_of_a_device_without_the_right_show_nothing() {
++        if is_skipped() {
++            return;
++        }
++        let desktop = Desktop::start(PLASMA);
++        let daemon = start(&desktop, &["be-controlled"], 100);
++        // It may control this computer, but not send files here.
++        let no_files = pair(&daemon, "a");
++        enter(&no_files, 1, 5);
++        let_go(&no_files, 1, 5);
++        // And this one the other way round.
++        let mut no_mouse = pair(&daemon, "b");
++        no_mouse.choose(&daemon, "deny", &["be-controlled"]);
++        no_mouse.choose(&daemon, "allow", &["files"]);
++        enter(&no_mouse, 1, 6);
++        let_go(&no_mouse, 1, 6);
++        file(&no_mouse, "a", 1);
++        wait_until("the file is here", || {
++            call(&daemon, "files", json!({}))["transfers"][0]["state"] == "done"
++        });
++        // With both rights the next one is shown, and nothing was before it.
++        no_mouse.choose(&daemon, "allow", &["be-controlled"]);
++        enter(&no_mouse, 1, 7);
++        wait_for(&desktop, "7 files from Stbudio", HOVER);
++        let shown = about_files(&desktop);
++        assert_eq!(shown.len(), 1, "{shown:?}");
++    }
++
++    #[test]
++    fn dragged_files_cannot_fill_the_screen() {
++        if is_skipped() {
++            return;
++        }
++        let desktop = Desktop::start(PLASMA);
++        let daemon = start(&desktop, &["files", "be-controlled"], 3000);
++        let peer = pair(&daemon, "a");
++        let begin = Instant::now();
++        for route in 1..=100 {
++            enter(&peer, route, 2);
++            let_go(&peer, route, 1);
++            file(&peer, "a", 1);
++            say(&peer, packet::TYPE_KVM_LEAVE, json!({ "route": route }));
++            thread::sleep(Duration::from_millis(10));
++        }
++        // Slowly enough that the icon sees each of them.
++        for route in 101..=106 {
++            enter(&peer, route, route);
++            thread::sleep(Duration::from_millis(600));
++        }
++        enter(&peer, 107, 7);
++        wait_for(&desktop, "7 files from Stbudio", HOVER);
++        let drags = 1 + begin.elapsed().as_millis() / 3000;
++        let shown = about_files(&desktop);
++        let titles = shown.iter().filter(|s| s.body == HOVER).map(|s| &s.title);
++        let titles: std::collections::HashSet<_> = titles.collect();
++        assert!(shown.len() as u128 <= 3 * drags, "{shown:?}");
++        assert!(titles.len() as u128 <= drags, "{titles:?} of {drags}");
++        let ids: std::collections::HashSet<_> = shown.iter().map(|s| s.id).collect();
++        assert!(ids.len() as u128 <= drags, "one for each");
++    }
++}
 diff --git a/crates/deskweave/tests/kvm_capture.rs b/crates/deskweave/tests/kvm_capture.rs
 index 04078e8..5ff42a2 100644
 --- a/crates/deskweave/tests/kvm_capture.rs
