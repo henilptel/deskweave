@@ -187,7 +187,7 @@ if os.environ.get("PART") == "no-xwayland":
                "systemd-run", "--user", "--scope", "-q", "--", "env"] + keep
 helped = subprocess.run(["gnome-shell", "--help"], capture_output=True, text=True).stdout
 shell = subprocess.Popen(
-    as_unit + ["gnome-shell", "--headless"] + ["--wayland"] * ("--wayland " in helped) + [ "--unsafe-mode", "--virtual-monitor", "%dx%d" % (W, H),
+    as_unit + ["gnome-shell", "--headless"] + ["--wayland"] * ("--wayland " in helped) + [ "--unsafe-mode", "--virtual-monitor", "%dx%d" % (W, H)] + ["--virtual-monitor", "%dx%d" % (W, H)] * (os.environ.get("PARTS") == "wrong") + [
      "--wayland-display", "wayland-try"], stdout=shell_log, stderr=subprocess.STDOUT)
 bus = Gio.bus_get_sync(Gio.BusType.SESSION)
 

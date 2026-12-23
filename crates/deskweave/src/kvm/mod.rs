@@ -3,6 +3,12 @@
 pub mod capture;
 pub mod crossing;
 pub mod drive;
+#[cfg(target_os = "linux")]
+mod edge_input;
+#[cfg(target_os = "linux")]
+mod edge_layer;
+#[cfg(all(target_os = "linux", feature = "kvm-portal"))]
+mod edge_portal;
 pub mod keys;
 pub mod lane;
 #[cfg(any(target_os = "macos", test))]

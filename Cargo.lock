@@ -933,13 +933,13 @@ dependencies = [
 name = "deskweave"
 version = "0.1.0"
 dependencies = [
+ "ashpd",
  "core-foundation 0.10.1",
  "core-graphics 0.25.0",
  "deskweave-core",
  "env_logger",
  "futures-core",
  "if-addrs",
- "input-capture",
  "input-emulation",
  "input-event",
  "libc",
@@ -948,6 +948,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "rcgen",
+ "reis",
  "ring",
  "rustls",
  "serde",
@@ -2249,35 +2250,6 @@ dependencies = [
  "libc",
  "log",
  "udev",
-]
-
-[[package]]
-name = "input-capture"
-version = "0.4.0"
-source = "git+https://github.com/feschber/lan-mouse?rev=e2b0f9b423b23bf9e9603422eda9872f4dd577ee#e2b0f9b423b23bf9e9603422eda9872f4dd577ee"
-dependencies = [
- "ashpd",
- "async-trait",
- "bitflags 2.13.2",
- "core-foundation 0.10.1",
- "core-foundation-sys",
- "core-graphics 0.25.0",
- "futures",
- "futures-core",
- "input-event",
- "keycode",
- "libc",
- "log",
- "once_cell",
- "reis",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "wayland-client",
- "wayland-protocols",
- "wayland-protocols-wlr",
- "windows 0.61.3",
 ]
 
 [[package]]
@@ -4747,19 +4719,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
- "tokio",
-]
-
-[[package]]
-name = "tokio-util"
-version = "0.7.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ae9cec805b01e8fc3fd2fe289f89149a9b66dd16786abd8b19cfa7b48cb0098"
-dependencies = [
- "bytes",
- "futures-core",
- "futures-sink",
- "pin-project-lite",
  "tokio",
 ]
 

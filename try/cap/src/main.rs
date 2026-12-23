@@ -119,6 +119,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut activated = std::pin::pin!(portal.receive_activated().await?);
     let mut deactivated = std::pin::pin!(portal.receive_deactivated().await?);
     let mut disabled = std::pin::pin!(portal.receive_disabled().await?);
+    let mut closed = std::pin::pin!(session.receive_closed().await?);
+    let dbus = ashpd::zbus::Connection::session().await?;
+    let names = ashpd::zbus::fdo::DBusProxy::new(&dbus).await?;
+    let mut owner = names.receive_name_owner_changed_with_args(&[(0, "org.freedesktop.portal.Desktop")]).await?;
     let mut changed = std::pin::pin!(portal.receive_zones_changed().await?);
     let zones = portal.zones(&session, GetZonesOptions::default()).await?.response()?;
     let right = zones.regions().iter().map(|r| r.x_offset() + r.width() as i32).max().ok_or("no zone")?;
@@ -190,6 +194,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Some(e) = deactivated.next() => say!("deactivated {:?}", e.activation_id()),
+            Some(_) = closed.next() => say!("session closed"),
+            Some(e) = owner.next() => say!("portal owner now {:?}", e.args().map(|a| a.new_owner().is_some())),
             Some(_) = disabled.next() => say!("disabled"),
             Some(e) = changed.next() => say!("zones changed {:?}", e.zone_set()),
             line = lines.next_line() => {
@@ -208,6 +214,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Some("unprobe") => stop.store(true, SeqCst),
                     Some("disable") => { portal.disable(&session, DisableOptions::default()).await?; say!("disabled by us") }
                     Some("enable") => { portal.enable(&session, EnableOptions::default()).await?; say!("enabled") }
+                    // The same session, with its edges set once more.
+                    Some("barriers") => {
+                        let zones = portal.zones(&session, GetZonesOptions::default()).await?.response()?;
+                        let right = zones.regions().iter().map(|r| r.x_offset() + r.width() as i32).max().unwrap_or(0);
+                        let r = zones.regions().iter().find(|r| r.x_offset() + r.width() as i32 == right).ok_or("no zone")?;
+                        let line = (right, r.y_offset(), right, r.y_offset() + r.height() as i32 - 1);
+                        let b = [Barrier::new(NonZero::new(7).unwrap(), line)];
+                        let set = portal.set_pointer_barriers(&session, &b, zones.zone_set(), SetPointerBarriersOptions::default()).await?.response();
+                        say!("set again at {right}: {:?}", set.map(|s| s.failed_barriers().len()));
+                        say!("enable again: {:?}", portal.enable(&session, EnableOptions::default()).await);
+                    }
                     Some("quit") => { session.close().await?; say!("closed"); return Ok(()) }
                     _ => {}
                 }

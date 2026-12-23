@@ -23,7 +23,7 @@ def answer_portal(name, known, share=True):
     log("portal:", name, new())
     _t, _c, x, y, w, h = new()[-1]
     if share:
-        for dy in SWITCH:
+        for dy in ([157] if "Remote" in _t else SWITCH):
             mouse.to(x + w - 80, y + dy)
             shot("portal-" + name)
             mouse.button(True)
@@ -45,7 +45,7 @@ class Cap(App):
         known = [w[:2] for w in windows()]
         env = dict(os.environ, WAYLAND_DISPLAY="wayland-try", DISPLAY=x11_name or "", TOKEN=OUT + "/token")
         self.name, self.lines, self.rest, self.quiet = name, [], b"", ("ei motion",)
-        self.p = subprocess.Popen([HERE + "/cap/target/release/cap"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.p = subprocess.Popen([HERE + "/bins/cap"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=open("%s/%s.err" % (OUT, name), "w"), env=env)
         os.set_blocking(self.p.stdout.fileno(), False)
         apps.append(self)
@@ -122,6 +122,7 @@ def drag_titlebar(title):
 
 
 def mark_text(name):
+    name = getattr(name, "name", name)
     x, y, _w, _h = frame(name)
     mouse.to(x + 200, y + 200)
     mouse.button(True)
@@ -135,6 +136,7 @@ def mark_text(name):
 
 
 def scroll_bar(name):
+    name = getattr(name, "name", name)
     x, y, w, _h = frame(name)
     mouse.to(x + w - 7, y + 62)
     mouse.button(True)
@@ -373,6 +375,124 @@ def race(inside, px, escape=True):
                total, len(ended), median(ended), to_capture, crossed, back / max(crossed, 1), let_go, dropped, median(reply)))
 
 
+def still(app, what):
+    """Does the program go on marking or scrolling with no button held?"""
+    n = app.count(what)
+    x, y, _w, _h = frame(app.name)
+    for dx, dy in ((100, 90), (200, 200), (90, 120)):
+        mouse.to(x + dx, y + dy)
+    pump(0.1)
+    return app.count(what) > n
+
+
+def screens(two):
+    """Turns the second screen on or off."""
+    dc = ("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig")
+    serial, monitors, _logical, _props = call(*dc, "GetCurrentState")
+    logical = []
+    for i, m in enumerate(monitors[:2 if two else 1]):
+        mode = next(x[0] for x in m[1] if x[6].get("is-current") or x[6].get("is-preferred") or True)
+        logical.append((i * W, 0, 1.0, 0, i == 0, [(m[0][0], mode, {})]))
+    call(*dc, "ApplyMonitorsConfig", "(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, logical, {}))
+    pump(1)
+
+
+def works(what):
+    """Does the edge take the input, with motion and buttons, and give it back?"""
+    mouse.to(1000, 650)
+    try:
+        ok = edge.push(must=False, step=40)
+        n = len(edge.lines)
+        mouse.by(5, 0)
+        mouse.button(True)
+        mouse.button(False)
+        pump(0.1)
+        got = "motion %s, buttons %d" % (bool(edge.has("ei motion", n)), len(edge.has("ei button", n)))
+        at = mouse.where()[:2]
+        if edge.active:
+            edge.release()
+        pump(0.1)
+        free = mouse.where()[:2]
+        mouse.by(-300, 0)
+        pump(0.1)
+        answer("W", what, "taken %s, %s, at %s, given back %s" % (ok, got, at, mouse.where()[0] < free[0] - 200))
+    except Exception as e:
+        answer("W", what, "FAILED %s, cap ended: %s, %s" % (e, edge.p.poll(), edge.lines[-3:]))
+
+
+def home_after(what, do):
+    """While the input is captured, something dies. Does the pointer come home?"""
+    mouse.to(1000, 650)
+    if not edge.push(must=False, step=40):
+        answer("W", what, "BROKEN not taken")
+        return
+    n = len(edge.lines)
+    start = time.monotonic()
+    do()
+    home = None
+    while time.monotonic() < start + 6:
+        before = mouse.where()[0]
+        mouse.by(-20, 0)
+        pump(0.02)
+        if mouse.where()[0] < before - 5:
+            home = (time.monotonic() - start) * 1000
+            break
+    answer("W", what, "home after %s ms; told: %s; the program: %s" % (
+        home and round(home), [l.split(" ", 1)[1][:70] for l in edge.lines[n:] if "ei motion" not in l][:6], edge.p.poll()))
+
+
+def again(share=True):
+    global edge
+    if edge in apps:
+        apps.remove(edge)
+    if edge.p.poll() is None:
+        edge.p.terminate()
+        edge.p.wait(5)
+    pump(0.5)
+    edge = Cap("cap-again-%d" % len(answers))
+
+
+def wrong():
+    works("at the start, two screens")
+    edge.tell("barriers")
+    pump(0.5)
+    works("the edges set again on the same session")
+    n = len(edge.lines)
+    screens(False)
+    answer("W", "the second screen goes: told", [l.split(" ", 1)[1][:70] for l in edge.lines[n:]])
+    works("  then, with nothing done")
+    edge.tell("barriers")
+    pump(0.5)
+    works("  the edges set again on the same session")
+    n = len(edge.lines)
+    screens(True)
+    answer("W", "the second screen comes: told", [l.split(" ", 1)[1][:70] for l in edge.lines[n:]])
+    edge.tell("barriers")
+    pump(0.5)
+    works("  the edges set again on the same session")
+    edge.tell("disable")
+    pump(0.3)
+    edge.tell("enable")
+    pump(0.3)
+    works("Disable and Enable")
+    again()
+    home_after("a screen goes while captured", lambda: screens(False))
+    again()
+    home_after("our program is killed while captured", lambda: edge.p.kill())
+    again()
+    home_after("our program stands still while captured", lambda: edge.p.send_signal(19))
+    edge.p.send_signal(18)
+    again()
+    home_after("the portal is killed while captured", lambda: subprocess.run(["pkill", "-9", "-f", "libexec/xdg-desktop-portal$"]))
+    again()
+    home_after("the portal's GNOME part is killed while captured", lambda: subprocess.run(["pkill", "-9", "-f", "xdg-desktop-portal-gnome"]))
+    again()
+    log("shield:", js("String(!!Main.screenShield) + ' ' + Main.sessionMode.currentMode"))
+    home_after("the screen is locked while captured", lambda: js("Main.screenShield ? (Main.screenShield.lock(false), 1) : 0"))
+    shot("locked")
+    known = [w[:2] for w in windows()]
+
+
 # --- go
 
 SWITCH = [int(v) for v in os.environ.get("SWITCH", "123").split()]
@@ -405,6 +525,13 @@ try:
     eis.append(hand)
     wait("a keyboard to send Escape with", lambda: hand.keyboard and hand.pointer)
     arrange()
+    if "real" in PARTS:
+        NO_X = False
+        exec(compile(open(HERE + "/real.py").read(), "real.py", "exec"), globals())
+        edge = type("NoEdge", (), {"active": False})()
+        for version in os.environ.get("VERSIONS", "before own").split():
+            measure(version, True, ROUNDS)
+        raise SystemExit
     edge = Cap()
     shot("start")
     if "held" in PARTS:
@@ -417,6 +544,8 @@ try:
             scene("race %s %s" % (inside, px))
             race(inside, px)
         race(200, 4, False)
+    if "wrong" in PARTS:
+        wrong()
     if "ask" in PARTS:
         # Started again: is the question asked again?
         for i in range(3):

@@ -27,7 +27,6 @@ strip = "symbols"
 [profile.release.package]
 "*".opt-level = 3
 ashpd.opt-level = "s"
-input-capture.opt-level = "s"
 input-emulation.opt-level = "s"
 reis.opt-level = "s"
 zbus.opt-level = "s"
