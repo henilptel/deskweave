@@ -81,18 +81,27 @@ def both(what, way="right", start=(1200, 650), over=None, times=5):
     push_held(what + ", marking", way, lambda: fresh(marks), over, times)
 
 
+def mark_at_edge():
+    """The window is at the edge. The click first: a press on marked text would drag it."""
+    place("marks", 920, 330)
+    x, y, _w, _h = frame("marks")
+    mouse.to(x + 200, y + 200)
+    mouse.button(True)
+    mouse.button(False)
+    pump(0.6)
+    mouse.to(x + 60, y + 80)
+    mouse.do("NotifyPointerButton", "(ib)", (LEFT, True))
+    for _i in range(6):
+        mouse.by(10, 5)
+        pump(0.02)
+
+
 def click_after(what, way, delays=(0, 5, 20, 100)):
     """Marked text is held at the edge and let go, and then the same place is clicked."""
     got = []
     for ms in delays:
         for _ in range(3):
-            place("marks", 920, 330)
-            x, y, _w, _h = frame("marks")
-            mouse.to(x + 60, y + 80)
-            mouse.do("NotifyPointerButton", "(ib)", (LEFT, True))
-            for _i in range(6):
-                mouse.by(10, 5)
-                pump(0.02)
+            mark_at_edge()
             pushing(way)
             pump(0.4)
             mouse.stop()
@@ -111,13 +120,7 @@ def click_after(what, way, delays=(0, 5, 20, 100)):
 
 
 def frozen():
-    place("marks", 920, 330)
-    x, y, _w, _h = frame("marks")
-    mouse.to(x + 60, y + 80)
-    mouse.do("NotifyPointerButton", "(ib)", (LEFT, True))
-    for _i in range(6):
-        mouse.by(10, 5)
-        pump(0.02)
+    mark_at_edge()
     log("before the push:", strips_there())
     pushing("right")
     for _i in range(8):
@@ -295,12 +298,16 @@ try:
         for way in (None, "left", "top"):
             corner(way)
         both("top")  if False else None
+    if "xmarks" in MORE:
+        for when in ("early", "late"):
+            seen = [one(a, "marking in an X11 program", when) for _ in range(30)]
+            answer("m11", "marking in an X11 program, " + when, ", ".join("%s %d" % (k, sum(bool(r[k]) for r in seen)) for k in seen[0]))
     if "hurry" in MORE:
         both("plain", times=1)
         hurry()
     if "frozen" in MORE:
         import faulthandler
-        faulthandler.dump_traceback_later(200, exit=True)
+        faulthandler.dump_traceback_later(300, exit=True)
         both("plain", times=2)
         frozen()
         click_after("right", "right")
