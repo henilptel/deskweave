@@ -178,12 +178,100 @@ def asks(version):
         pump(1)
 
 
+MORE = os.environ.get("MORE", "").split()
+
+
+def emergency():
+    for code, down in ((125, True), (42, True), (1, True), (1, False), (42, False), (125, False)):
+        mouse.do("NotifyKeyboardKeycode", "(ub)", (code, down))
+        pump(0.03)
+
+
+def comes_home(limit=5):
+    """After how many ms the pointer is home. None: not in time."""
+    start = time.monotonic()
+    while time.monotonic() < start + limit:
+        before = mouse.where()[0]
+        mouse.by(-20, 0)
+        pump(0.02)
+        if mouse.where()[0] < before - 5:
+            return round((time.monotonic() - start) * 1000)
+    return None
+
+
+def pushes(a, way, x, y):
+    """Crosses at this edge, with the shortcut home, twice."""
+    from_here, n = {"left": (-4, 0), "top": (0, -4)}[way], 0
+    for _ in range(2):
+        mouse.to(x, y)
+        pump(0.6)
+        k, end = a.count("kvm: driving"), time.monotonic() + 3
+        while time.monotonic() < end and a.count("kvm: driving") == k:
+            mouse.by(*from_here)
+            pump(0.004)
+        n += a.count("kvm: driving") > k
+        go_home(a)
+        pump(0.3)
+    return "%d of 2, home again at %s" % (n, mouse.where()[:2])
+
+
+def stuck(version):
+    a, b = pair(version, True)
+    idb = a.device("device_id") or a.device("id")
+    try:
+        answer("q6", version + ": a bare push crosses", bare(a, 3))
+        home_when(version, a, "Super+Shift+Escape", emergency, lambda: None)
+        home_when(version, a, "Super+Shift+Escape once more", emergency, lambda: None)
+        for way, x, y in (("left", 100, 400), ("top", 640, 100)):
+            n = dialogs(a, lambda: a.cli("kvm", "place", idb, way))
+            answer("q6", "%s | the other computer is at the %s" % (version, way), "asked %d times; crosses %s" % (n, pushes(a, way, x, y)))
+        n = dialogs(a, lambda: a.cli("kvm", "place", idb, "right"))
+        answer("q6", "%s | and to the right" % version, "asked %d times; crosses %s" % (n, crosses(a)))
+        for last in ("the part is killed", "Super+Shift+Escape"):
+            mouse.to(1200, 650)
+            pump(0.6)
+            n = a.count("kvm: driving")
+            mouse.keep_pushing()
+            ok = wait("driving", lambda: a.count("kvm: driving") > n, 3, must=False)
+            mouse.stop()
+            pump(0.2)
+            kill("xdg-desktop-portal-gnome", "-STOP")()
+            pump(0.1)
+            keys_home()
+            first = comes_home()
+            log("   status:", state(a))
+            then = None
+            if first is None:
+                (kill("xdg-desktop-portal-gnome") if "killed" in last else emergency)()
+                then = comes_home()
+            answer("q6", "%s | GNOME's part stands still, then Ctrl twice (crossed: %s)" % (version, ok),
+                   "home after %s ms; if not, %s: after %s ms" % (first, last, then))
+            kill("xdg-desktop-portal-gnome")()
+            pump(1)
+            n = dialogs(a, lambda: allow(a, idb))
+            answer("q6", "%s |   allowed again" % version, "asked %d times; crosses %s" % (n, crosses(a)))
+    except Exception as e:
+        traceback.print_exc()
+        answers.append("BROKEN stuck %s: %s" % (version, e))
+        shot("broken-stuck")
+    finally:
+        for line in [l for l in a.lines() if "kvm" in l][-60:]:
+            log("  A:", line[:200])
+        for d in (a, b):
+            d.p.terminate()
+            d.p.wait(10)
+        pump(1)
+
+
 watcher = subprocess.Popen("exec dbus-monitor --session \"interface='org.freedesktop.portal.InputCapture'\" "
                            "\"interface='org.freedesktop.portal.Session'\" \"interface='org.freedesktop.impl.portal.Session'\" "
                            "\"interface='org.freedesktop.portal.Request'\" > %s/bus.txt 2>&1" % OUT, shell=True)
 try:
     for version in os.environ.get("VERSIONS", "strip own").split():
-        asks(version)
+        if "only" not in MORE:
+            asks(version)
+        if "stuck" in MORE:
+            stuck(version)
 finally:
     watcher.terminate()
     print("--- bus")
