@@ -56,6 +56,8 @@ def one(a, b, kind, speed, let_go_after=None):
     n, drops, keys = a.count("kvm: driving"), target.count("DROP"), source.count("key")
     deletes = app.count("drag-end delete=True")
     ends = app.count("drag-end")
+    has = lambda what: sum(what in line for line in a.lines())
+    failed, eaten = has("given up after"), has("DIAG the Escape came to us")
     if len(speed) > 2:
         mouse.to(1240, 300)
         pump(0.1)
@@ -82,7 +84,8 @@ def one(a, b, kind, speed, let_go_after=None):
     still = a.count("kvm: driving") > a.count("the pointer is back")
     go_home(a)
     pump(0.3)
-    seen = {"crossed": out, "files arrived": got == files and files > 0, "too few or too many arrived": got not in (0, files),
+    failed, eaten = has("given up after") - failed, has("DIAG the Escape came to us") - eaten
+    seen = {"crossed": out, "AT THE FIRST ATTEMPT": out and not failed, "attempts that failed": failed, "Escapes that came to us": eaten, "files arrived": got == files and files > 0, "too few or too many arrived": got not in (0, files),
             "still there after the drop": still and out, "dropped at home": target.count("DROP") > drops,
             "an original is gone": not originals(), "asked to delete": app.count("drag-end delete=True") > deletes,
             "drag ended for the program": app.count("drag-end") > ends}
@@ -100,6 +103,16 @@ def one(a, b, kind, speed, let_go_after=None):
     return seen, ms
 
 
+def stuck():
+    """The program with the files stands still from now on, and goes on later."""
+    start_drag(source)
+    source.p.send_signal(19)
+    threading.Timer(2, lambda: source.p.send_signal(18)).start()
+
+
+KINDS["file, its program hangs"] = (stuck, 0)
+
+
 def many_times(a, b, name, kind, speed, times, **more):
     total, took, broken = {}, [], 0
     for _ in range(times):
@@ -107,7 +120,7 @@ def many_times(a, b, name, kind, speed, times, **more):
         try:
             seen, ms = one(a, b, kind, speed, **more)
             for k, v in seen.items():
-                total[k] = total.get(k, 0) + bool(v)
+                total[k] = total.get(k, 0) + int(v)
             if seen["crossed"]:
                 took.append(ms)
             want = KINDS[kind][1] > 0 or kind == "nothing"
@@ -169,6 +182,7 @@ def drags(version):
         for kind in KINDS:
             many_times(a, b, kind, kind, HAND, ROUNDS)
         many_times(a, b, "file, fast", "file", FAST, ROUNDS)
+        many_times(a, b, "file, its program hangs", "file, its program hangs", HAND, ROUNDS)
         for px, speed in SLOW.items():
             for kind in ("nothing", "file"):
                 many_times(a, b, "%s, %d px/s" % (kind, px), kind, speed, 5)
