@@ -1,0 +1,12 @@
+name: try
+on:
+  push:
+    branches: ['try/**']
+permissions:
+  contents: read
+jobs:
+  hello:
+    runs-on: macos-26-intel
+    timeout-minutes: 3
+    steps:
+      - run: sw_vers; sleep 30
