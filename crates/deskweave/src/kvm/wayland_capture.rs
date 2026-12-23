@@ -41,6 +41,7 @@ type Answer = Pin<Box<dyn Future<Output = Result<Home, String>>>>;
 
 /// The strip stays for so long after the last push.
 const STRIP: Duration = Duration::from_secs(5);
+const FREE: Duration = Duration::from_millis(300);
 
 /// How long a [`Repair`] waits for the edge to take the input again, which takes a few milliseconds.
 const TAKE_AGAIN: Duration = Duration::from_millis(100);
@@ -149,6 +150,9 @@ pub struct WaylandCapture {
     asking: Option<Answer>,
     /// A button is held as long as the pointer does not get into it.
     strip: Option<(Strip, Instant)>,
+    /// The pointer got into the strip a moment ago, so until then nothing is held. GNOME 51 lets it in
+    /// only when the input is given back, and the next touch of the edge must not ask again.
+    free_until: Option<Instant>,
     /// Not asked before this.
     ask_from: Option<Instant>,
     /// The buttons that were pressed since the input is ours.
@@ -203,6 +207,7 @@ impl WaylandCapture {
             ask,
             asking: None,
             strip: None,
+            free_until: None,
             ask_from: None,
             pressed: Vec::new(),
             missed: Vec::new(),
@@ -292,15 +297,18 @@ impl WaylandCapture {
             let gone = async {
                 match strip {
                     Some((strip, until)) => {
-                        let _ = tokio::time::timeout_at((*until).into(), strip.entered()).await;
+                        let entered = strip.entered();
+                        let entered = tokio::time::timeout_at((*until).into(), entered).await;
+                        matches!(entered, Ok(Ok(())))
                     }
                     None => std::future::pending().await,
                 }
             };
             let event = tokio::select! {
                 biased;
-                () = gone => {
+                entered = gone => {
                     self.strip = None;
+                    self.free_until = entered.then(|| Instant::now() + FREE);
                     continue;
                 }
                 event = told => event,
@@ -438,6 +446,9 @@ impl WaylandCapture {
             if let Some((_, until)) = &mut self.strip {
                 *until = Instant::now() + STRIP;
                 return Some(held_push(edge));
+            }
+            if self.free_until > Some(Instant::now()) {
+                return None;
             }
             let ask = self.ask.filter(|_| self.ask_from <= Some(Instant::now()));
             self.asking = ask.map(|ask| ask(edge));

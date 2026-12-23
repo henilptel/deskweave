@@ -70,6 +70,8 @@ pub struct Strip {
 
 /// So wide is a strip, and so far away from it the old place of the pointer is put.
 const WIDE: u16 = 2;
+/// The pointer gets in with the next picture, or never.
+const ENTER: Duration = Duration::from_millis(35);
 const AWAY: i16 = 40;
 
 impl Strip {
@@ -158,7 +160,7 @@ pub async fn held_at_home(
         Ok(Ok(Ok(Err(e)))) => return Err(e),
         _ => return Err("no answer in time".to_owned()),
     };
-    match tokio::time::timeout(limit, strip.entered()).await {
+    match tokio::time::timeout(ENTER, strip.entered()).await {
         Ok(entered) => entered.map(|()| Home::Free),
         Err(_) => Ok(Home::Held(Some(strip))),
     }
