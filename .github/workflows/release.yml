@@ -1,9 +1,10 @@
 name: try
 on:
   push:
-    branches: [try/release]
+    branches: ['try/**']
 
-permissions: {}
+permissions:
+  contents: read
 
 # One at a time, on any branch: a second one waits.
 concurrency:
