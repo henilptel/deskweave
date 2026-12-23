@@ -22,6 +22,7 @@ status=0
 env HOME="$dir" XDG_RUNTIME_DIR="$dir/run" XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=GNOME TRY_DIR="$dir" \
   timeout --kill-after 10 "${LIMIT:-300}" dbus-run-session -- \
   /usr/bin/python3 -u "$here/gnome-desktop-test.py" "$bin" "${2:-3}" || status=$?
+grep -h 'DIAG\|dragged:' "$dir"/*.log || true
 if [[ $status != 0 ]]; then
   echo "exit code $status"
   tail -n 40 "$dir"/*.log

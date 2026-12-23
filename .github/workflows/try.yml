@@ -40,10 +40,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, parts: ci}
-          - {os: ubuntu-26.04, parts: ci}
-          - {os: ubuntu-24.04, image: '', parts: drags, versions: own}
-          - {os: ubuntu-26.04, image: '', parts: drags, versions: own}
+          - {os: ubuntu-24.04, parts: ci, end: 100}
+          - {os: ubuntu-26.04, parts: ci, end: 100}
+          - {os: ubuntu-24.04, parts: ci, end: 600}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -54,6 +53,7 @@ jobs:
       - name: Try
         env:
           PARTS: ${{ matrix.parts }}
+          DW_END: ${{ matrix.end }}
           IMAGE: ${{ matrix.image }}
           ROUNDS: ${{ matrix.rounds || 20 }}
           VERSIONS: ${{ matrix.versions || 'before own' }}

@@ -25,7 +25,8 @@ pub const INSIDE: f64 = 200.0;
 /// Until the desktop says that it has the input again.
 const HOME_WAIT: Duration = Duration::from_secs(1);
 /// From Escape until the drag has ended. It took 3 ms.
-const END_WAIT: Duration = Duration::from_millis(600);
+#[allow(dead_code)]
+const END_WAIT: Duration = Duration::from_millis(100);
 /// From then until the pointer is at the edge again. After an ordinary drop GNOME refuses the list, too,
 /// so later something else may be dragged.
 const REACH_WAIT: Duration = Duration::from_millis(500);
@@ -171,7 +172,7 @@ impl Ending {
         };
         match (&self.step, seen) {
             (Step::GivingBack, Seen::Home) => {
-                (self.step, self.until) = (Step::Escaped, now + END_WAIT);
+                (self.step, self.until) = (Step::Escaped, now + Duration::from_millis(std::env::var("DW_END").ok().and_then(|v| v.parse().ok()).unwrap_or(600)));
                 Todo::Escape
             }
             (_, Seen::LetGo) => {
