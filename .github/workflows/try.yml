@@ -1,0 +1,40 @@
+name: try
+on:
+  push:
+    branches: ['try/**']
+permissions:
+  contents: read
+concurrency:
+  group: try-own-capture
+  cancel-in-progress: true
+jobs:
+  held:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, image: '', parts: held}
+          - {os: ubuntu-24.04, image: '', parts: race ask}
+          - {os: ubuntu-26.04, image: '', parts: held}
+          - {os: ubuntu-26.04, image: '', parts: race ask}
+          - {os: ubuntu-24.04, image: 'ubuntu:26.10', parts: held}
+          - {os: ubuntu-24.04, image: 'ubuntu:26.10', parts: race ask}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: cd try/cap && cargo build --release --locked 2>&1 | tail -3
+      - name: Try
+        env:
+          PARTS: ${{ matrix.parts }}
+          IMAGE: ${{ matrix.image }}
+        run: exec sh try/job.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: logs-${{ strategy.job-index }}
+          path: /tmp/try/out
+          retention-days: 7
