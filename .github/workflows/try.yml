@@ -1,0 +1,51 @@
+name: try
+on:
+  push:
+    branches: ['try/**']
+permissions:
+  contents: read
+concurrency:
+  group: try-small
+  cancel-in-progress: true
+jobs:
+  mac:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: How long a short sleep takes
+        run: |
+          python3 - <<'P'
+          import time
+          for ms in (1, 4, 8, 13, 17, 100):
+              t = time.time()
+              for _ in range(50): time.sleep(ms / 1000)
+              print(ms, "ms takes", round((time.time() - t) * 20, 1), "ms")
+          P
+      - run: cargo test -p deskweave --test files --locked --no-run
+      - name: The new one by itself, then the other two
+        run: |
+          for t in slow_disks_stop a_disk_that_needs files_and_folders; do cargo test -p deskweave --test files --locked $t 2>&1 | grep "test result"; done
+      - name: The new ones while the sending program stands still again and again
+        if: success() || failure()
+        run: |
+          P=$(cargo test -p deskweave --test files --locked --no-run 2>&1 | sed -n 's/.*Executable.*(\(.*\))/\1/p')
+          cd crates/deskweave; bad=0
+          for gap in 0.9 0.9 0.9 3 3 3; do for t in slow_disks_stop a_disk_that_needs; do
+            "$GITHUB_WORKSPACE/$P" $t > out 2>&1 & c=$!
+            sleep 2
+            while kill -0 $c 2> /dev/null; do sleep $gap; pkill -STOP -o -x deskweaved && sleep 1.7 || true; pkill -CONT -x deskweaved || true; done
+            wait $c || true
+            echo "gap $gap: $(grep "test result" out)"; grep "error: \|incomplete" out || true
+          done; done
+      - name: The tests of main
+        if: success() || failure()
+        run: |
+          git show e905517:crates/deskweave/tests/files.rs > crates/deskweave/tests/files.rs
+          cargo test -p deskweave --test files --locked slow_disks_stop 2>&1 | grep "test result"
+          cargo test -p deskweave --test files --locked 2>&1 | grep "test result"
