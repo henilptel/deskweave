@@ -562,6 +562,12 @@ try:
         edge = type("NoEdge", (), {"active": False})()
         exec(compile(open(HERE + "/more.py").read(), "more.py", "exec"), globals())
         raise SystemExit
+    if "asks" in PARTS:
+        NO_X = False
+        exec(compile(open(HERE + "/real.py").read(), "real.py", "exec"), globals())
+        edge = type("NoEdge", (), {"active": False})()
+        exec(compile(open(HERE + "/asks.py").read(), "asks.py", "exec"), globals())
+        raise SystemExit
     if "real" in PARTS:
         NO_X = False
         exec(compile(open(HERE + "/real.py").read(), "real.py", "exec"), globals())

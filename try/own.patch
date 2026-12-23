@@ -1,0 +1,1050 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 8f24d40..e6df32f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -948,6 +948,7 @@ dependencies = [
+  "objc2-app-kit 0.3.2",
+  "objc2-foundation 0.3.2",
+  "rcgen",
++ "reis",
+  "ring",
+  "rustls",
+  "serde",
+diff --git a/crates/deskweave/Cargo.toml b/crates/deskweave/Cargo.toml
+index c09f4e9..a54bc0b 100644
+--- a/crates/deskweave/Cargo.toml
++++ b/crates/deskweave/Cargo.toml
+@@ -24,7 +24,7 @@ kvm = [
+     "dep:core-foundation", "dep:objc2",
+ ]
+ # GNOME and KDE on Wayland. Does nothing on macOS.
+-kvm-portal = ["kvm", "input-emulation/libei", "input-capture/libei"]
++kvm-portal = ["kvm", "input-emulation/libei", "input-capture/libei", "dep:reis", "dep:zbus"]
+ # Files over the edge. The switch is there only on macOS until part 2 of plan 07c.
+ drag = ["files", "kvm", "dep:objc2-foundation", "dep:objc2-app-kit", "objc2-foundation/NSURL", "objc2-app-kit/NSPasteboardItem", "core-graphics/elcapitan"]
+ notifications = ["dep:zbus"]
+@@ -69,6 +69,8 @@ futures-core = { version = "=0.3.34", optional = true, default-features = false
+ 
+ # Already in the tree. One version for both, or two D-Bus stacks are linked.
+ zbus = { version = "=5.19.0", optional = true, default-features = false, features = ["tokio"] }
++# Already in the tree, through `input-capture`.
++reis = { version = "=0.7.1", optional = true, default-features = false, features = ["tokio"] }
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+ core-foundation = { version = "=0.10.1", optional = true, default-features = false }
+diff --git a/crates/deskweave/src/kvm/capture.rs b/crates/deskweave/src/kvm/capture.rs
+index d0990f6..5033e84 100644
+--- a/crates/deskweave/src/kvm/capture.rs
++++ b/crates/deskweave/src/kvm/capture.rs
+@@ -39,6 +39,8 @@ pub enum Captured {
+     Lost(Reason),
+     /// The capture ended, and cannot be used any more.
+     Closed(Reason),
++    /// The screens or the edges have changed, and this desktop needs a new capture for that.
++    Anew,
+ }
+ 
+ /// Which edges matter at the moment.
+diff --git a/crates/deskweave/src/kvm/edge_portal.rs b/crates/deskweave/src/kvm/edge_portal.rs
+new file mode 100644
+index 0000000..159bbe0
+--- /dev/null
++++ b/crates/deskweave/src/kvm/edge_portal.rs
+@@ -0,0 +1,609 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++//! The pointer at an edge, through the InputCapture portal, on the versions of GNOME where this was
++//! tried. The desktop talks over two sockets: D-Bus says where a capture begins and ends, and libei
++//! brings the input. Both are read in [`Portal::next`] only. It can be dropped at any time: what goes
++//! on lies in the struct.
++
++use std::collections::{HashMap, VecDeque};
++use std::os::fd::OwnedFd;
++use std::os::unix::net::UnixStream;
++use std::path::Path;
++use std::pin::Pin;
++use std::time::{Duration, Instant};
++
++use futures_core::Stream;
++use input_event::{Event, KeyboardEvent, PointerEvent};
++use reis::ei::{self, button::ButtonState, keyboard::KeyState};
++use reis::event::{DeviceCapability, EiEvent};
++use reis::tokio::EiConvertEventStream;
++use tokio::time::timeout;
++use zbus::export::serde::Serialize;
++use zbus::message::Type;
++use zbus::zvariant::{self, DynamicType, Value};
++use zbus::{Message, MessageStream};
++
++use super::crossing::outer_edges;
++use super::receiver::{Edge, ScreenRect};
++use super::service::wait_deadline;
++use super::wayland_capture::Told;
++use crate::dbus::{self, BUS_NAME, Problem};
++use crate::features::Reason;
++
++/// For each question that needs no answer of the user. The first one may have to start the portal.
++const CALL: Duration = Duration::from_secs(10);
++/// For all that the pointer waits for: giving the input back, and what the portal says about a
++/// capture that has begun already. After that the socket is dropped, and home has the input again.
++const RELEASE: Duration = Duration::from_secs(1);
++/// So many events may come before the portal says at which edge it began.
++const EARLY: usize = 256;
++
++const PORTAL: &str = "org.freedesktop.portal.Desktop";
++const PATH: &str = "/org/freedesktop/portal/desktop";
++const CAPTURE: &str = "org.freedesktop.portal.InputCapture";
++/// The part of the portal that is GNOME's.
++const GNOME: &str = "org.freedesktop.impl.portal.desktop.gnome";
++
++const SILENT: &str = "the desktop does not answer";
++
++type Options<'a> = HashMap<&'a str, Value<'a>>;
++/// From here to there, both included.
++type Line = (i32, i32, i32, i32);
++
++#[derive(Debug, Clone, Copy, PartialEq)]
++enum Step {
++    Zones,
++    /// For this set of zones.
++    Barriers(u32),
++    Enable,
++}
++
++/// A step that is not answered yet: the serial of the call, the name of its request, the limit.
++type Waiting = (Step, u32, String, Instant);
++type Sending = Pin<Box<dyn Future<Output = Result<(), Problem>>>>;
++
++pub struct Portal {
++    bus: MessageStream,
++    /// Not sent yet. If it was dropped, half a message could be out.
++    out: Option<Sending>,
++    /// Who the portal is on the bus. A new one knows nothing of our session.
++    portal: String,
++    session: String,
++    /// The edges can be set again on the same session. Before GNOME 50 no motion comes after that.
++    again: bool,
++    context: ei::Context,
++    _connection: reis::event::Connection,
++    input: EiConvertEventStream,
++    edges: Vec<Edge>,
++    /// The number of a barrier is its place here, from 1.
++    barriers: Vec<(Edge, Line)>,
++    /// The barriers have to be set.
++    stale: bool,
++    step: Option<Waiting>,
++    requests: u32,
++    /// The input is ours: the number of this capture, and where it began.
++    active: Option<(u32, Edge, (f64, f64))>,
++    given_back: u32,
++    /// The call that gives it back, and its limit.
++    release: Option<(u32, Instant)>,
++    /// The capture that the input belongs to.
++    sending: u32,
++    /// The portal must have said by then that this one began.
++    silent: Option<Instant>,
++    early: Vec<Event>,
++    ready: VecDeque<Told>,
++}
++
++fn call(
++    to: &str,
++    path: &str,
++    interface: &str,
++    method: &str,
++    body: &(impl Serialize + DynamicType),
++) -> Message {
++    let build = || {
++        let message = Message::method_call(path, method)?;
++        message.destination(to)?.interface(interface)?.build(body)
++    };
++    build().expect("the names are right, and it is short")
++}
++
++fn serial(message: &Message) -> u32 {
++    message.primary_header().serial_num().get()
++}
++
++/// Whether the portal has ended. It is started on demand, so it may also begin only now.
++fn has_ended(message: &Message) -> bool {
++    let header = message.header();
++    let from_bus = header.sender().is_some_and(|s| s.as_str() == BUS_NAME);
++    let changed = header.member().is_some_and(|m| m == "NameOwnerChanged");
++    let body = message.body();
++    let names = body.deserialize::<(&str, &str, &str)>();
++    from_bus && changed && names.is_ok_and(|(name, old, _)| name == PORTAL && !old.is_empty())
++}
++
++async fn read(bus: &mut MessageStream) -> Result<Message, String> {
++    let message = dbus::next(bus).await?;
++    match has_ended(&message) {
++        true => Err("the portal of the desktop ended".into()),
++        false => Ok(message),
++    }
++}
++
++/// The reply to a call.
++async fn ask(
++    bus: &mut MessageStream,
++    message: &Message,
++    limit: Duration,
++) -> Result<Message, String> {
++    let reply = async {
++        dbus::send(bus, message).await?;
++        loop {
++            let reply = read(bus).await?;
++            let header = reply.header();
++            if header.reply_serial().map(std::num::NonZero::get) == Some(serial(message)) {
++                return match header.error_name() {
++                    Some(name) => Err(format!("the desktop refused: {name}")),
++                    None => Ok(reply.clone()),
++                };
++            }
++        }
++    };
++    timeout(limit, reply).await.unwrap_or(Err(SILENT.into()))
++}
++
++/// What a request has brought, if this is the answer to it. `Err`: somebody or something said no.
++fn response<'m>(
++    message: &Message,
++    body: &'m zbus::message::Body,
++    request: &str,
++) -> Option<Result<Options<'m>, ()>> {
++    let header = message.header();
++    let ours = header.path().is_some_and(|p| p.ends_with(request));
++    if !ours || header.member().is_none_or(|m| m != "Response") {
++        return None;
++    }
++    let (code, results) = body.deserialize::<(u32, Options)>().ok()?;
++    Some(if code == 0 { Ok(results) } else { Err(()) })
++}
++
++fn number(options: &Options, name: &str) -> Option<u32> {
++    options.get(name).and_then(|v| u32::try_from(v).ok())
++}
++
++fn distance((x, y): (f64, f64), line: Line) -> f64 {
++    let (x1, y1, x2, y2) = line;
++    let beside = |v: f64, from: i32, to: i32| (f64::from(from) - v).max(v - f64::from(to)).max(0.0);
++    beside(x, x1, x2) + beside(y, y1, y2)
++}
++
++impl Portal {
++    /// Waits as long as the user takes to answer. `None`: not a desktop for this.
++    pub async fn open(bus: &Path) -> Result<Option<Self>, Reason> {
++        let no = |e: String| Reason::new("not_possible", e);
++        let mut bus = dbus::connect(bus).await?;
++        let shell = ("org.gnome.Shell", "/org/gnome/Shell");
++        let get = "org.freedesktop.DBus.Properties";
++        let version = call(shell.0, shell.1, get, "Get", &(shell.0, "ShellVersion"));
++        let Ok(version) = ask(&mut bus, &version, CALL).await else {
++            return Ok(None);
++        };
++        let version = version.body().deserialize::<Value>().map(String::try_from);
++        let Ok(Ok(version)) = version else {
++            return Ok(None);
++        };
++        let major = version.split('.').next().and_then(|v| v.parse().ok());
++        let Some(major @ 46..=50) = major else {
++            return Ok(None);
++        };
++
++        let rule =
++            format!("type='signal',sender='{BUS_NAME}',member='NameOwnerChanged',arg0='{PORTAL}'");
++        let watch = dbus::to_bus("AddMatch", &rule).map_err(|e| no(e.to_string()))?;
++        ask(&mut bus, &watch, CALL).await.map_err(no)?;
++        let options = Options::from([
++            ("handle_token", "weave".into()),
++            ("session_handle_token", "weave".into()),
++            ("capabilities", 3_u32.into()), // keyboard and pointer
++        ]);
++        let create = call(PORTAL, PATH, CAPTURE, "CreateSession", &("", options));
++        let reply = ask(&mut bus, &create, CALL).await.map_err(no)?;
++        let portal = reply.header().sender().map(ToString::to_string);
++        let session = loop {
++            let message = read(&mut bus).await.map_err(no)?;
++            let body = message.body();
++            if let Some(answer) = response(&message, &body, "/weave") {
++                let refused = |()| Reason::new("portal_refused", "the desktop or the user said no");
++                break match answer.map_err(refused)?.remove("session_handle") {
++                    Some(Value::Str(path)) => path.to_string(),
++                    Some(Value::ObjectPath(path)) => path.to_string(),
++                    _ => return Err(no("the desktop gave no session".into())),
++                };
++            }
++        };
++        let path = zvariant::ObjectPath::try_from(session.as_str());
++        let path = path.map_err(|e| no(e.to_string()))?;
++        let connect = &(path, Options::new());
++        let connect = call(PORTAL, PATH, CAPTURE, "ConnectToEIS", connect);
++        let socket = ask(&mut bus, &connect, CALL).await.map_err(no)?;
++        let socket = socket.body().deserialize::<zvariant::OwnedFd>();
++        let socket = OwnedFd::from(socket.map_err(|e| no(e.to_string()))?);
++        let context = ei::Context::new(UnixStream::from(socket)).map_err(|e| no(e.to_string()))?;
++        let kind = ei::handshake::ContextType::Receiver;
++        let greeted = timeout(CALL, context.handshake_tokio("weave", kind)).await;
++        let greeted = greeted.map_err(|_| no(SILENT.into()))?;
++        let (connection, input) = greeted.map_err(|e| no(e.to_string()))?;
++        Ok(Some(Self {
++            bus,
++            out: None,
++            portal: portal.unwrap_or_default(),
++            session,
++            again: major == 50,
++            context,
++            _connection: connection,
++            input,
++            edges: Vec::new(),
++            barriers: Vec::new(),
++            stale: false,
++            step: None,
++            requests: 0,
++            active: None,
++            given_back: 0,
++            release: None,
++            sending: 0,
++            silent: None,
++            early: Vec::new(),
++            ready: VecDeque::new(),
++        }))
++    }
++
++    /// An edge that is not wanted any more stays until the next change, and only gives back what it
++    /// takes. So it needs no new session, which would ask the user.
++    pub fn watch(&mut self, edges: Vec<Edge>) {
++        if edges.iter().any(|e| !self.edges.contains(e)) {
++            let first = self.edges.is_empty();
++            self.edges = edges;
++            self.set(first);
++        }
++    }
++
++    /// The barriers have to be set, for the first time or again.
++    fn set(&mut self, first: bool) {
++        match first || self.again {
++            true => self.stale = true,
++            false => self.ready.push_back(Told::Anew),
++        }
++    }
++
++    fn post(&mut self, message: Message) {
++        let (before, bus) = (self.out.take(), self.bus.clone());
++        self.out = Some(Box::pin(async move {
++            if let Some(before) = before {
++                before.await?;
++            }
++            dbus::send(&bus, &message).await
++        }));
++    }
++
++    fn begin(&mut self, step: Step) {
++        self.requests += 1;
++        let request = format!("weave{}", self.requests);
++        let session = zvariant::ObjectPath::from_str_unchecked(&self.session);
++        let options = Options::from([("handle_token", request.as_str().into())]);
++        let message = match step {
++            Step::Zones => call(&self.portal, PATH, CAPTURE, "GetZones", &(session, options)),
++            Step::Barriers(zones) => {
++                let barrier = |(id, (_, line)): (u32, &(Edge, Line))| {
++                    Options::from([("barrier_id", id.into()), ("position", (*line).into())])
++                };
++                let barriers: Vec<_> = (1..).zip(&self.barriers).map(barrier).collect();
++                let body = (session, options, barriers, zones);
++                call(&self.portal, PATH, CAPTURE, "SetPointerBarriers", &body)
++            }
++            Step::Enable => {
++                let body = (session, Options::new());
++                call(&self.portal, PATH, CAPTURE, "Enable", &body)
++            }
++        };
++        self.step = Some((step, serial(&message), request, Instant::now() + CALL));
++        self.post(message);
++    }
++
++    /// Gives the input back, with the pointer so many pixels inside the edge.
++    pub fn release(&mut self, inside: f64) {
++        self.ready.extend(self.early.drain(..).map(Told::Input));
++        self.keep_buttons();
++        let Some((id, edge, (x, y))) = self.active.take() else {
++            return;
++        };
++        self.given_back = id;
++        let at = match edge {
++            Edge::Left => (x + inside, y),
++            Edge::Right => (x - inside, y),
++            Edge::Top => (x, y + inside),
++            Edge::Bottom => (x, y - inside),
++        };
++        let session = zvariant::ObjectPath::from_str_unchecked(&self.session);
++        let options = Options::from([("activation_id", id.into()), ("cursor_position", at.into())]);
++        let message = call(&self.portal, PATH, CAPTURE, "Release", &(session, options));
++        self.release = Some((serial(&message), Instant::now() + RELEASE));
++        self.post(message);
++    }
++
++    /// The input is home again. A button that was let go before is not forgotten: home may still hold it.
++    fn keep_buttons(&mut self) {
++        self.ready.retain(|told| match told {
++            Told::Input(event) => matches!(event, Event::Pointer(PointerEvent::Button { .. })),
++            Told::Begin(_) => false,
++            Told::Lost | Told::Anew => true,
++        });
++    }
++
++    /// `Err`: it has ended, and must be closed.
++    pub async fn next(&mut self) -> Result<Told, String> {
++        loop {
++            if let Some(told) = self.ready.pop_front() {
++                return Ok(told);
++            }
++            if self.stale && self.step.is_none() && self.active.is_none() {
++                self.stale = false;
++                self.begin(Step::Zones);
++            }
++            let limits = [
++                self.step.as_ref().map(|step| step.3),
++                self.release.map(|release| release.1),
++                self.silent,
++            ];
++            let limit = limits.into_iter().flatten().min();
++            let Self {
++                bus, out, input, ..
++            } = self;
++            let sent = async {
++                match out {
++                    Some(out) => out.await,
++                    None => std::future::pending().await,
++                }
++            };
++            // The limits come last: if we stood still ourselves, the answer may be there already.
++            tokio::select! {
++                biased;
++                sent = sent => {
++                    self.out = None;
++                    sent?;
++                }
++                message = read(bus) => self.message(&message?)?,
++                event = std::future::poll_fn(|cx| Pin::new(&mut *input).poll_next(cx)) => {
++                    let event = event.and_then(Result::ok);
++                    self.event(event.ok_or("the desktop closed the input")?)?;
++                }
++                () = wait_deadline(limit) => return Err(SILENT.into()),
++            }
++        }
++    }
++
++    fn message(&mut self, message: &Message) -> Result<(), String> {
++        let (header, body) = (message.header(), message.body());
++        if header.sender().is_none_or(|s| s.as_str() != self.portal) {
++            return Ok(());
++        }
++        let failed = message.message_type() == Type::Error;
++        if let Some(to) = header.reply_serial() {
++            let to = to.get();
++            if self.release.is_some_and(|(serial, _)| serial == to) {
++                self.release = None;
++                return if failed {
++                    Err("the desktop does not take the input back".into())
++                } else {
++                    Ok(())
++                };
++            }
++            return match &self.step {
++                Some((_, serial, ..)) if failed && *serial == to => self.no_edges(),
++                Some((Step::Enable, serial, ..)) if *serial == to => {
++                    self.step = None;
++                    Ok(())
++                }
++                _ => Ok(()),
++            };
++        }
++        if let Some((step, _, request, _)) = &self.step
++            && let Some(answer) = response(message, &body, request)
++        {
++            return match (*step, answer) {
++                (Step::Zones, Ok(results)) => self.zones(&results),
++                (Step::Barriers(_), Ok(_)) => {
++                    self.begin(Step::Enable);
++                    Ok(())
++                }
++                _ => self.no_edges(),
++            };
++        }
++        let more = body.deserialize::<(zvariant::ObjectPath, Options)>();
++        let more = more.map(|(_, more)| more).unwrap_or_default();
++        let id = number(&more, "activation_id");
++        match header.member().map_or("", |m| m.as_str()) {
++            "Activated" => {
++                let at = more.get("cursor_position").and_then(|v| v.try_clone().ok());
++                let at = at.and_then(|v| <(f64, f64)>::try_from(v).ok());
++                let (Some(id), Some(at)) = (id, at) else {
++                    return Err("the desktop does not say where the pointer is".into());
++                };
++                let named = number(&more, "barrier_id").and_then(|b| b.checked_sub(1));
++                let named = named.and_then(|b| self.barriers.get(usize::try_from(b).ok()?));
++                let near = |b: &&(Edge, Line)| distance(at, b.1);
++                let nearest = || {
++                    self.barriers
++                        .iter()
++                        .min_by(|a, b| near(a).total_cmp(&near(b)))
++                };
++                let edge = named.or_else(nearest).ok_or("the desktop names no edge")?.0;
++                self.active = Some((id, edge, at));
++                if id >= self.sending {
++                    self.silent = None;
++                }
++                self.ready.push_back(Told::Begin(edge));
++                self.ready.extend(self.early.drain(..).map(Told::Input));
++            }
++            "Deactivated" => {
++                let id = id.unwrap_or(self.given_back);
++                if self.active.is_some_and(|a| a.0 == id) {
++                    self.active = None;
++                    self.given_back = id;
++                    self.ready.push_back(Told::Lost);
++                } else if id == self.given_back {
++                    // Home has it, whatever becomes of our call.
++                    self.release = None;
++                }
++            }
++            "ZonesChanged" | "Disabled" => self.set(false),
++            "Closed" => return Err("the desktop ended it".into()),
++            _ => {}
++        }
++        Ok(())
++    }
++
++    /// No edge now. That is no surprise if the screens have changed in the meantime.
++    fn no_edges(&mut self) -> Result<(), String> {
++        self.step = None;
++        self.stale
++            .then_some(())
++            .ok_or_else(|| "the desktop refused the edges".into())
++    }
++
++    fn zones(&mut self, results: &Options) -> Result<(), String> {
++        let zones = results.get("zones").and_then(|v| v.try_clone().ok());
++        let zones = zones.and_then(|v| <Vec<(u32, u32, i32, i32)>>::try_from(v).ok());
++        let (Some(zones), Some(set)) = (zones, number(results, "zone_set")) else {
++            return Err("the desktop does not say where its screens are".into());
++        };
++        let rect = |(width, height, x, y)| ScreenRect {
++            x,
++            y,
++            width,
++            height,
++        };
++        let screens: Vec<_> = zones.into_iter().map(rect).collect();
++        self.barriers.clear();
++        for &edge in &self.edges {
++            for s in outer_edges(&screens, edge) {
++                let (w, h) = (s.width.cast_signed(), s.height.cast_signed());
++                // A barrier lies between two pixels, at the outer side of the last one.
++                let line = match edge {
++                    Edge::Left => (s.x, s.y, s.x, s.y + h - 1),
++                    Edge::Right => (s.x + 1, s.y, s.x + 1, s.y + h - 1),
++                    Edge::Top => (s.x, s.y, s.x + w - 1, s.y),
++                    Edge::Bottom => (s.x, s.y + 1, s.x + w - 1, s.y + 1),
++                };
++                self.barriers.push((edge, line));
++            }
++        }
++        self.begin(Step::Barriers(set));
++        Ok(())
++    }
++
++    fn event(&mut self, event: EiEvent) -> Result<(), String> {
++        let (time, pointer) = (0, Event::Pointer);
++        let axis = |axis, value| pointer(PointerEvent::Axis { time, axis, value });
++        let wheel = |axis, value| pointer(PointerEvent::AxisDiscrete120 { axis, value });
++        let events = match event {
++            EiEvent::SeatAdded(e) => {
++                // GNOME makes no pointer at all if one of the three is missing.
++                let pointer = DeviceCapability::Pointer | DeviceCapability::Button;
++                let keys = DeviceCapability::Scroll | DeviceCapability::Keyboard;
++                e.seat.bind_capabilities(pointer | keys);
++                return self.context.flush().map_err(|e| e.to_string());
++            }
++            EiEvent::DeviceStartEmulating(e) => {
++                self.sending = e.sequence;
++                if self.is_early() {
++                    self.silent = Some(Instant::now() + RELEASE);
++                }
++                return Ok(());
++            }
++            EiEvent::DeviceStopEmulating(_) => {
++                self.silent = None;
++                return Ok(());
++            }
++            EiEvent::PointerMotion(e) => {
++                let (dx, dy) = (e.dx.into(), e.dy.into());
++                vec![pointer(PointerEvent::Motion { time, dx, dy })]
++            }
++            EiEvent::Button(e) => {
++                let (button, state) = (e.button, u32::from(e.state == ButtonState::Press));
++                vec![pointer(PointerEvent::Button {
++                    time,
++                    button,
++                    state,
++                })]
++            }
++            EiEvent::ScrollDelta(e) => vec![axis(0, e.dy.into()), axis(1, e.dx.into())],
++            EiEvent::ScrollDiscrete(e) => vec![wheel(0, e.discrete_dy), wheel(1, e.discrete_dx)],
++            EiEvent::KeyboardKey(e) => {
++                let (key, state) = (e.key, u8::from(e.state == KeyState::Press));
++                vec![Event::Keyboard(KeyboardEvent::Key { time, key, state })]
++            }
++            EiEvent::KeyboardModifiers(e) => vec![Event::Keyboard(KeyboardEvent::Modifiers {
++                depressed: e.depressed,
++                latched: e.latched,
++                locked: e.locked,
++                group: e.group,
++            })],
++            EiEvent::Disconnected(_) => return Err("the desktop closed the input".into()),
++            _ => return Ok(()),
++        };
++        let nothing = |e: &Event| {
++            matches!(e, Event::Pointer(PointerEvent::Axis { value, .. }) if *value == 0.0)
++                || matches!(
++                    e,
++                    Event::Pointer(PointerEvent::AxisDiscrete120 { value: 0, .. })
++                )
++        };
++        for event in events.into_iter().filter(|e| !nothing(e)) {
++            if !self.is_early() {
++                self.ready.push_back(Told::Input(event));
++            } else if self.early.len() < EARLY {
++                self.early.push(event);
++            } else {
++                return Err(SILENT.into());
++            }
++        }
++        if self.active.is_none() {
++            self.keep_buttons();
++        }
++        Ok(())
++    }
++
++    /// The input is of a capture of which the portal has not told us yet.
++    fn is_early(&self) -> bool {
++        self.sending > self.given_back && self.active.is_none_or(|a| a.0 != self.sending)
++    }
++
++    /// The input is home when this is done, also if the portal hangs or has ended.
++    pub async fn close(self) {
++        let Self {
++            mut bus,
++            out,
++            portal,
++            session,
++            context,
++            input,
++            _connection,
++            ..
++        } = self;
++        drop((context, input, _connection));
++        if let Some(out) = out {
++            let _ = timeout(RELEASE, out).await;
++        }
++        // On GNOME 46 the socket is not enough. If the portal does not end the session, its own part does.
++        for (to, interface) in [
++            (portal.as_str(), "org.freedesktop.portal.Session"),
++            (GNOME, "org.freedesktop.impl.portal.Session"),
++        ] {
++            let close = call(to, &session, interface, "Close", &());
++            match ask(&mut bus, &close, RELEASE).await {
++                Ok(_) => return,
++                Err(e) => log::debug!("kvm: Wayland: {e}"),
++            }
++        }
++    }
++}
+diff --git a/crates/deskweave/src/kvm/mod.rs b/crates/deskweave/src/kvm/mod.rs
+index 65715b0..93d41ec 100644
+--- a/crates/deskweave/src/kvm/mod.rs
++++ b/crates/deskweave/src/kvm/mod.rs
+@@ -5,6 +5,8 @@ pub mod capture;
+ pub mod carry;
+ pub mod crossing;
+ pub mod drive;
++#[cfg(all(target_os = "linux", feature = "kvm-portal"))]
++mod edge_portal;
+ pub mod keys;
+ pub mod lane;
+ #[cfg(any(target_os = "macos", test))]
+diff --git a/crates/deskweave/src/kvm/sending.rs b/crates/deskweave/src/kvm/sending.rs
+index 523bcdb..63b8880 100644
+--- a/crates/deskweave/src/kvm/sending.rs
++++ b/crates/deskweave/src/kvm/sending.rs
+@@ -274,6 +274,12 @@ impl KvmManager {
+     pub async fn on_captured(&mut self, captured: Captured, now: Instant) {
+         match captured {
+             Captured::Closed(reason) => self.capture_failed(reason).await,
++            Captured::Anew => {
++                let reason = "the screens or the edges have changed";
++                self.go_home(reason, None).await;
++                self.close_capture(reason.into()).await;
++                self.update_capture().await;
++            }
+             Captured::Lost(reason) => {
+                 self.remember_end(reason.why.unwrap_or("lost"));
+                 self.go_home(&reason.text, None).await;
+diff --git a/crates/deskweave/src/kvm/wayland_capture.rs b/crates/deskweave/src/kvm/wayland_capture.rs
+index 9985307..c405696 100644
+--- a/crates/deskweave/src/kvm/wayland_capture.rs
++++ b/crates/deskweave/src/kvm/wayland_capture.rs
+@@ -1,9 +1,10 @@
+ // SPDX-License-Identifier: GPL-3.0-only
+ // Derived from TwinDesk (GPL-3.0-only) @ 1004343: linux-helper/src/capture.c
+ 
+-//! Input capture on Wayland, with Lan Mouse's `input-capture`: the InputCapture portal (GNOME,
+-//! KDE, Hyprland) or layer-shell (sway and other wlroots). It takes the pointer as soon as that
+-//! touches an edge, so until a push has crossed, everything here must be ready to give it back.
++//! Input capture on Wayland: with `edge_portal.rs` on GNOME, and else with Lan Mouse's
++//! `input-capture`, which has the InputCapture portal (KDE, Hyprland) or layer-shell (sway and other
++//! wlroots). The pointer is taken as soon as it touches an edge, so until a push has crossed,
++//! everything here must be ready to give it back.
+ 
+ use std::mem::ManuallyDrop;
+ use std::pin::Pin;
+@@ -18,6 +19,8 @@ use log::{debug, info, warn};
+ 
+ use super::capture::{Captured, Watch};
+ use super::crossing::{Held, PUSH_GAP, outward};
++#[cfg(feature = "kvm-portal")]
++use super::edge_portal::Portal;
+ use super::keys::repeats;
+ use super::lane::{EventKind, ScrollAxis};
+ use super::receiver::Edge;
+@@ -199,14 +202,36 @@ impl Repair {
+     }
+ }
+ 
+-pub struct WaylandCapture {
++/// What the desktop does with the input.
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub enum Told {
++    /// It is ours: the pointer touched this edge.
++    Begin(Edge),
++    Input(Event),
++    /// The desktop took it back.
++    Lost,
++    /// See [`Captured::Anew`].
++    Anew,
++}
++
++enum Inner {
++    #[cfg(feature = "kvm-portal")]
++    Portal(Box<Portal>),
++    Library(Box<Library>),
++}
++
++struct Library {
+     /// Panics if it is dropped before `terminate` has finished: see [`Self::close`].
+     inner: ManuallyDrop<InputCapture>,
+-    /// It has ended, and must not be polled again.
+-    ended: bool,
+     handles: Vec<(CaptureHandle, Edge)>,
+     /// `input-capture` panics on an ID that it has seen before.
+     next_handle: CaptureHandle,
++}
++
++pub struct WaylandCapture {
++    inner: Inner,
++    /// It has ended, and must not be polled again.
++    ended: bool,
+     watch: Watch,
+     mode: Mode,
+     held: Held,
+@@ -232,9 +257,22 @@ pub struct WaylandCapture {
+ 
+ type Next = Option<Result<(CaptureHandle, CaptureEvent), CaptureError>>;
+ 
++/// Just inside the edge, so that the next touch counts.
++const INSIDE: f64 = 1.0;
++
+ impl WaylandCapture {
+     pub async fn open() -> Result<Self, Reason> {
+         info!("kvm: on GNOME and KDE the desktop now asks whether it may capture the input");
++        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
++        let gnome = desktop.split(':').any(|name| name == "GNOME");
++        let ask: Ask = |edge| Box::pin(held_at_home(None, edge, LIMIT));
++        #[cfg(feature = "kvm-portal")]
++        if gnome
++            && let Ok(bus) = crate::dbus::bus_path()
++            && let Some(portal) = Portal::open(&bus).await?
++        {
++            return Ok(Self::with(Inner::Portal(Box::new(portal)), Some(ask)));
++        }
+         // It tries the portal, then layer-shell, but not if the user said no.
+         let inner = InputCapture::new(None).await.map_err(|e| {
+             // Its only other error is that the user said no.
+@@ -249,18 +287,16 @@ impl WaylandCapture {
+             };
+             Reason::new(why, text)
+         })?;
+-        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+-        let gnome = desktop.split(':').any(|name| name == "GNOME");
+-        let ask: Ask = |edge| Box::pin(held_at_home(None, edge, LIMIT));
+-        Ok(Self::with(inner, gnome.then_some(ask)))
++        Ok(Self::with(
++            Inner::Library(Box::new(Library::new(inner))),
++            gnome.then_some(ask),
++        ))
+     }
+ 
+-    fn with(inner: InputCapture, ask: Option<Ask>) -> Self {
++    fn with(inner: Inner, ask: Option<Ask>) -> Self {
+         Self {
+-            inner: ManuallyDrop::new(inner),
++            inner,
+             ended: false,
+-            handles: Vec::new(),
+-            next_handle: 1,
+             watch: Watch::default(),
+             mode: Mode::Free,
+             held: Held::default(),
+@@ -276,33 +312,18 @@ impl WaylandCapture {
+         }
+     }
+ 
+-    /// Every edge has one handle for as long as it may be needed: a new one means a new session
+-    /// of the portal, and another question to the user.
+     pub async fn watch(&mut self, watch: &Watch) -> Result<(), String> {
+         self.watch = watch.clone();
+-        let wanted = |edge: &Edge| watch.placed.contains(edge) || watch.back == Some(*edge);
+-        let gone: Vec<_> = self.handles.extract_if(.., |(_, e)| !wanted(e)).collect();
+-        for (handle, _) in gone {
+-            let destroyed = self.inner.destroy(handle).await;
+-            destroyed.map_err(|e| e.to_string())?;
+-        }
+-        for &edge in watch.placed.iter().chain(&watch.back) {
+-            if self.handles.iter().any(|(_, e)| *e == edge) {
+-                continue;
++        let back = watch.back.filter(|back| !watch.placed.contains(back));
++        let edges: Vec<_> = watch.placed.iter().copied().chain(back).collect();
++        match &mut self.inner {
++            #[cfg(feature = "kvm-portal")]
++            Inner::Portal(portal) => {
++                portal.watch(edges);
++                Ok(())
+             }
+-            let handle = self.next_handle;
+-            self.next_handle += 1;
+-            self.handles.push((handle, edge));
+-            let position = match edge {
+-                Edge::Left => Position::Left,
+-                Edge::Right => Position::Right,
+-                Edge::Top => Position::Top,
+-                Edge::Bottom => Position::Bottom,
+-            };
+-            let created = self.inner.create(handle, position).await;
+-            created.map_err(|e| e.to_string())?;
++            Inner::Library(library) => library.watch(&edges).await,
+         }
+-        Ok(())
+     }
+ 
+     /// Everything that comes from now on is for the other computer.
+@@ -338,17 +359,13 @@ impl WaylandCapture {
+         }
+         self.asking = None;
+         self.held = Held::default();
+-        self.inner.take_pressed_keys();
+-        if let Err(e) = self.inner.release().await {
+-            debug!("kvm: Wayland: {e}");
++        match &mut self.inner {
++            #[cfg(feature = "kvm-portal")]
++            Inner::Portal(portal) => portal.release(INSIDE),
++            Inner::Library(library) => library.release().await,
+         }
+     }
+ 
+-    async fn poll(&mut self) -> Next {
+-        let inner = &mut *self.inner;
+-        std::future::poll_fn(|cx| Pin::new(&mut *inner).poll_next(cx)).await
+-    }
+-
+     pub async fn next(&mut self) -> Captured {
+         if self.ended {
+             return std::future::pending().await;
+@@ -359,9 +376,15 @@ impl WaylandCapture {
+                 Mode::Repairing(repair) => Some(repair.until),
+                 _ => None,
+             };
+-            let inner = &mut *self.inner;
+-            let event = tokio::select! {
+-                event = std::future::poll_fn(|cx| Pin::new(&mut *inner).poll_next(cx)) => event,
++            let told = async {
++                match &mut self.inner {
++                    #[cfg(feature = "kvm-portal")]
++                    Inner::Portal(portal) => portal.next().await,
++                    Inner::Library(library) => library.next().await,
++                }
++            };
++            let told = tokio::select! {
++                told = told => told,
+                 held = answer(&mut self.asking) => {
+                     self.asking = None;
+                     let held = match held {
+@@ -408,23 +431,22 @@ impl WaylandCapture {
+                     continue;
+                 }
+             };
+-            let (handle, event) = match event {
+-                Some(Ok(event)) => event,
+-                Some(Err(e)) => {
++            // Nothing below waits: release() only tells the backend.
++            let captured = match told {
++                Err(e) => {
+                     (self.ended, self.strip) = (true, None);
+-                    return Captured::Closed(e.to_string().into());
++                    return Captured::Closed(e.into());
+                 }
+-                None => {
+-                    (self.ended, self.strip) = (true, None);
+-                    return Captured::Closed("the desktop ended it".into());
++                Ok(Told::Anew) => Some(Captured::Anew),
++                Ok(Told::Lost) if self.mode == Mode::Driving => {
++                    Some(Captured::Lost("the desktop took the input back".into()))
+                 }
+-            };
+-            let edge = self.handles.iter().find(|(h, _)| *h == handle);
+-            let Some(&(_, edge)) = edge else { continue };
+-            // Nothing below waits: release() only tells the backend.
+-            let captured = match event {
+-                CaptureEvent::Begin => self.begin(edge).await,
+-                CaptureEvent::Input(event) => match (self.button(&event).await, self.mode) {
++                Ok(Told::Lost) => {
++                    self.release().await;
++                    None
++                }
++                Ok(Told::Begin(edge)) => self.begin(edge).await,
++                Ok(Told::Input(event)) => match (self.button(&event).await, self.mode) {
+                     (Some(captured), _) => Some(captured),
+                     (_, Mode::Free | Mode::Repairing(_)) => None,
+                     (_, Mode::Pushing(edge, _)) => self.push(edge, event).await,
+@@ -572,9 +594,84 @@ impl WaylandCapture {
+         self.mode = Mode::Free;
+         self.strip = None;
+         self.give_back().await;
++        match self.inner {
++            #[cfg(feature = "kvm-portal")]
++            Inner::Portal(portal) => portal.close().await,
++            Inner::Library(library) => library.close(self.ended).await,
++        }
++    }
++}
++
++impl Library {
++    fn new(inner: InputCapture) -> Self {
++        Self {
++            inner: ManuallyDrop::new(inner),
++            handles: Vec::new(),
++            next_handle: 1,
++        }
++    }
++
++    /// Every edge has one handle for as long as it may be needed: a new one means a new session
++    /// of the portal, and another question to the user.
++    async fn watch(&mut self, edges: &[Edge]) -> Result<(), String> {
++        let gone: Vec<_> = self
++            .handles
++            .extract_if(.., |(_, e)| !edges.contains(e))
++            .collect();
++        for (handle, _) in gone {
++            let destroyed = self.inner.destroy(handle).await;
++            destroyed.map_err(|e| e.to_string())?;
++        }
++        for &edge in edges {
++            if self.handles.iter().any(|(_, e)| *e == edge) {
++                continue;
++            }
++            let handle = self.next_handle;
++            self.next_handle += 1;
++            self.handles.push((handle, edge));
++            let position = match edge {
++                Edge::Left => Position::Left,
++                Edge::Right => Position::Right,
++                Edge::Top => Position::Top,
++                Edge::Bottom => Position::Bottom,
++            };
++            let created = self.inner.create(handle, position).await;
++            created.map_err(|e| e.to_string())?;
++        }
++        Ok(())
++    }
++
++    async fn release(&mut self) {
++        self.inner.take_pressed_keys();
++        if let Err(e) = self.inner.release().await {
++            debug!("kvm: Wayland: {e}");
++        }
++    }
++
++    async fn poll(&mut self) -> Next {
++        let inner = &mut *self.inner;
++        std::future::poll_fn(|cx| Pin::new(&mut *inner).poll_next(cx)).await
++    }
++
++    async fn next(&mut self) -> Result<Told, String> {
++        loop {
++            let (handle, event) = match self.poll().await {
++                Some(event) => event.map_err(|e| e.to_string())?,
++                None => return Err("the desktop ended it".to_owned()),
++            };
++            if let Some((_, edge)) = self.handles.iter().find(|(h, _)| *h == handle) {
++                return Ok(match event {
++                    CaptureEvent::Begin => Told::Begin(*edge),
++                    CaptureEvent::Input(event) => Told::Input(event),
++                });
++            }
++        }
++    }
++
++    async fn close(mut self, mut ended: bool) {
+         for _ in 0..TERMINATE_TRIES {
+-            let ended = self.inner.terminate();
+-            if let Ok(result) = tokio::time::timeout(TERMINATE_TRY, ended).await {
++            let terminated = self.inner.terminate();
++            if let Ok(result) = tokio::time::timeout(TERMINATE_TRY, terminated).await {
+                 if let Err(e) = result {
+                     debug!("kvm: Wayland: {e}");
+                 }
+@@ -582,9 +679,9 @@ impl WaylandCapture {
+                 return;
+             }
+             // It may be waiting for room for one more event.
+-            if !self.ended {
++            if !ended {
+                 let event = tokio::time::timeout(Duration::ZERO, self.poll()).await;
+-                self.ended = matches!(event, Ok(None | Some(Err(_))));
++                ended = matches!(event, Ok(None | Some(Err(_))));
+             }
+         }
+         // Dropping it now would panic, so it stays.
+@@ -673,6 +770,7 @@ mod tests {
+     async fn gnome(ask: Ask) -> WaylandCapture {
+         let backend = input_capture::Backend::Dummy;
+         let inner = InputCapture::new(Some(backend)).await.expect("dummy");
++        let inner = Inner::Library(Box::new(Library::new(inner)));
+         let mut capture = WaylandCapture::with(inner, Some(ask));
+         capture.watch.open.push(Edge::Right);
+         capture
+diff --git a/crates/deskweave/src/lib.rs b/crates/deskweave/src/lib.rs
+index f618e74..d0e2d06 100644
+--- a/crates/deskweave/src/lib.rs
++++ b/crates/deskweave/src/lib.rs
+@@ -8,7 +8,10 @@ pub mod changes;
+ pub mod clipboard;
+ mod control;
+ pub mod daemon;
+-#[cfg(all(target_os = "linux", any(feature = "notifications", feature = "icon")))]
++#[cfg(all(
++    target_os = "linux",
++    any(feature = "notifications", feature = "icon", feature = "kvm-portal")
++))]
+ mod dbus;
+ pub mod devices;
+ pub mod discovery;
