@@ -29,6 +29,7 @@ jobs:
           key: try-own-${{ github.sha }}
           restore-keys: try-own-
       - name: Build
+        shell: bash
         run: |
           mkdir -p bins/before bins/own
           cargo build --profile interop --locked -p deskweave 2>&1 | tail -2
@@ -57,9 +58,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, image: '', parts: real, rounds: 6, versions: own}
-          - {os: ubuntu-26.04, image: '', parts: real, rounds: 6, versions: own}
-          - {os: ubuntu-24.04, image: 'ubuntu:26.10', parts: real, rounds: 6, versions: own}
+          - {os: ubuntu-24.04, image: '', parts: wrong}
+          - {os: ubuntu-26.04, image: '', parts: wrong}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:

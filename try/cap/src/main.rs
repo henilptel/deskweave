@@ -2,7 +2,7 @@
 //! A capture at the right edge through the portal, driven by lines on stdin. Prints what it sees.
 //! Times are CLOCK_MONOTONIC in ms, the same clock as Python's time.monotonic().
 
-#[path = "../../../crates/deskweave/src/kvm/wayland_held.rs"]
+/// As it is today.
 #[allow(dead_code)]
 mod wayland_held;
 
@@ -162,6 +162,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (mut at, mut id, mut mode) = ((0.0f64, 0.0f64), None, String::new());
     let mut stop = Arc::new(AtomicBool::new(true));
     let mut auto: Option<f64> = None;
+    let mut handle = String::new();
     loop {
         tokio::select! {
             event = events.next() => {
@@ -186,6 +187,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Some(e) = activated.next() => {
                 id = e.activation_id();
+                handle = e.session_handle().to_string();
                 at = e.cursor_position().map_or(at, |(x, y)| (x.into(), y.into()));
                 say!("activated {id:?} at {} {} barrier {:?}", at.0, at.1, e.barrier_id());
                 if let Some(inside) = auto {
@@ -218,6 +220,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     drop(_connection);
                     drop(context);
                     say!("dropped the socket");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    // The part of GNOME lives on, and it holds the session.
+                    let closed = dbus.call_method(Some("org.freedesktop.impl.portal.desktop.gnome"), handle.as_str(),
+                        Some("org.freedesktop.impl.portal.Session"), "Close", &()).await;
+                    say!("closed it at the part of GNOME: {:?}", closed.map(|_| ()));
                     tokio::time::sleep(Duration::from_secs(20)).await;
                     return Ok(());
                 }

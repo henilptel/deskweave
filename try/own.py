@@ -495,6 +495,8 @@ def wrong():
     edge.p.send_signal(18)
     again()
     home_after("the portal is killed while captured", lambda: subprocess.run(["pkill", "-9", "-f", "libexec/xdg-desktop-portal$"]))
+    subprocess.run(["pkill", "-9", "-f", "xdg-desktop-portal-gnome"])
+    pump(1)
     again()
     home_after("the portal's GNOME part is killed while captured", lambda: subprocess.run(["pkill", "-9", "-f", "xdg-desktop-portal-gnome"]))
     again()
