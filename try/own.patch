@@ -2046,10 +2046,10 @@ index d0990f6..5033e84 100644
  /// Which edges matter at the moment.
 diff --git a/crates/deskweave/src/kvm/edge_portal.rs b/crates/deskweave/src/kvm/edge_portal.rs
 new file mode 100644
-index 0000000..6745eff
+index 0000000..419d270
 --- /dev/null
 +++ b/crates/deskweave/src/kvm/edge_portal.rs
-@@ -0,0 +1,1502 @@
+@@ -0,0 +1,1527 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +
 +//! The pointer at an edge, through the InputCapture portal, on the versions of GNOME where this was
@@ -2087,6 +2087,8 @@ index 0000000..6745eff
 +/// For all that the pointer waits for: giving the input back, and what the portal says about a
 +/// capture that has begun already. After that the socket is dropped, and home has the input again.
 +const RELEASE: Duration = Duration::from_secs(1);
++/// So long GNOME's part of the portal may take to start. If it has not, the portal says why.
++const START: Duration = Duration::from_secs(2);
 +const PORTAL: &str = "org.freedesktop.portal.Desktop";
 +const PATH: &str = "/org/freedesktop/portal/desktop";
 +const CAPTURE: &str = "org.freedesktop.portal.InputCapture";
@@ -2094,6 +2096,8 @@ index 0000000..6745eff
 +const GNOME: &str = "org.freedesktop.impl.portal.desktop.gnome";
 +
 +const SILENT: &str = "the desktop does not answer";
++/// On GNOME 46 to 48 the input does not come back if GNOME's part of the portal hangs.
++pub const STUCK: &str = "the desktop does not take the mouse back; if it does not come back by itself, press Super+Shift+Escape";
 +
 +type Options<'a> = HashMap<&'a str, Value<'a>>;
 +type Results = HashMap<String, OwnedValue>;
@@ -2272,6 +2276,18 @@ index 0000000..6745eff
 +        let owner = dbus::to_bus("GetNameOwner", &PORTAL).map_err(text)?;
 +        let owner = ask(&mut bus, &owner, CALL).await?.body();
 +        let portal: String = owner.deserialize().map_err(text)?;
++        // GNOME's part, if it has only just been started, has its name before it can do anything.
++        let get = &(
++            "org.freedesktop.impl.portal.InputCapture",
++            "SupportedCapabilities",
++        );
++        let get = call(GNOME, PATH, "org.freedesktop.DBus.Properties", "Get", get);
++        let is_there = async {
++            while ask(&mut bus, &get, CALL).await.is_err() {
++                tokio::time::sleep(Duration::from_millis(20)).await;
++            }
++        };
++        let _ = timeout(START, is_there).await;
 +        let options = Options::from([
 +            ("handle_token", "weave".into()),
 +            ("session_handle_token", "weave".into()),
@@ -2459,7 +2475,10 @@ index 0000000..6745eff
 +                        _ => return Ok(Told::Anew),
 +                    }
 +                }
-+                () = wait_deadline(limit) => return Err(SILENT.into()),
++                () = wait_deadline(limit) => {
++                    let stuck = self.release.is_some_and(|(_, limit)| limit <= Instant::now());
++                    return Err(if stuck { STUCK } else { SILENT }.into());
++                }
 +            }
 +        }
 +    }
@@ -2474,7 +2493,7 @@ index 0000000..6745eff
 +            let to = to.get();
 +            // A good answer says nothing: the portal gives it before GNOME has done it.
 +            if failed && self.release.is_some_and(|(serial, _)| serial == to) {
-+                return Err("the desktop does not take the input back".into());
++                return Err(STUCK.into());
 +            }
 +            return match &self.step {
 +                Some((_, serial, ..)) if failed && *serial == to => self.no_edges(),
@@ -2522,8 +2541,8 @@ index 0000000..6745eff
 +                    self.active = None;
 +                    self.given_back = id;
 +                    self.ready.push_back(Told::Lost);
-+                    // After the keys that end each capture, GNOME 50 has no barriers any more.
-+                    self.stale |= self.again;
++                    // After the keys that end each capture, GNOME has no barriers any more.
++                    self.set(false);
 +                } else if id == self.given_back {
 +                    self.is_home(); // Whatever becomes of our call.
 +                }
@@ -2832,7 +2851,12 @@ index 0000000..6745eff
 +                    let zones = world.zones.clone();
 +                    results = [("zones", zones.into()), ("zone_set", 5_u32.into())].into();
 +                }
-+                (world.silent == name, world.refuses == name, world.code)
++                // GNOME's part has just been started.
++                let early = world.asked.iter().filter(|a| *a == "GNOME: Get").count() < 3;
++                let refuses = world.refuses == name
++                    || early
++                        && [("GNOME: ", "Get"), ("", "CreateSession")].contains(&(gnome, &name));
++                (world.silent == name, refuses, world.code)
 +            };
 +            if silent {
 +                return;
@@ -3241,11 +3265,7 @@ index 0000000..6745eff
 +    fn a_portal_that_does_not_give_back_is_left_and_gnome_ends_the_session() {
 +        try_all(async {
 +            // The last one: GNOME's part stands still, and the portal says that all is well.
-+            for (silent, refuses, why) in [
-+                ("Release", "", SILENT),
-+                ("", "Release", "the desktop does not take the input back"),
-+                ("", "", SILENT),
-+            ] {
++            for (silent, refuses) in [("Release", ""), ("", "Release"), ("", "")] {
 +                let (desk, mut portal) = ready("46.0").await;
 +                takes(&desk, &mut portal, 1).await;
 +                {
@@ -3253,7 +3273,7 @@ index 0000000..6745eff
 +                    (world.silent, world.refuses, world.stuck) = (silent, refuses, true);
 +                }
 +                portal.release(1.0);
-+                assert_eq!(soon(portal.next()).await, Err(why.into()));
++                assert_eq!(soon(portal.next()).await, Err(STUCK.into()));
 +                {
 +                    let mut world = desk.world.borrow_mut();
 +                    (world.silent, world.refuses) = ("", "Close");
@@ -3540,6 +3560,11 @@ index 0000000..6745eff
 +            portal.watch(vec![Edge::Right, Edge::Left]);
 +            assert_eq!(soon(portal.next()).await, Ok(Told::Anew));
 +            desk.says("ZonesChanged", 0, (0.0, 0.0)).await;
++            assert_eq!(soon(portal.next()).await, Ok(Told::Anew));
++            // The emergency keys, which leave no barriers.
++            takes(&desk, &mut portal, 1).await;
++            desk.says("Deactivated", 1, (0.0, 0.0)).await;
++            assert_eq!(soon(portal.next()).await, Ok(Told::Lost));
 +            assert_eq!(soon(portal.next()).await, Ok(Told::Anew));
 +            {
 +                let world = desk.world.borrow();
@@ -4187,7 +4212,7 @@ index 7654582..1bd3080 100644
      }
  }
 diff --git a/crates/deskweave/src/kvm/wayland_capture.rs b/crates/deskweave/src/kvm/wayland_capture.rs
-index 9985307..8f1a002 100644
+index 9985307..fbf798c 100644
 --- a/crates/deskweave/src/kvm/wayland_capture.rs
 +++ b/crates/deskweave/src/kvm/wayland_capture.rs
 @@ -1,9 +1,10 @@
@@ -4406,7 +4431,7 @@ index 9985307..8f1a002 100644
                  held = answer(&mut self.asking) => {
                      self.asking = None;
                      let held = match held {
-@@ -408,23 +440,23 @@ impl WaylandCapture {
+@@ -408,23 +440,28 @@ impl WaylandCapture {
                      continue;
                  }
              };
@@ -4418,6 +4443,11 @@ index 9985307..8f1a002 100644
 +                Err(e) => {
                      (self.ended, self.strip) = (true, None);
 -                    return Captured::Closed(e.to_string().into());
++                    #[cfg(all(feature = "kvm-portal", feature = "notifications"))]
++                    if e == super::edge_portal::STUCK {
++                        // The window cannot be reached now.
++                        tokio::task::spawn_local(crate::notify::linux::say_stuck());
++                    }
 +                    return Captured::Closed(e.into());
                  }
 -                None => {
@@ -4444,7 +4474,7 @@ index 9985307..8f1a002 100644
                      (Some(captured), _) => Some(captured),
                      (_, Mode::Free | Mode::Repairing(_)) => None,
                      (_, Mode::Pushing(edge, _)) => self.push(edge, event).await,
-@@ -476,6 +508,12 @@ impl WaylandCapture {
+@@ -476,6 +513,12 @@ impl WaylandCapture {
              Todo::TakeAgain(px) => return Some(Captured::TakeAgain(self.edge, px)),
              Todo::Press => return Some(Captured::MissedRelease(button)),
              Todo::GiveBack => {
@@ -4457,7 +4487,7 @@ index 9985307..8f1a002 100644
                  self.pressed.clear();
                  self.give_back().await;
              }
-@@ -572,9 +610,84 @@ impl WaylandCapture {
+@@ -572,9 +615,84 @@ impl WaylandCapture {
          self.mode = Mode::Free;
          self.strip = None;
          self.give_back().await;
@@ -4544,7 +4574,7 @@ index 9985307..8f1a002 100644
                  if let Err(e) = result {
                      debug!("kvm: Wayland: {e}");
                  }
-@@ -582,9 +695,9 @@ impl WaylandCapture {
+@@ -582,9 +700,9 @@ impl WaylandCapture {
                  return;
              }
              // It may be waiting for room for one more event.
@@ -4556,7 +4586,7 @@ index 9985307..8f1a002 100644
              }
          }
          // Dropping it now would panic, so it stays.
-@@ -673,6 +786,7 @@ mod tests {
+@@ -673,6 +791,7 @@ mod tests {
      async fn gnome(ask: Ask) -> WaylandCapture {
          let backend = input_capture::Backend::Dummy;
          let inner = InputCapture::new(Some(backend)).await.expect("dummy");
@@ -4564,7 +4594,7 @@ index 9985307..8f1a002 100644
          let mut capture = WaylandCapture::with(inner, Some(ask));
          capture.watch.open.push(Edge::Right);
          capture
-@@ -975,6 +1089,35 @@ mod tests {
+@@ -975,6 +1094,35 @@ mod tests {
          assert_eq!(c.mode, Mode::Driving);
      }
  
@@ -4653,6 +4683,34 @@ index f618e74..d914adf 100644
  pub mod features;
  #[cfg(feature = "files")]
  pub mod files;
+diff --git a/crates/deskweave/src/notify/linux.rs b/crates/deskweave/src/notify/linux.rs
+index 966d56b..bd2fa76 100644
+--- a/crates/deskweave/src/notify/linux.rs
++++ b/crates/deskweave/src/notify/linux.rs
+@@ -84,7 +84,22 @@ pub async fn say_where(name: String) {
+         device_name: name,
+         ..PopUp::default()
+     };
+-    let show = async { show(&mut None, &bus_path()?, &pop_up, &|| true, &mut |_| ()).await };
++    show_once(&pop_up).await;
++}
++
++/// The desktop has the pointer, and does not give it back by itself.
++#[cfg(feature = "kvm-portal")]
++pub async fn say_stuck() {
++    let pop_up = PopUp {
++        title: "The desktop does not answer".to_owned(),
++        from: "If the mouse does not come back by itself, press Super+Shift+Escape.".to_owned(),
++        ..PopUp::default()
++    };
++    show_once(&pop_up).await;
++}
++
++async fn show_once(pop_up: &PopUp) {
++    let show = async { show(&mut None, &bus_path()?, pop_up, &|| true, &mut |_| ()).await };
+     if let Err(problem) = show.await {
+         debug!("kvm: no pop-up: {problem}");
+     }
 diff --git a/crates/deskweave/tests/common/desktop.rs b/crates/deskweave/tests/common/desktop.rs
 index eac5523..0728315 100644
 --- a/crates/deskweave/tests/common/desktop.rs

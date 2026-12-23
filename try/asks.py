@@ -227,7 +227,8 @@ def stuck(version):
             answer("q6", "%s | the other computer is at the %s" % (version, way), "asked %d times; crosses %s" % (n, pushes(a, way, x, y)))
         n = dialogs(a, lambda: a.cli("kvm", "place", idb, "right"))
         answer("q6", "%s | and to the right" % version, "asked %d times; crosses %s" % (n, crosses(a)))
-        for last in ("the part is killed", "Super+Shift+Escape"):
+        for turn in range(5):
+            last = "the part is killed" if turn == 4 else "Super+Shift+Escape"
             mouse.to(1200, 650)
             pump(0.6)
             n = a.count("kvm: driving")
@@ -239,7 +240,9 @@ def stuck(version):
             pump(0.1)
             keys_home()
             first = comes_home()
+            shot("stuck-%d" % turn)
             log("   status:", state(a))
+            log("   pop-ups:", js("Main.messageTray.getSources().flatMap(s => s.notifications.map(n => n.title + ' | ' + n.body))"))
             then = None
             if first is None:
                 (kill("xdg-desktop-portal-gnome") if "killed" in last else emergency)()

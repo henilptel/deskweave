@@ -43,12 +43,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, image: '', parts: asks, more: only stuck, versions: own}
-          - {os: ubuntu-26.04, image: '', parts: asks, more: only stuck, versions: own}
-          - {os: ubuntu-24.04, image: 'debian:13', parts: asks, more: only stuck, versions: own}
-          - {os: ubuntu-24.04, image: 'ubuntu:25.10', parts: asks, more: only stuck, versions: own}
-          - {os: ubuntu-24.04, image: 'ubuntu:24.10', parts: asks, more: two stuck, versions: own, old: 1}
-          - {os: ubuntu-24.04, image: '', parts: asks, more: only stuck, versions: strip}
+          - {os: ubuntu-24.04, image: '', parts: asks, more: two stuck, versions: own}
+          - {os: ubuntu-24.04, image: 'debian:13', parts: asks, more: two stuck, versions: own}
+          - {os: ubuntu-26.04, image: '', parts: asks, more: two stuck, versions: own}
+          - {os: ubuntu-24.04, image: 'ubuntu:25.10', parts: asks, more: two stuck, versions: own}
+          - {os: ubuntu-24.04, image: 'ubuntu:24.10', parts: asks, more: only stuck, versions: own, old: 1}
+          - {os: ubuntu-24.04, image: 'ubuntu:24.10', parts: asks, more: two, versions: strip, old: 1}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
