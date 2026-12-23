@@ -489,8 +489,6 @@ def wrong():
     pump(0.3)
     works("Disable and Enable")
     again()
-    home_after("a screen goes while captured", lambda: screens(False))
-    again()
     home_after("our program is killed while captured", lambda: edge.p.kill())
     again()
     home_after("our program stands still while captured", lambda: edge.p.send_signal(19))
@@ -501,6 +499,7 @@ def wrong():
     home_after("the portal's GNOME part is killed while captured", lambda: subprocess.run(["pkill", "-9", "-f", "xdg-desktop-portal-gnome"]))
     again()
     log("shield:", js("String(!!Main.screenShield) + ' ' + Main.sessionMode.currentMode"))
+    home_after("a screen goes while captured", lambda: screens(False))
     if False: home_after("the screen is locked while captured", lambda: js("Main.screenShield ? (Main.screenShield.lock(false), 1) : 0"))
     shot("locked")
     known = [w[:2] for w in windows()]
@@ -517,6 +516,8 @@ try:
     pump(3)
     answer("V", "GNOME Shell", call("org.gnome.Shell", "/org/gnome/Shell", "org.freedesktop.DBus.Properties", "Get",
                                    "(ss)", ("org.gnome.Shell", "ShellVersion"))[0])
+    if int(answers[-1].split()[-1].split(".")[0]) >= 51:
+        SWITCH = [152]  # "Remember this selection" stands above it
     for key in ("enable-hot-corners", "enable-animations"):
         subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", key, "false"], check=True)
     overview(False)
