@@ -414,7 +414,10 @@ impl WaylandCapture {
         self.give_back_at(INSIDE).await;
     }
 
-    async fn give_back_at(&mut self, inside: f64) {
+    async fn give_back_at(
+        &mut self,
+        #[cfg_attr(not(feature = "kvm-portal"), expect(unused_variables))] inside: f64,
+    ) {
         if !matches!(self.mode, Mode::Repairing(_)) {
             self.mode = Mode::Free;
         }
@@ -1330,6 +1333,223 @@ mod tests {
         for (state, pressed) in [(1, true), (0, false)] {
             let kind = EventKind::Key { code: 30, pressed };
             assert_eq!(captured(key(state)), Some(Captured::Event(kind)));
+        }
+    }
+
+    #[cfg(feature = "drag")]
+    mod drags {
+        use super::*;
+
+        fn files(_: Option<Edge>) -> Answer {
+            Box::pin(async { Ok(Home::Files) })
+        }
+
+        fn silent(_: Option<Edge>) -> Answer {
+            Box::pin(async { Err("no answer".to_owned()) })
+        }
+
+        fn key(key: u32) -> Event {
+            let (time, state) = (0, 1);
+            Event::Keyboard(KeyboardEvent::Key { time, key, state })
+        }
+
+        fn modifiers(depressed: u32) -> Event {
+            Event::Keyboard(KeyboardEvent::Modifiers {
+                depressed,
+                latched: 0,
+                locked: 0,
+                group: 0,
+            })
+        }
+
+        fn out(dx: f64) -> Event {
+            let (time, dy) = (0, 0.0);
+            Event::Pointer(PointerEvent::Motion { time, dx, dy })
+        }
+
+        type Ended = oneshot::Receiver<Result<(), Reason>>;
+
+        impl WaylandCapture {
+            /// Files are dragged at the right edge, and may cross there.
+            async fn at_edge() -> Self {
+                let mut c = gnome(files).await;
+                c.drag.is_possible = true;
+                c.watch.drags.push(Edge::Right);
+                assert_eq!(c.begin(Edge::Right).await, None);
+                c.settles().await;
+                c
+            }
+
+            /// All that is known already is worked off.
+            async fn settles(&mut self) -> Option<Captured> {
+                let next = tokio::time::timeout(Duration::from_millis(20), self.next());
+                next.await.ok()
+            }
+
+            async fn end(&mut self) -> (Arc<AtomicBool>, Ended) {
+                let (is_over, (done, ended)) = (Arc::default(), oneshot::channel());
+                let end = (Arc::clone(&is_over), done);
+                self.drag.ends.0.send(end).expect("open");
+                self.settles().await;
+                (is_over, ended)
+            }
+        }
+
+        fn why(mut ended: Ended) -> Option<&'static str> {
+            let ended = ended.try_recv().expect("it has not ended");
+            ended.expect_err("it may cross").why
+        }
+
+        #[tokio::test]
+        async fn files_push_like_the_bare_pointer_and_cross_without_their_drag() {
+            let mut c = WaylandCapture::at_edge().await;
+            let Some(Captured::Push {
+                outward,
+                position,
+                held,
+                ..
+            }) = c.push(Edge::Right, out(3.0)).await
+            else {
+                panic!("no push");
+            };
+            assert!(held.button && position.is_some() && outward == 3.0);
+            let (_is_over, mut ended) = c.end().await;
+            assert_eq!(c.mode, Mode::Free, "home has the input");
+            assert_eq!(c.drag(DragSeen::Home).await, Some(Captured::Escape));
+            assert_eq!(c.settles().await, None);
+            assert!(ended.try_recv().is_err(), "it is still dragged");
+            c.ask = Some(free);
+            assert_eq!(c.settles().await, None);
+            assert!(ended.try_recv().is_err(), "the pointer is not at the edge");
+            assert_eq!(c.begin(Edge::Right).await, None);
+            assert!(c.start().is_err(), "nobody has answered");
+            assert_eq!(c.settles().await, None);
+            assert_eq!(ended.try_recv(), Ok(Ok(())));
+            assert!(matches!(
+                c.push(Edge::Right, out(3.0)).await,
+                Some(Captured::Push { held, .. }) if held.button
+            ));
+            assert_eq!(c.start(), Ok(()));
+            // Home does not hold it any more: this is the drop.
+            assert_eq!(c.button(&button(LEFT, 0)).await, None);
+            c.mode = Mode::Free;
+            c.release().await;
+            c.free_until = None;
+            assert!(c.may_cross().await);
+            assert!(c.pressed.is_empty(), "only with files");
+        }
+
+        #[tokio::test]
+        async fn only_where_files_may_cross() {
+            for case in ["another edge", "another desktop"] {
+                let mut c = gnome(files).await;
+                c.drag.is_possible = case == "another edge";
+                let edge = if c.drag.is_possible {
+                    Edge::Left
+                } else {
+                    Edge::Right
+                };
+                c.watch.drags.push(edge);
+                assert_eq!(c.begin(Edge::Right).await, None);
+                assert_eq!(c.settles().await, Some(held_push(Edge::Right)), "{case}");
+            }
+        }
+
+        #[tokio::test]
+        async fn what_ends_the_push_ends_nothing_at_home() {
+            for case in ["over", "away", "let go", "a new push"] {
+                let mut c = WaylandCapture::at_edge().await;
+                match case {
+                    "away" => c.release().await,
+                    "let go" => {
+                        let missed = c.button(&button(LEFT, 0)).await;
+                        assert_eq!(missed, Some(Captured::MissedRelease(LEFT)));
+                    }
+                    "a new push" => {
+                        c.release().await;
+                        c.ask = Some(|_| Box::pin(std::future::pending()));
+                        c.begin(Edge::Right).await;
+                    }
+                    _ => {}
+                }
+                let (is_over, (done, mut ended)) =
+                    (AtomicBool::new(case == "over"), oneshot::channel());
+                c.on_drag_event(Some((Arc::new(is_over), done))).await;
+                assert!(ended.try_recv().is_err(), "{case}");
+                assert!(c.drag.ending.is_none(), "{case}: no Escape");
+            }
+        }
+
+        #[tokio::test]
+        async fn with_a_key_held_it_goes_on_at_home() {
+            for bits in [1, 4, 8, 64] {
+                let mut c = WaylandCapture::at_edge().await;
+                c.push(Edge::Right, modifiers(bits)).await;
+                let (_is_over, ended) = c.end().await;
+                assert_eq!(why(ended), Some("drag_keys"), "{bits}");
+                assert!(c.drag.ending.is_none());
+            }
+            // Caps Lock and Num Lock are no such keys.
+            let mut c = WaylandCapture::at_edge().await;
+            c.push(Edge::Right, modifiers(2 | 16)).await;
+            let _ended = c.end().await;
+            assert!(c.drag.ending.is_some());
+        }
+
+        #[tokio::test]
+        async fn an_escape_that_comes_to_us_or_does_not_help_keeps_the_pointer_here() {
+            for case in ["to us", "files", "no answer"] {
+                let mut c = WaylandCapture::at_edge().await;
+                let (_is_over, mut ended) = c.end().await;
+                c.drag(DragSeen::Home).await;
+                if case == "to us" {
+                    c.begin(Edge::Right).await;
+                    c.push(Edge::Right, key(KEY_ESC.into())).await;
+                } else {
+                    c.ask = Some(if case == "files" { files } else { silent });
+                    let reason = tokio::time::timeout(Duration::from_secs(20), async {
+                        while ended.is_empty() {
+                            assert_eq!(c.settles().await, None);
+                        }
+                    });
+                    reason.await.expect("a limit");
+                }
+                let reason = ended.try_recv().expect("the end").expect_err("a refusal");
+                assert_eq!(reason.why, Some("drag_no_end"), "{case}");
+                assert_eq!(c.mode, Mode::Free, "{case}");
+                assert!(c.drag.ending.is_none(), "{case}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_button_that_is_let_go_on_the_way_sends_nothing() {
+            // It came to us just before home got the input: the drag there still gets its Escape.
+            let mut c = WaylandCapture::at_edge().await;
+            let (_is_over, ended) = c.end().await;
+            assert_eq!(c.button(&button(LEFT, 0)).await, None);
+            assert_eq!(c.drag(DragSeen::Home).await, Some(Captured::Escape));
+            c.ask = Some(free);
+            c.settles().await;
+            c.begin(Edge::Right).await;
+            assert_eq!(why(ended), None);
+
+            // At the edge again.
+            let mut c = WaylandCapture::at_edge().await;
+            let (_is_over, mut ended) = c.end().await;
+            c.drag(DragSeen::Home).await;
+            c.begin(Edge::Right).await;
+            let missed = c.button(&button(LEFT, 0)).await;
+            assert_eq!(missed, Some(Captured::MissedRelease(LEFT)));
+            assert!(ended.try_recv().is_err());
+            assert!(c.drag.ending.is_none());
+        }
+
+        #[tokio::test]
+        async fn a_capture_that_closes_ends_it() {
+            let mut c = WaylandCapture::at_edge().await;
+            let (_is_over, ended) = c.end().await;
+            c.close().await;
+            assert!(ended.await.is_err());
         }
     }
 }

@@ -127,6 +127,10 @@ def drags(version):
     a, b = pair(version, True)
     ida, idb = b.device("device_id") or b.device("id"), a.device("device_id") or a.device("id")
     try:
+        first = bare(a, 3)
+        answer("d0", "the bare pointer crosses", first)
+        if first.startswith("0"):
+            raise RuntimeError("the capture does not work: " + " ".join(a.cli("kvm").split()))
         b.cli("allow", ida, "files")
         order()
         many_times(a, b, "file, may not be dragged", "file", HAND, 3)

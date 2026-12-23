@@ -498,7 +498,8 @@ impl KvmManager {
             let files = if self.sending.crossing.needs_key() {
                 Err(Reason::new("drag_cross_key", "a key is set for crossing"))
             } else if capture.injects_escape() && self.backend.reason().is_some() {
-                let text = "no device may control this computer, so the drag cannot end here";
+                let text =
+                    "first let a device control this computer: Weave needs that to end the drag";
                 Err(Reason::new("drag_needs_control", text))
             } else {
                 Ok(files)
@@ -533,9 +534,15 @@ impl KvmManager {
         match result {
             Ok(paths) => return self.sending.carry.begin(paths),
             Err(e) if e.why.is_none() => debug!("kvm: a drag stays here: {}", e.text),
-            Err(e) => self.say_why(device, &e),
+            Err(e) => self.files_stay(device, &e),
         }
         self.sending.capture.let_go().await;
+    }
+
+    #[cfg(feature = "drag")]
+    fn files_stay(&mut self, device: Option<&str>, reason: &Reason) {
+        self.news.borrow_mut().stays(&reason.text);
+        self.say_why(device, reason);
     }
 
     /// The files that were let go over there do not go there after all.
@@ -545,7 +552,7 @@ impl KvmManager {
         if self.is_driving_device(device) && !self.sending.carry.has_files() {
             self.say_let_go(0);
         }
-        self.say_why(Some(device), reason);
+        self.files_stay(Some(device), reason);
     }
 
     /// Tells the driven computer that the files were let go there, and how many, or that none will come.
@@ -2050,6 +2057,7 @@ mod tests {
         use tokio::task::LocalSet;
 
         use super::super::super::carry::tests::Fake;
+        use super::super::super::news::About;
         use super::*;
 
         const LEFT: u16 = 272;
@@ -2293,6 +2301,16 @@ mod tests {
                 drags.answered().await;
                 assert_eq!(drags.home.state(), "home");
                 assert_eq!(drags.home.last_end(), "is_folder");
+                let stays = |drags: &Drags| {
+                    let news = drags.home.rig.mgr.news.borrow();
+                    matches!(&news.about, Some(About::Stays(why)) if why == "a test")
+                };
+                assert!(stays(&drags));
+                let stays = |drags: &Drags| {
+                    let news = drags.home.rig.mgr.news.borrow();
+                    matches!(&news.about, Some(About::Stays(why)) if why == "a test")
+                };
+                assert!(stays(&drags));
                 assert!(drags.mac.world().escapes.is_empty());
                 // The next push asks again.
                 drags.refuses.set(None);
@@ -2307,6 +2325,7 @@ mod tests {
                 drags.assert_let_go(1, &[2], "refused").await;
                 drags.answered().await;
                 drags.assert_says(&[0], "none will come");
+                assert!(stays(&drags));
                 assert_eq!(drags.home.last_end(), "too_many");
                 assert_eq!(drags.home.state(), "driving");
                 // The pointer is on another one by now, or brings the next files.
@@ -2340,6 +2359,61 @@ mod tests {
             .await;
         }
 
+        /// On GNOME our Escape needs what lets others control this computer.
+        #[tokio::test]
+        async fn without_the_right_to_press_escape_nothing_crosses() {
+            local(async {
+                let mut drags = Drags::new().await;
+                drags.home.capture.injects_escape.set(true);
+                drags.push().await;
+                drags.answered().await;
+                assert_eq!(drags.home.state(), "driving", "it has the right");
+
+                let mut drags = Drags::new().await;
+                drags.home.capture.injects_escape.set(true);
+                drags.home.rig.mgr.backend = super::super::super::Backend::none("off");
+                drags.push().await;
+                drags.answered().await;
+                assert_eq!(drags.home.state(), "home");
+                assert_eq!(drags.home.last_end(), "drag_needs_control");
+                assert!(drags.mac.world().escapes.is_empty());
+                assert_eq!(drags.home.capture.take(), ["let go"]);
+            })
+            .await;
+        }
+
+        /// The capture says that home has the input again.
+        #[tokio::test]
+        async fn escape_is_pressed_and_let_go_at_home() {
+            local(async {
+                let mut drags = Drags::new().await;
+                drags.home.captured(Captured::Escape).await;
+                let keys = [true, false].map(|pressed| InjectOp::Key { code: 1, pressed });
+                assert_eq!(drags.home.rig.rec.take(), keys);
+            })
+            .await;
+        }
+
+        /// GNOME holds the pointer at the edge, so every push that ends must give it back.
+        #[tokio::test]
+        async fn a_push_that_ends_lets_go_but_not_while_a_drag_is_asked_about() {
+            local(async {
+                let mut drags = Drags::new().await;
+                drags.drag_by(50.0, Some(0.5)).await;
+                assert!(drags.home.capture.take().is_empty(), "it goes on");
+                drags.drag_by(-1.0, None).await;
+                assert_eq!(drags.home.capture.take(), ["let go"]);
+                drags.push().await;
+                for _ in 0..3 {
+                    drags.drag_by(1.0, Some(0.5)).await;
+                }
+                assert!(drags.home.capture.take().is_empty(), "asked");
+                drags.answered().await;
+                assert_eq!(drags.home.capture.take(), ["start"]);
+            })
+            .await;
+        }
+
         #[tokio::test]
         async fn nothing_is_sent_to_a_computer_that_did_not_answer_yet() {
             local(async {
@@ -2359,7 +2433,8 @@ mod tests {
                 drags.answered().await;
                 assert_eq!(drags.home.state(), "home");
                 assert_eq!(drags.home.last_end(), Value::Null);
-                assert!(drags.home.capture.take().is_empty());
+                assert!(drags.home.rig.mgr.news.borrow().about.is_none());
+                assert_eq!(drags.home.capture.take(), ["let go"]);
 
                 // The device may not get dragged files: nobody is asked.
                 drags.home.rig.mgr.apply_config(settings("right")).await;
@@ -2433,8 +2508,8 @@ mod tests {
                     drags.home.rig.mgr.handle_ctl(ctl).await;
                     assert_eq!(drags.home.state(), "home", "{case}");
                     let started: &[&str] = match case {
-                        "no capture" => &[],
-                        _ => &["start", "stop Right 0.25"],
+                        "no capture" => &["let go"],
+                        _ => &["start", "stop Right 0.25", "let go"],
                     };
                     assert_eq!(drags.home.capture.take(), started, "{case}");
                     assert!(drags.home.sent_types().is_empty(), "{case}");

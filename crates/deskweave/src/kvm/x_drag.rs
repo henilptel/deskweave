@@ -158,7 +158,12 @@ impl Ending {
     }
 
     pub fn on(&mut self, seen: Seen, now: Instant) -> Todo {
-        let no_end = || Todo::GiveUp(Reason::new("drag_no_end", "the drag did not end here"));
+        let no_end = || {
+            Todo::GiveUp(Reason::new(
+                "drag_no_end",
+                "the program did not let go of them",
+            ))
+        };
         match (&self.step, seen) {
             (Step::GivingBack, Seen::Home) => {
                 (self.step, self.until) = (Step::Escaped, now + END_WAIT);
@@ -190,5 +195,115 @@ impl Ending {
             (_, Seen::Home) => Todo::Wait,
             _ => no_end(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_counts_only_if_all_of_it_are_files_of_this_computer() {
+        let list = |text: &str| paths(text.as_bytes());
+        let two = ["/a b/ä#1".to_owned(), "/c%".to_owned()];
+        let good = "# from a program\r\nfile:///a%20b/%c3%A4%231\r\nfile://localhost/c%25\r\n";
+        assert_eq!(list(good), Some(two.to_vec()));
+        for bad in [
+            "",
+            "\r\n",
+            "# nothing\r\n",
+            "file:///a\r\nhttps://example.com/b\r\n",
+            "file:///a\r\nfile://other/b\r\n",
+            "file:///a\r\nfile://localhosts/b\r\n",
+            "file:///a\r\n/b\r\n",
+            "file:///a%2",
+            "file:///a%zz",
+            "file:///a%+1",
+            "file:///%ff",
+        ] {
+            assert_eq!(list(bad), None, "{bad:?}");
+        }
+        assert_eq!(paths(b"file:///\xff"), None);
+        let long = "file:///a\r\n".repeat(MAX_FILES + 5);
+        let count = list(&long).expect("files").len();
+        assert_eq!(count, MAX_FILES + 1, "enough to be refused");
+    }
+
+    const EDGE: Edge = Edge::Right;
+
+    /// What comes of it, one by one, all at the same moment.
+    fn run(seen: &[Seen]) -> Vec<Todo> {
+        let now = Instant::now();
+        let mut ending = Ending::new(EDGE, now);
+        seen.iter().map(|seen| ending.on(*seen, now)).collect()
+    }
+
+    fn why(todo: &Todo) -> Option<Option<&'static str>> {
+        match todo {
+            Todo::GiveUp(reason) => Some(reason.why),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn it_crosses_only_when_nothing_is_dragged_at_the_edge() {
+        use Seen::{Edge as At, Home, Nothing};
+        // The hand comes back after the end of the drag, or before.
+        let after = [Home, Nothing(false), Nothing(true), At(EDGE), Nothing(true)];
+        assert_eq!(
+            run(&after),
+            [Todo::Escape, Todo::Ask, Todo::Wait, Todo::Ask, Todo::Cross]
+        );
+        let before = [Home, At(EDGE), Nothing(false), Nothing(true)];
+        assert_eq!(
+            run(&before),
+            [Todo::Escape, Todo::Ask, Todo::Ask, Todo::Cross]
+        );
+    }
+
+    #[test]
+    fn in_doubt_nothing_crosses() {
+        use Seen::{Edge as At, Escape, Home, LetGo, Nothing, Time};
+        let no_end = Some("drag_no_end");
+        for (seen, reason) in [
+            // The desktop does not give the input back, or takes it again at once.
+            (&[Time][..], no_end),
+            (&[At(EDGE)], no_end),
+            // The Escape came to us, or did not help.
+            (&[Home, At(EDGE), Escape], no_end),
+            (&[Home, Nothing(false), Time], no_end),
+            (&[Home, At(EDGE), Nothing(false), Time], no_end),
+            (&[Home, At(Edge::Left)], no_end),
+            // An ordinary drop, and then something else is dragged.
+            (&[Home, Nothing(true), At(EDGE), Nothing(false)], None),
+            (&[Home, Nothing(true), Time], None),
+            (&[Home, Nothing(true), At(EDGE), Time], None),
+            (&[LetGo, Home, Nothing(true)], None),
+            (&[Home, LetGo, At(EDGE), Nothing(true)], None),
+        ] {
+            let todo = run(seen);
+            let (last, first) = todo.split_last().expect("something");
+            assert_eq!(why(last), Some(reason), "{seen:?}");
+            assert!(first.iter().all(|t| why(t).is_none()), "{seen:?}");
+            assert!(!first.contains(&Todo::Cross), "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn each_step_has_a_limit() {
+        let now = Instant::now();
+        let mut ending = Ending::new(EDGE, now);
+        assert_eq!(ending.until, now + HOME_WAIT);
+        ending.on(Seen::Home, now);
+        assert_eq!(ending.until, now + END_WAIT);
+        ending.on(Seen::Nothing(false), now + PAUSE);
+        ending.on(Seen::Edge(EDGE), now + PAUSE);
+        assert_eq!(ending.until, now + END_WAIT, "another touch gives no time");
+        ending = Ending::new(EDGE, now);
+        ending.on(Seen::Home, now);
+        ending.on(Seen::Nothing(true), now);
+        assert_eq!(ending.until, now + REACH_WAIT);
+        ending.on(Seen::Edge(EDGE), now + PAUSE);
+        assert_eq!(ending.until, now + REACH_WAIT);
     }
 }
