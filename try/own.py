@@ -556,17 +556,11 @@ try:
     eis.append(hand)
     wait("a keyboard to send Escape with", lambda: hand.keyboard and hand.pointer)
     arrange()
-    if "more" in PARTS:
-        NO_X, VERSION = False, os.environ.get("VERSIONS", "strip").split()[0]
-        exec(compile(open(HERE + "/real.py").read(), "real.py", "exec"), globals())
-        edge = type("NoEdge", (), {"active": False})()
-        exec(compile(open(HERE + "/more.py").read(), "more.py", "exec"), globals())
-        raise SystemExit
-    if "asks" in PARTS:
+    if "drags" in PARTS:
         NO_X = False
         exec(compile(open(HERE + "/real.py").read(), "real.py", "exec"), globals())
         edge = type("NoEdge", (), {"active": False})()
-        exec(compile(open(HERE + "/asks.py").read(), "asks.py", "exec"), globals())
+        exec(compile(open(HERE + "/drags.py").read(), "drags.py", "exec"), globals())
         raise SystemExit
     if "real" in PARTS:
         NO_X = False

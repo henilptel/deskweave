@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Files are dragged from this desktop over the edge, with the whole program. Runs inside own.py, after real.py."""
+MANY = 1000
+os.makedirs("/tmp/try/many", exist_ok=True)
+for i in range(MANY):
+    open("/tmp/try/many/picture %04d.txt" % i, "w").write("%d\n" % i)
+many = A("many")
+wait("its window", lambda: frame("many"), 20)
+
+
+def order():
+    arrange()
+    for title, x, y in (("many", 440, 330), ("marks", 60, 420)):
+        place(title, x, y)
+
+
+def arrived(b):
+    return [os.path.join(d, f) for d, _s, fs in os.walk(b.dir + "/Downloads") for f in fs if not f.startswith(".")]
+
+
+def push(step, every):
+    def work():
+        due = time.monotonic()
+        while mouse.pushing:
+            mouse.by(step, 0)
+            due = max(due + every, time.monotonic() - every)
+            time.sleep(max(0, due - time.monotonic()))
+    mouse.pushing = True
+    mouse.thread = threading.Thread(target=work, daemon=True)
+    mouse.thread.start()
+
+
+def originals():
+    return os.path.exists(FILE) and len(os.listdir("/tmp/try/many")) == MANY
+
+
+KINDS = {
+    "file": (lambda: start_drag(source), 1),
+    "1000 files": (lambda: start_drag(many, lambda r: isinstance(r, bytes)), MANY),
+    "text": (lambda: start_drag(text, lambda r: r != "timeout"), 0),
+    "window": (drag_window, 0),
+    "nothing": (lambda: mouse.to(1200, 650), 0),
+}
+
+
+def one(a, b, kind, speed, let_go_after=None):
+    """`let_go_after`: the button is let go so many seconds after the push begins, wherever the pointer is."""
+    hold, files = KINDS[kind]
+    app = many if "1000" in kind else source
+    shutil.rmtree(b.dir + "/Downloads", ignore_errors=True)
+    hold()
+    n, drops, keys = a.count("kvm: driving"), target.count("DROP"), source.count("key")
+    deletes = app.count("drag-end delete=True")
+    ends = app.count("drag-end")
+    start = time.monotonic()
+    push(*speed)
+    if let_go_after is not None:
+        time.sleep(let_go_after)
+        mouse.do("NotifyPointerButton", "(ib)", (LEFT, False))
+        pump(0.7)
+        mouse.stop()
+        out = a.count("kvm: driving") > n
+        ms = 0
+    else:
+        out = wait("driving", lambda: a.count("kvm: driving") > n, 1.5, must=False)
+        ms = (time.monotonic() - start) * 1000
+        pump(0.15)
+        mouse.stop()
+        if kind != "nothing":
+            mouse.button(False)
+    if out and files:
+        wait("the files", lambda: len(arrived(b)) >= files, 1.5 if let_go_after else 20, must=False)
+    pump(0.2)
+    got = len(arrived(b))
+    still = a.count("kvm: driving") > a.count("the pointer is back")
+    go_home(a)
+    pump(0.3)
+    seen = {"crossed": out, "files arrived": got == files and files > 0, "too few or too many arrived": got not in (0, files),
+            "still there after the drop": still and out, "dropped at home": target.count("DROP") > drops,
+            "an original is gone": not originals(), "asked to delete": app.count("drag-end delete=True") > deletes,
+            "drag ended for the program": app.count("drag-end") > ends}
+    # Does home hold anything?
+    seen["a list is left"] = lister.ask("TARGETS", quiet=True) is not None
+    mouse.to(*middle("target"))
+    clicks, moved = target.count("click-pressed"), frame("target")
+    mouse.button(True)
+    mouse.button(False)
+    pump(0.1)
+    seen["the first click counts"] = target.count("click-pressed") > clicks
+    seen["DROPPED BY THE NEXT CLICK"] = target.count("DROP") > drops and not seen["dropped at home"]
+    seen["window moves on"] = frame("target") != moved
+    seen["the program got a key"] = source.count("key") > keys
+    return seen, ms
+
+
+def many_times(a, b, name, kind, speed, times, **more):
+    total, took, broken = {}, [], 0
+    for _ in range(times):
+        log("--", name)
+        try:
+            seen, ms = one(a, b, kind, speed, **more)
+            for k, v in seen.items():
+                total[k] = total.get(k, 0) + bool(v)
+            if seen["crossed"]:
+                took.append(ms)
+            want = KINDS[kind][1] > 0 or kind == "nothing"
+            if seen["crossed"] != want and "let_go_after" not in more:
+                for line in [l for l in a.lines() if "kvm" in l][-14:]:
+                    log("  A:", line[:180])
+        except Exception as e:
+            broken += 1
+            log("BROKEN", name, e)
+            shot("broken")
+            mouse.stop()
+            mouse.button(False)
+            go_home(a)
+        clean()
+        order()
+    answer("d1", name, "of %d: %s; crossed after median %.0f ms, max %.0f" % (
+        times - broken, ", ".join("%s %d" % (k, v) for k, v in total.items() if v), statistics.median(took or [0]), max(took or [0])))
+
+
+FAST, HAND, SLOW = (30, 0.002), (4, 0.002), (1, 0.008)
+
+
+def drags(version):
+    a, b = pair(version, True)
+    ida, idb = b.device("device_id") or b.device("id"), a.device("device_id") or a.device("id")
+    try:
+        b.cli("allow", ida, "files")
+        order()
+        many_times(a, b, "file, may not be dragged", "file", HAND, 3)
+        many_times(a, b, "nothing, may not be dragged", "nothing", HAND, 10)
+        print(a.cli("allow", idb, "drag"))
+        pump(0.5)
+        for kind in KINDS:
+            many_times(a, b, kind, kind, HAND, ROUNDS)
+        many_times(a, b, "file, fast", "file", FAST, ROUNDS)
+        many_times(a, b, "file, slow", "file", SLOW, 5)
+        for ms in range(150, 420, 15):
+            many_times(a, b, "file, let go after %d ms" % ms, "file", HAND, 3, let_go_after=ms / 1000)
+        for key, code in (("Alt", 56), ("Ctrl", 29), ("Shift", 42)):
+            KINDS["file with " + key] = ((lambda c: lambda: (start_drag(source), mouse.key("key", c, True)))(code), 0)
+            hold = KINDS["file with " + key][0]
+            n = a.count("kvm: driving")
+            try:
+                hold()
+                push(*HAND)
+                pump(1)
+                mouse.stop()
+                mouse.button(False)
+                mouse.key("key", code, False)
+                answer("d2", "file with " + key, "crossed %s; %s" % (a.count("kvm: driving") > n, " ".join(a.cli("kvm").split())[-160:]))
+                go_home(a)
+            except Exception as e:
+                answer("d2", "file with " + key, "BROKEN %s" % e)
+            clean()
+            order()
+        rest(a, version, "after all that")
+        answer("d3", "XWayland did not answer in time", a.count("no answer in time"))
+    finally:
+        names = [l for l in a.lines() + b.lines() if "drag-me" in l or "picture 0" in l]
+        answer("d4", "lines of the logs with a name of a file", len(names))
+        for line in names[:3]:
+            log("  !", line[:200])
+        times = [l.split("dragged: ")[1] for l in a.lines() if " dragged: " in l]
+        for line in times[::5]:
+            log("  A:", line)
+        for d in (a, b):
+            d.p.terminate()
+            d.p.wait(10)
+
+
+drags("own")

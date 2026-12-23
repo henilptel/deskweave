@@ -29,11 +29,7 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          mkdir -p bins/strip
-          cargo build --profile interop --locked -p deskweave 2>&1 | tail -2
-          cp target/interop/deskweave target/interop/deskweaved bins/strip/
-          mkdir -p bins/own && git apply try/own.patch
-          sed -i 's/true => self.early.push(event),/true => { log::info!("kvm: EARLY"); self.early.push(event) }/' crates/deskweave/src/kvm/edge_portal.rs && grep -c EARLY crates/deskweave/src/kvm/edge_portal.rs
+          mkdir -p bins/own
           cargo build --profile interop --locked -p deskweave 2>&1 | tail -2
           cp target/interop/deskweave target/interop/deskweaved bins/own/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -44,12 +40,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, image: '', parts: asks, more: two, versions: own}
-          - {os: ubuntu-26.04, image: '', parts: asks, more: two, versions: own}
-          - {os: ubuntu-24.04, image: 'ubuntu:25.10', parts: asks, more: two, versions: own}
-          - {os: ubuntu-24.04, image: '', parts: asks, more: two, versions: strip}
-          - {os: ubuntu-26.04, image: '', parts: asks, more: two, versions: strip}
-          - {os: ubuntu-24.04, image: 'ubuntu:25.10', parts: asks, more: two, versions: strip}
+          - {os: ubuntu-24.04, image: '', parts: drags, versions: own, rounds: 20}
+          - {os: ubuntu-26.04, image: '', parts: drags, versions: own, rounds: 20}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:

@@ -20,11 +20,13 @@ win.set_titlebar(Gtk.HeaderBar())
 label = Gtk.Label(label=role, hexpand=True, vexpand=True)
 win.set_child(label)
 
-if role in ("source", "text", "x11"):
+if role in ("source", "text", "x11", "many"):
     if role == "text":
         content = GObject.Value(str, "only words")
     else:
-        content = GObject.Value(Gdk.FileList, Gdk.FileList.new_from_list([Gio.File.new_for_path(path)]))
+        import os
+        paths = [path] if role != "many" else [os.path.join("/tmp/try/many", n) for n in sorted(os.listdir("/tmp/try/many"))]
+        content = GObject.Value(Gdk.FileList, Gdk.FileList.new_from_list([Gio.File.new_for_path(p) for p in paths]))
     drag = Gtk.DragSource(actions=Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
     drag.connect("prepare", lambda *_: Gdk.ContentProvider.new_for_value(content))
     drag.connect("drag-begin", lambda *_: say("drag-begin"))
@@ -36,6 +38,9 @@ if role in ("source", "text", "x11"):
     drag.connect("drag-cancel", cancelled)
     drag.connect("drag-end", lambda _s, _d, delete: say("drag-end delete=%s" % delete))
     label.add_controller(drag)
+    keys = Gtk.EventControllerKey()
+    keys.connect("key-pressed", lambda _c, _v, code, _s: say("key", code))
+    win.add_controller(keys)
 elif role in ("marks", "x11marks"):
     label = Gtk.TextView(hexpand=True, vexpand=True)
     label.get_buffer().set_text("\n".join("line %d of words" % i for i in range(200)))

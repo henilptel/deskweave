@@ -8,10 +8,15 @@ pub mod changes;
 pub mod clipboard;
 mod control;
 pub mod daemon;
-#[cfg(all(target_os = "linux", any(feature = "notifications", feature = "icon")))]
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "notifications", feature = "icon", feature = "kvm-portal")
+))]
 mod dbus;
 pub mod devices;
 pub mod discovery;
+#[cfg(all(target_os = "linux", feature = "icon", feature = "drag"))]
+mod dropped;
 pub mod features;
 #[cfg(feature = "files")]
 pub mod files;

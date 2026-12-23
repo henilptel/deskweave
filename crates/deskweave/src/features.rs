@@ -126,7 +126,14 @@ pub(crate) static FEATURES: &[Feature] = &[
     Feature {
         id: FILES_DRAG,
         section: "files",
-        built: cfg!(all(feature = "drag", target_os = "macos")),
+        built: cfg!(any(
+            all(feature = "drag", target_os = "macos"),
+            all(
+                feature = "drag",
+                feature = "kvm-portal",
+                target_os = "linux"
+            )
+        )),
         global: false,
         needs: &[FILES_SEND],
         incoming: &[],
