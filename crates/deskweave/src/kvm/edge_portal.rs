@@ -339,7 +339,8 @@ impl Portal {
         };
         if self.active.is_some_and(|a| a.0 == self.sending) {
             self.ready.push_back(Seen::Input(input));
-        } else if self.sending != self.given_back && self.early.len() < EARLY {
+        } else if self.sending > self.given_back && self.early.len() < EARLY {
+            // Newer than what was given back last, and the portal did not say "activated" yet.
             self.early.push_back(input);
         } else if let Input::Button(..) = input {
             // Of a capture that we just gave back: a release can still be on its way.

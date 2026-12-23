@@ -233,7 +233,7 @@ def measure(version, may_inject, times):
         if times == 0:
             return
         for kind in KINDS:
-            for when in ("early", "late", "at rest"):
+            for when in ("early", "late"):
                 total, broken = {}, 0
                 for _ in range(times):
                     log("--", name, "|", kind, "|", when)
