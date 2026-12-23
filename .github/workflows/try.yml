@@ -1,0 +1,34 @@
+name: try
+on:
+  push:
+    branches: ['try/**']
+permissions:
+  contents: read
+concurrency:
+  group: try-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ready:
+    runs-on: macos-26-intel
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build
+        run: rustup show active-toolchain && cargo test --test kvm --test clipboard --locked --no-run
+      - name: The step of ci, again and again
+        run: |
+          show() { grep -hE "panicked|did not log|FAILED|deskweaved did" "$@" || true; }
+          end=$((SECONDS + 3300)); round=0
+          while [ $SECONDS -lt $end ]; do
+            round=$((round + 1)); o="$RUNNER_TEMP/$round"
+            DESKWEAVE_TEST_KVM=macos cargo test --test kvm --locked kvm_macos -- --nocapture --test-threads=1 > "$o.kvm" 2>&1 &
+            DESKWEAVE_TEST_CLIPBOARD=macos cargo test --test clipboard --locked -- --nocapture --test-threads=1 > "$o.clip" 2>&1 || echo "round $round: clipboard red"
+            wait $! || echo "round $round: pointer red"
+            DESKWEAVE_TEST_KVM=macos cargo test --test kvm --locked macos_text_copied -- --nocapture > "$o.text" 2>&1 || echo "round $round: text red"
+            for part in kvm clip text; do show "$o.$part" | sed "s/^/$round $part /"; done
+          done
+          echo "ROUNDS $round"
