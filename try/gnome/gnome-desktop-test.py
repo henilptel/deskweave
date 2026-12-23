@@ -286,6 +286,8 @@ def main():
     log("GNOME Shell", version[0])
     for key in "enable-hot-corners", "enable-animations":
         subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", key, "false"], check=True)
+    # A window that is let go at the edge would fill half of the screen.
+    subprocess.run(["gsettings", "set", "org.gnome.mutter", "edge-tiling", "false"], check=True)
     js("Main.overview.hide(); 1")
     wait("desktop", lambda: not js("Main.overview.visible"))
     env = {name: js(f"imports.gi.GLib.getenv('{name}')") or "" for name in ("DISPLAY", "XAUTHORITY")}
