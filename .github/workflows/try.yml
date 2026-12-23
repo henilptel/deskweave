@@ -43,12 +43,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, image: '', parts: asks, more: two stuck, versions: own}
-          - {os: ubuntu-24.04, image: 'debian:13', parts: asks, more: two stuck, versions: own}
-          - {os: ubuntu-26.04, image: '', parts: asks, more: two stuck, versions: own}
-          - {os: ubuntu-24.04, image: 'ubuntu:25.10', parts: asks, more: two stuck, versions: own}
-          - {os: ubuntu-24.04, image: 'ubuntu:24.10', parts: asks, more: only stuck, versions: own, old: 1}
-          - {os: ubuntu-24.04, image: 'ubuntu:24.10', parts: asks, more: two, versions: strip, old: 1}
+          - {os: ubuntu-24.04, image: '', parts: asks, more: 'only stuck', versions: own}
+          - {os: ubuntu-24.04, image: 'debian:13', parts: asks, more: 'only stuck', versions: own}
+          - {os: ubuntu-26.04, image: '', parts: asks, more: 'only stuck', versions: own}
+          - {os: ubuntu-24.04, image: '', parts: real, rounds: 10, versions: own}
+          - {os: ubuntu-26.04, image: '', parts: real, rounds: 10, versions: own}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -75,3 +74,51 @@ jobs:
           name: logs-${{ strategy.job-index }}
           path: /tmp/try/out
           retention-days: 7
+
+  gnome:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PKGS: gnome-shell xwayland xvfb dbus procps python3-gi gir1.2-gtk-4.0 xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber dconf-gsettings-backend libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: git apply try/own.patch
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/[0-9]*
+            ~/.rustup/update-hashes
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-toolchain-v2-${{ hashFiles('rust-toolchain.toml') }}
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: gnome
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Load apt packages
+        id: apt-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: /tmp/apt-cache
+          key: ubuntu-24.04-apt-v1-${{ env.PKGS }}
+      - name: Download GNOME
+        if: steps.apt-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/apt-cache/partial
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --download-only --no-install-recommends \
+            -o Acquire::Retries=3 -o Dir::Cache::archives=/tmp/apt-cache $PKGS
+          sudo rm -rf /tmp/apt-cache/partial /tmp/apt-cache/lock
+          sudo chown -R "$(id -u):$(id -g)" /tmp/apt-cache
+      # Now, so that they are there next time even if something below fails.
+      - if: steps.apt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: /tmp/apt-cache
+          key: ${{ steps.apt-cache.outputs.cache-primary-key }}
+      - name: Install GNOME
+        run: |
+          sudo rm -f /var/lib/man-db/auto-update
+          sudo dpkg -i --force-unsafe-io /tmp/apt-cache/*.deb
+      - run: cargo build --profile interop --locked -p deskweave
+      # A held window stays at home, and the bare pointer crosses. GNOME 46.
+      - run: scripts/gnome-desktop-test.sh target/interop
