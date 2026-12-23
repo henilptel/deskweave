@@ -604,6 +604,11 @@ impl WaylandCapture {
             let captured = match told {
                 Err(e) => {
                     (self.ended, self.strip) = (true, None);
+                    #[cfg(all(feature = "kvm-portal", feature = "notifications"))]
+                    if e == super::edge_portal::STUCK {
+                        // The window cannot be reached now.
+                        tokio::task::spawn_local(crate::notify::linux::say_stuck());
+                    }
                     return Captured::Closed(e.into());
                 }
                 Ok(Told::Anew) => Some(Captured::Anew),
@@ -1438,6 +1443,37 @@ mod tests {
         fn why(mut ended: Ended) -> Option<&'static str> {
             let ended = ended.try_recv().expect("it has not ended");
             ended.expect_err("it may cross").why
+        }
+
+        #[cfg(feature = "kvm-portal")]
+        #[test]
+        fn escape_goes_out_only_when_gnome_has_the_input_again() {
+            use crate::kvm::edge_portal::tests::{ready, soon, try_all};
+            try_all(async {
+                let (desk, portal) = ready("50.1").await;
+                let mut c = WaylandCapture::with(Inner::Portal(Box::new(portal)), Some(files));
+                assert!(c.drag.is_possible, "it can give back far enough inside");
+                c.watch.open.push(Edge::Right);
+                c.watch.drags.push(Edge::Right);
+                desk.says("Activated", 1, (1920.0, 300.0)).await;
+                desk.sends(Some(1), &[]);
+                let asked = async {
+                    while !c.held.button {
+                        c.settles().await;
+                    }
+                };
+                soon(asked).await;
+                desk.stuck(true);
+                let (_, ended) = c.end().await;
+                assert_eq!(
+                    c.settles().await,
+                    None,
+                    "the answer of the portal is not enough"
+                );
+                desk.stops();
+                assert_eq!(soon(c.next()).await, Captured::Escape);
+                drop(ended);
+            });
         }
 
         #[tokio::test]

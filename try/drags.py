@@ -82,10 +82,17 @@ def one(a, b, kind, speed, let_go_after=None):
     pump(0.2)
     got = len(arrived(b))
     still = a.count("kvm: driving") > a.count("the pointer is back")
+    late = False
+    if out and files and not got:
+        # The button is up already, and we were not told: a click over there must not send them.
+        mouse.do("NotifyPointerButton", "(ib)", (LEFT, True))
+        mouse.do("NotifyPointerButton", "(ib)", (LEFT, False))
+        pump(0.4)
+        late = len(arrived(b)) > 0
     go_home(a)
     pump(0.3)
     failed, eaten = has("given up after") - failed, has("DIAG the Escape came to us") - eaten
-    seen = {"crossed": out, "AT THE FIRST ATTEMPT": out and not failed, "attempts that failed": failed, "Escapes that came to us": eaten, "files arrived": got == files and files > 0, "too few or too many arrived": got not in (0, files),
+    seen = {"crossed": out, "SENT BY THE NEXT CLICK": late, "AT THE FIRST ATTEMPT": out and not failed, "attempts that failed": failed, "Escapes that came to us": eaten, "files arrived": got == files and files > 0, "too few or too many arrived": got not in (0, files),
             "still there after the drop": still and out, "dropped at home": target.count("DROP") > drops,
             "an original is gone": not originals(), "asked to delete": app.count("drag-end delete=True") > deletes,
             "drag ended for the program": app.count("drag-end") > ends}
