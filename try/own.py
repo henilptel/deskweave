@@ -518,7 +518,7 @@ try:
     pump(3)
     answer("V", "GNOME Shell", call("org.gnome.Shell", "/org/gnome/Shell", "org.freedesktop.DBus.Properties", "Get",
                                    "(ss)", ("org.gnome.Shell", "ShellVersion"))[0])
-    if int(answers[-1].split()[-1].split(".")[0]) >= 51 and os.environ.get("VERSIONS") != "before":
+    if int(answers[-1].split()[-1].split(".")[0]) >= 51 and os.environ.get("VERSIONS") not in ("before", "strip"):
         SWITCH = [152]  # "Remember this selection" stands above it
     for key in ("enable-hot-corners", "enable-animations"):
         subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", key, "false"], check=True)

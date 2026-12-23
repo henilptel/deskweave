@@ -31,10 +31,11 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          mkdir -p bins/before bins/own
+          mkdir -p bins/before bins/own bins/strip
           cargo build --profile interop --locked -p deskweave 2>&1 | tail -2
           cp target/interop/deskweave target/interop/deskweaved bins/own/
           (cd before && cargo build --profile interop --locked -p deskweave 2>&1 | tail -2 && cp target/interop/deskweave target/interop/deskweaved ../bins/before/)
+          (cd before && git apply ../try/strip.patch && cargo build --profile interop --locked -p deskweave 2>&1 | tail -2 && cp target/interop/deskweave target/interop/deskweaved ../bins/strip/)
           (cd try/cap && cargo build --release --locked 2>&1 | tail -2) && cp try/cap/target/release/cap try/cap/target/release/layer bins/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: {name: bins, path: bins, retention-days: 7}
@@ -58,9 +59,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, image: 'ubuntu:26.10', parts: real, rounds: 10, versions: own}
-          - {os: ubuntu-26.04, image: '', parts: real, rounds: 10, versions: own}
-          - {os: ubuntu-24.04, image: '', parts: real, rounds: 10, versions: own}
+          - {os: ubuntu-24.04, image: '', parts: real, rounds: 10, versions: strip}
+          - {os: ubuntu-26.04, image: '', parts: real, rounds: 10, versions: strip}
+          - {os: ubuntu-24.04, image: 'ubuntu:26.10', parts: real, rounds: 10, versions: strip}
+          - {os: ubuntu-24.04, image: 'ubuntu:26.10', parts: real, rounds: 10, versions: before}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
