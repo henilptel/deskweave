@@ -47,10 +47,10 @@ index d0990f6..5033e84 100644
  /// Which edges matter at the moment.
 diff --git a/crates/deskweave/src/kvm/edge_portal.rs b/crates/deskweave/src/kvm/edge_portal.rs
 new file mode 100644
-index 0000000..159bbe0
+index 0000000..4ef42d8
 --- /dev/null
 +++ b/crates/deskweave/src/kvm/edge_portal.rs
-@@ -0,0 +1,609 @@
+@@ -0,0 +1,608 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +
 +//! The pointer at an edge, through the InputCapture portal, on the versions of GNOME where this was
@@ -73,7 +73,7 @@ index 0000000..159bbe0
 +use tokio::time::timeout;
 +use zbus::export::serde::Serialize;
 +use zbus::message::Type;
-+use zbus::zvariant::{self, DynamicType, Value};
++use zbus::zvariant::{self, DynamicType, OwnedObjectPath, OwnedValue, Value};
 +use zbus::{Message, MessageStream};
 +
 +use super::crossing::outer_edges;
@@ -88,9 +88,6 @@ index 0000000..159bbe0
 +/// For all that the pointer waits for: giving the input back, and what the portal says about a
 +/// capture that has begun already. After that the socket is dropped, and home has the input again.
 +const RELEASE: Duration = Duration::from_secs(1);
-+/// So many events may come before the portal says at which edge it began.
-+const EARLY: usize = 256;
-+
 +const PORTAL: &str = "org.freedesktop.portal.Desktop";
 +const PATH: &str = "/org/freedesktop/portal/desktop";
 +const CAPTURE: &str = "org.freedesktop.portal.InputCapture";
@@ -100,6 +97,7 @@ index 0000000..159bbe0
 +const SILENT: &str = "the desktop does not answer";
 +
 +type Options<'a> = HashMap<&'a str, Value<'a>>;
++type Results = HashMap<String, OwnedValue>;
 +/// From here to there, both included.
 +type Line = (i32, i32, i32, i32);
 +
@@ -121,7 +119,7 @@ index 0000000..159bbe0
 +    out: Option<Sending>,
 +    /// Who the portal is on the bus. A new one knows nothing of our session.
 +    portal: String,
-+    session: String,
++    session: OwnedObjectPath,
 +    /// The edges can be set again on the same session. Before GNOME 50 no motion comes after that.
 +    again: bool,
 +    context: ei::Context,
@@ -159,6 +157,10 @@ index 0000000..159bbe0
 +        message.destination(to)?.interface(interface)?.build(body)
 +    };
 +    build().expect("the names are right, and it is short")
++}
++
++fn text(e: impl std::fmt::Display) -> String {
++    e.to_string()
 +}
 +
 +fn serial(message: &Message) -> u32 {
@@ -206,22 +208,18 @@ index 0000000..159bbe0
 +}
 +
 +/// What a request has brought, if this is the answer to it. `Err`: somebody or something said no.
-+fn response<'m>(
-+    message: &Message,
-+    body: &'m zbus::message::Body,
-+    request: &str,
-+) -> Option<Result<Options<'m>, ()>> {
++fn response(message: &Message, request: &str) -> Option<Result<Results, ()>> {
 +    let header = message.header();
 +    let ours = header.path().is_some_and(|p| p.ends_with(request));
 +    if !ours || header.member().is_none_or(|m| m != "Response") {
 +        return None;
 +    }
-+    let (code, results) = body.deserialize::<(u32, Options)>().ok()?;
-+    Some(if code == 0 { Ok(results) } else { Err(()) })
++    let (code, results) = message.body().deserialize().ok()?;
++    Some(if code == 0_u32 { Ok(results) } else { Err(()) })
 +}
 +
-+fn number(options: &Options, name: &str) -> Option<u32> {
-+    options.get(name).and_then(|v| u32::try_from(v).ok())
++fn take<T: TryFrom<Value<'static>>>(results: &mut Results, name: &str) -> Option<T> {
++    T::try_from(results.remove(name)?.into()).ok()
 +}
 +
 +fn distance((x, y): (f64, f64), line: Line) -> f64 {
@@ -233,16 +231,22 @@ index 0000000..159bbe0
 +impl Portal {
 +    /// Waits as long as the user takes to answer. `None`: not a desktop for this.
 +    pub async fn open(bus: &Path) -> Result<Option<Self>, Reason> {
-+        let no = |e: String| Reason::new("not_possible", e);
++        Self::connect(bus).await.map_err(|e| Reason {
++            why: e.why.or(Some("not_possible")),
++            ..e
++        })
++    }
++
++    async fn connect(bus: &Path) -> Result<Option<Self>, Reason> {
 +        let mut bus = dbus::connect(bus).await?;
-+        let shell = ("org.gnome.Shell", "/org/gnome/Shell");
-+        let get = "org.freedesktop.DBus.Properties";
-+        let version = call(shell.0, shell.1, get, "Get", &(shell.0, "ShellVersion"));
-+        let Ok(version) = ask(&mut bus, &version, CALL).await else {
-+            return Ok(None);
-+        };
-+        let version = version.body().deserialize::<Value>().map(String::try_from);
-+        let Ok(Ok(version)) = version else {
++        let get = ("org.freedesktop.DBus.Properties", "Get");
++        let version = ("org.gnome.Shell", "ShellVersion");
++        let version = call(version.0, "/org/gnome/Shell", get.0, get.1, &version);
++        let version = ask(&mut bus, &version, CALL).await.map(|v| v.body());
++        let version = version
++            .as_ref()
++            .map(|v| v.deserialize::<Value>().map(String::try_from));
++        let Ok(Ok(Ok(version))) = version else {
 +            return Ok(None);
 +        };
 +        let major = version.split('.').next().and_then(|v| v.parse().ok());
@@ -252,40 +256,38 @@ index 0000000..159bbe0
 +
 +        let rule =
 +            format!("type='signal',sender='{BUS_NAME}',member='NameOwnerChanged',arg0='{PORTAL}'");
-+        let watch = dbus::to_bus("AddMatch", &rule).map_err(|e| no(e.to_string()))?;
-+        ask(&mut bus, &watch, CALL).await.map_err(no)?;
++        let watch = dbus::to_bus("AddMatch", &rule).map_err(text)?;
++        ask(&mut bus, &watch, CALL).await?;
 +        let options = Options::from([
 +            ("handle_token", "weave".into()),
 +            ("session_handle_token", "weave".into()),
 +            ("capabilities", 3_u32.into()), // keyboard and pointer
 +        ]);
 +        let create = call(PORTAL, PATH, CAPTURE, "CreateSession", &("", options));
-+        let reply = ask(&mut bus, &create, CALL).await.map_err(no)?;
++        let reply = ask(&mut bus, &create, CALL).await?;
 +        let portal = reply.header().sender().map(ToString::to_string);
 +        let session = loop {
-+            let message = read(&mut bus).await.map_err(no)?;
-+            let body = message.body();
-+            if let Some(answer) = response(&message, &body, "/weave") {
++            let message = read(&mut bus).await?;
++            if let Some(answer) = response(&message, "/weave") {
 +                let refused = |()| Reason::new("portal_refused", "the desktop or the user said no");
-+                break match answer.map_err(refused)?.remove("session_handle") {
-+                    Some(Value::Str(path)) => path.to_string(),
-+                    Some(Value::ObjectPath(path)) => path.to_string(),
-+                    _ => return Err(no("the desktop gave no session".into())),
-+                };
++                break take::<String>(&mut answer.map_err(refused)?, "session_handle");
 +            }
 +        };
-+        let path = zvariant::ObjectPath::try_from(session.as_str());
-+        let path = path.map_err(|e| no(e.to_string()))?;
-+        let connect = &(path, Options::new());
-+        let connect = call(PORTAL, PATH, CAPTURE, "ConnectToEIS", connect);
-+        let socket = ask(&mut bus, &connect, CALL).await.map_err(no)?;
-+        let socket = socket.body().deserialize::<zvariant::OwnedFd>();
-+        let socket = OwnedFd::from(socket.map_err(|e| no(e.to_string()))?);
-+        let context = ei::Context::new(UnixStream::from(socket)).map_err(|e| no(e.to_string()))?;
++        let session = session.ok_or("the desktop gave no session")?;
++        let session = OwnedObjectPath::try_from(session).map_err(text)?;
++        let connect = call(
++            PORTAL,
++            PATH,
++            CAPTURE,
++            "ConnectToEIS",
++            &(&session, Options::new()),
++        );
++        let socket = ask(&mut bus, &connect, CALL).await?.body();
++        let socket = OwnedFd::from(socket.deserialize::<zvariant::OwnedFd>().map_err(text)?);
++        let context = ei::Context::new(UnixStream::from(socket))?;
 +        let kind = ei::handshake::ContextType::Receiver;
 +        let greeted = timeout(CALL, context.handshake_tokio("weave", kind)).await;
-+        let greeted = greeted.map_err(|_| no(SILENT.into()))?;
-+        let (connection, input) = greeted.map_err(|e| no(e.to_string()))?;
++        let (connection, input) = greeted.map_err(|_| SILENT)?.map_err(text)?;
 +        Ok(Some(Self {
 +            bus,
 +            out: None,
@@ -328,7 +330,10 @@ index 0000000..159bbe0
 +        }
 +    }
 +
-+    fn post(&mut self, message: Message) {
++    /// Sends a call to the portal, and returns its serial.
++    fn call(&mut self, method: &str, body: &(impl Serialize + DynamicType)) -> u32 {
++        let message = call(&self.portal, PATH, CAPTURE, method, body);
++        let serial = serial(&message);
 +        let (before, bus) = (self.out.take(), self.bus.clone());
 +        self.out = Some(Box::pin(async move {
 +            if let Some(before) = before {
@@ -336,30 +341,26 @@ index 0000000..159bbe0
 +            }
 +            dbus::send(&bus, &message).await
 +        }));
++        serial
 +    }
 +
 +    fn begin(&mut self, step: Step) {
 +        self.requests += 1;
 +        let request = format!("weave{}", self.requests);
-+        let session = zvariant::ObjectPath::from_str_unchecked(&self.session);
++        let session = self.session.clone();
 +        let options = Options::from([("handle_token", request.as_str().into())]);
-+        let message = match step {
-+            Step::Zones => call(&self.portal, PATH, CAPTURE, "GetZones", &(session, options)),
++        let serial = match step {
++            Step::Zones => self.call("GetZones", &(session, options)),
 +            Step::Barriers(zones) => {
 +                let barrier = |(id, (_, line)): (u32, &(Edge, Line))| {
 +                    Options::from([("barrier_id", id.into()), ("position", (*line).into())])
 +                };
 +                let barriers: Vec<_> = (1..).zip(&self.barriers).map(barrier).collect();
-+                let body = (session, options, barriers, zones);
-+                call(&self.portal, PATH, CAPTURE, "SetPointerBarriers", &body)
++                self.call("SetPointerBarriers", &(session, options, barriers, zones))
 +            }
-+            Step::Enable => {
-+                let body = (session, Options::new());
-+                call(&self.portal, PATH, CAPTURE, "Enable", &body)
-+            }
++            Step::Enable => self.call("Enable", &(session, Options::new())),
 +        };
-+        self.step = Some((step, serial(&message), request, Instant::now() + CALL));
-+        self.post(message);
++        self.step = Some((step, serial, request, Instant::now() + CALL));
 +    }
 +
 +    /// Gives the input back, with the pointer so many pixels inside the edge.
@@ -376,11 +377,9 @@ index 0000000..159bbe0
 +            Edge::Top => (x, y + inside),
 +            Edge::Bottom => (x, y - inside),
 +        };
-+        let session = zvariant::ObjectPath::from_str_unchecked(&self.session);
 +        let options = Options::from([("activation_id", id.into()), ("cursor_position", at.into())]);
-+        let message = call(&self.portal, PATH, CAPTURE, "Release", &(session, options));
-+        self.release = Some((serial(&message), Instant::now() + RELEASE));
-+        self.post(message);
++        let serial = self.call("Release", &(self.session.clone(), options));
++        self.release = Some((serial, Instant::now() + RELEASE));
 +    }
 +
 +    /// The input is home again. A button that was let go before is not forgotten: home may still hold it.
@@ -435,7 +434,7 @@ index 0000000..159bbe0
 +    }
 +
 +    fn message(&mut self, message: &Message) -> Result<(), String> {
-+        let (header, body) = (message.header(), message.body());
++        let header = message.header();
 +        if header.sender().is_none_or(|s| s.as_str() != self.portal) {
 +            return Ok(());
 +        }
@@ -460,10 +459,10 @@ index 0000000..159bbe0
 +            };
 +        }
 +        if let Some((step, _, request, _)) = &self.step
-+            && let Some(answer) = response(message, &body, request)
++            && let Some(answer) = response(message, request)
 +        {
 +            return match (*step, answer) {
-+                (Step::Zones, Ok(results)) => self.zones(&results),
++                (Step::Zones, Ok(results)) => self.zones(results),
 +                (Step::Barriers(_), Ok(_)) => {
 +                    self.begin(Step::Enable);
 +                    Ok(())
@@ -471,17 +470,16 @@ index 0000000..159bbe0
 +                _ => self.no_edges(),
 +            };
 +        }
-+        let more = body.deserialize::<(zvariant::ObjectPath, Options)>();
-+        let more = more.map(|(_, more)| more).unwrap_or_default();
-+        let id = number(&more, "activation_id");
++        let more = message.body().deserialize::<(OwnedObjectPath, Results)>();
++        let mut more = more.map(|(_, more)| more).unwrap_or_default();
++        let id = take(&mut more, "activation_id");
 +        match header.member().map_or("", |m| m.as_str()) {
 +            "Activated" => {
-+                let at = more.get("cursor_position").and_then(|v| v.try_clone().ok());
-+                let at = at.and_then(|v| <(f64, f64)>::try_from(v).ok());
++                let at = take::<(f64, f64)>(&mut more, "cursor_position");
 +                let (Some(id), Some(at)) = (id, at) else {
 +                    return Err("the desktop does not say where the pointer is".into());
 +                };
-+                let named = number(&more, "barrier_id").and_then(|b| b.checked_sub(1));
++                let named = take::<u32>(&mut more, "barrier_id").and_then(|b| b.checked_sub(1));
 +                let named = named.and_then(|b| self.barriers.get(usize::try_from(b).ok()?));
 +                let near = |b: &&(Edge, Line)| distance(at, b.1);
 +                let nearest = || {
@@ -523,10 +521,9 @@ index 0000000..159bbe0
 +            .ok_or_else(|| "the desktop refused the edges".into())
 +    }
 +
-+    fn zones(&mut self, results: &Options) -> Result<(), String> {
-+        let zones = results.get("zones").and_then(|v| v.try_clone().ok());
-+        let zones = zones.and_then(|v| <Vec<(u32, u32, i32, i32)>>::try_from(v).ok());
-+        let (Some(zones), Some(set)) = (zones, number(results, "zone_set")) else {
++    fn zones(&mut self, mut results: Results) -> Result<(), String> {
++        let zones = take::<Vec<(u32, u32, i32, i32)>>(&mut results, "zones");
++        let (Some(zones), Some(set)) = (zones, take(&mut results, "zone_set")) else {
 +            return Err("the desktop does not say where its screens are".into());
 +        };
 +        let rect = |(width, height, x, y)| ScreenRect {
@@ -556,8 +553,11 @@ index 0000000..159bbe0
 +
 +    fn event(&mut self, event: EiEvent) -> Result<(), String> {
 +        let (time, pointer) = (0, Event::Pointer);
-+        let axis = |axis, value| pointer(PointerEvent::Axis { time, axis, value });
-+        let wheel = |axis, value| pointer(PointerEvent::AxisDiscrete120 { axis, value });
++        let axis =
++            |axis, value| (value != 0.0).then(|| pointer(PointerEvent::Axis { time, axis, value }));
++        let wheel = |axis, value| {
++            (value != 0).then(|| pointer(PointerEvent::AxisDiscrete120 { axis, value }))
++        };
 +        let events = match event {
 +            EiEvent::SeatAdded(e) => {
 +                // GNOME makes no pointer at all if one of the three is missing.
@@ -579,45 +579,44 @@ index 0000000..159bbe0
 +            }
 +            EiEvent::PointerMotion(e) => {
 +                let (dx, dy) = (e.dx.into(), e.dy.into());
-+                vec![pointer(PointerEvent::Motion { time, dx, dy })]
++                [Some(pointer(PointerEvent::Motion { time, dx, dy })), None]
 +            }
 +            EiEvent::Button(e) => {
 +                let (button, state) = (e.button, u32::from(e.state == ButtonState::Press));
-+                vec![pointer(PointerEvent::Button {
-+                    time,
-+                    button,
-+                    state,
-+                })]
++                [
++                    Some(pointer(PointerEvent::Button {
++                        time,
++                        button,
++                        state,
++                    })),
++                    None,
++                ]
 +            }
-+            EiEvent::ScrollDelta(e) => vec![axis(0, e.dy.into()), axis(1, e.dx.into())],
-+            EiEvent::ScrollDiscrete(e) => vec![wheel(0, e.discrete_dy), wheel(1, e.discrete_dx)],
++            EiEvent::ScrollDelta(e) => [axis(0, e.dy.into()), axis(1, e.dx.into())],
++            EiEvent::ScrollDiscrete(e) => [wheel(0, e.discrete_dy), wheel(1, e.discrete_dx)],
 +            EiEvent::KeyboardKey(e) => {
 +                let (key, state) = (e.key, u8::from(e.state == KeyState::Press));
-+                vec![Event::Keyboard(KeyboardEvent::Key { time, key, state })]
++                [
++                    Some(Event::Keyboard(KeyboardEvent::Key { time, key, state })),
++                    None,
++                ]
 +            }
-+            EiEvent::KeyboardModifiers(e) => vec![Event::Keyboard(KeyboardEvent::Modifiers {
-+                depressed: e.depressed,
-+                latched: e.latched,
-+                locked: e.locked,
-+                group: e.group,
-+            })],
++            EiEvent::KeyboardModifiers(e) => {
++                let modifiers = KeyboardEvent::Modifiers {
++                    depressed: e.depressed,
++                    latched: e.latched,
++                    locked: e.locked,
++                    group: e.group,
++                };
++                [Some(Event::Keyboard(modifiers)), None]
++            }
 +            EiEvent::Disconnected(_) => return Err("the desktop closed the input".into()),
 +            _ => return Ok(()),
 +        };
-+        let nothing = |e: &Event| {
-+            matches!(e, Event::Pointer(PointerEvent::Axis { value, .. }) if *value == 0.0)
-+                || matches!(
-+                    e,
-+                    Event::Pointer(PointerEvent::AxisDiscrete120 { value: 0, .. })
-+                )
-+        };
-+        for event in events.into_iter().filter(|e| !nothing(e)) {
-+            if !self.is_early() {
-+                self.ready.push_back(Told::Input(event));
-+            } else if self.early.len() < EARLY {
-+                self.early.push(event);
-+            } else {
-+                return Err(SILENT.into());
++        for event in events.into_iter().flatten() {
++            match self.is_early() {
++                true => self.early.push(event),
++                false => self.ready.push_back(Told::Input(event)),
 +            }
 +        }
 +        if self.active.is_none() {

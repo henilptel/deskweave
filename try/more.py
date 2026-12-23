@@ -221,6 +221,50 @@ def hurry(times=10):
                 hung, times, crossed, repairs, lost))
 
 
+def behind():
+    """A program under XWayland fills the screen behind a window that does not use it."""
+    fill = ("(() => { const w = global.get_window_actors().map(a => a.meta_window).find(w => w.title === '%s');"
+            " w.move_resize_frame(true, 0, 32, 1280, 688); w.raise(); w.focus(0); return 1; })()")
+    for name in ("x11marks", "marks"):
+        js(fill % name)
+        pump(0.5)
+    log("frames", frame("x11marks"), frame("marks"))
+    shot("behind")
+    bare_ones = crossed = goes_on = 0
+    for _ in range(12):
+        go_home(a)
+        mouse.to(1200, 400)
+        pump(0.7)
+        n = a.count("kvm: driving")
+        pushing("right")
+        pump(0.8)
+        mouse.stop()
+        bare_ones += a.count("kvm: driving") > n
+        go_home(a)
+        pump(0.2)
+        mouse.to(300, 400)
+        mouse.button(True)
+        mouse.button(False)
+        pump(0.5)
+        mouse.to(60, 112)
+        mouse.button(True)
+        for _i in range(6):
+            mouse.by(10, 5)
+            pump(0.02)
+        pump(1.8)
+        n, k = a.count("kvm: driving"), marks.count("marked")
+        pushing("right")
+        pump(0.8)
+        mouse.stop()
+        crossed += a.count("kvm: driving") > n
+        goes_on += marks.count("marked") > k
+        mouse.button(False)
+        pump(0.6)
+        go_home(a)
+    answer("m15", "an X11 program behind the window", "the bare pointer crosses %d of 12; marked text after that crosses %d of 12 (marking went on %d)" % (
+        bare_ones, crossed, goes_on))
+
+
 def hidden(kind):
     """An X11 program over the whole screen, with its cursor hidden."""
     env = dict(os.environ, DISPLAY=x11_name)
@@ -229,7 +273,7 @@ def hidden(kind):
     js("(() => { const w = global.get_window_actors().map(a => a.meta_window).find(w => w.title === 'hidden');"
        " w.raise(); w.focus(0); return 1; })()")
     crossed, jumps, after = 0, [], []
-    for _ in range(5):
+    for _ in range(10):
         go_home(a)
         mouse.to(1200, 400)
         pump(0.7)
@@ -249,10 +293,10 @@ def hidden(kind):
             mouse.by(-10, 0)
             pump(0.01)
         after.append(round(mouse.where()[0] - was))
-    answer("m12", kind + ": the bare pointer", "crosses %d of 5; the least x once it was at the edge %s; after coming home "
+    answer("m12", kind + ": the bare pointer", "crosses %d of 10; the least x once it was at the edge %s; after coming home "
            "200 to the left moved it by %s" % (crossed, jumps, after))
     crossed, told, after = 0, [], []
-    for _ in range(5):
+    for _ in range(10):
         go_home(a)
         mouse.to(1279, 400)
         pump(2.6)
@@ -268,10 +312,10 @@ def hidden(kind):
             mouse.by(-10, 0)
             pump(0.01)
         after.append(round(mouse.where()[0] - was))
-    answer("m14", kind + ": the bare pointer after 2.6 s at the edge", "crosses %d of 5; the program was told x %s; after coming home "
+    answer("m14", kind + ": the bare pointer after 2.6 s at the edge", "crosses %d of 10; the program was told x %s; after coming home "
            "200 to the left moved it by %s" % (crossed, told, after))
     crossed, moved, gone = 0, [], []
-    for _ in range(5):
+    for _ in range(10):
         go_home(a)
         mouse.to(1100, 400)
         mouse.button(True)
@@ -288,7 +332,7 @@ def hidden(kind):
         gone.append(round(mouse.where()[0]))
         mouse.button(False)
         pump(0.5)
-    answer("m13", kind + ": a button that rested at the edge for 2.6 s", "crossed %d of 5; the program was told x %s; the pointer is at %s" % (
+    answer("m13", kind + ": a button that rested at the edge for 2.6 s", "crossed %d of 10; the program was told x %s; the pointer is at %s" % (
         crossed, moved, gone))
     go_home(a)
     app.p.terminate()
@@ -377,6 +421,9 @@ try:
         for when in ("early", "late"):
             seen = [one(a, "marking in an X11 program", when) for _ in range(30)]
             answer("m11", "marking in an X11 program, " + when, ", ".join("%s %d" % (k, sum(bool(r[k]) for r in seen)) for k in seen[0]))
+    if "behind" in MORE:
+        behind()
+        arrange()
     if "hidden" in MORE:
         for kind in ("blank", "xfixes"):
             hidden(kind)
