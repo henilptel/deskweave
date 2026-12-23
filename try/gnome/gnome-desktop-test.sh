@@ -8,7 +8,14 @@ set -euo pipefail
 bin="$(cd "$1" && pwd)"
 here="$(cd "$(dirname "$0")" && pwd)"
 dir="$(mktemp -d /tmp/dw-gnome.XXXXXX)"
-trap 'rm -rf "$dir"' EXIT
+clean() {
+  for _ in {1..50}; do  # the document portal has a file system in there, which goes a moment after it
+    if rm -rf "$dir" 2> /dev/null; then return; fi
+    sleep 0.1
+  done
+  echo "left behind: $dir"
+}
+trap clean EXIT
 mkdir -m 700 "$dir/run"
 unset DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS
 status=0
