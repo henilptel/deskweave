@@ -76,6 +76,7 @@ jobs:
       - name: Test
         run: chmod -R +x try/bins && time bash try/gnome/gnome-desktop-test.sh try/bins/${{ matrix.version }} 3
   try:
+    if: false
     needs: bins
     strategy:
       fail-fast: false

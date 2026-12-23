@@ -104,8 +104,9 @@ def frame(title):
 
 def place(title, x, y):
     js(f"(() => {{ const w = global.get_window_actors().map(a => a.meta_window).find(w => w.title === '{title}');"
-       f" w.move_resize_frame(true, {x}, {y}, 360, 260); w.raise(); w.focus(0); return 1; }})()")
-    wait("window at its place", lambda: frame(title)[:2] == [x, y])
+       f" w.move_frame(true, {x}, {y}); w.raise(); w.focus(0); return 1; }})()")
+    if not comes(lambda: frame(title) == [x, y, 360, 260], 5):
+        raise RuntimeError(f"{title} is at {frame(title)}")
 
 
 class Mouse:
@@ -262,7 +263,10 @@ def still_held():
     before = frame("window"), lines("window", "marked"), lines("window", "scrolled")
     mouse.to(600, 420)
     time.sleep(0.1)
-    return before != (frame("window"), lines("window", "marked"), lines("window", "scrolled"))
+    after = frame("window"), lines("window", "marked"), lines("window", "scrolled")
+    if before != after:
+        log(before, after)
+    return before != after
 
 
 def main():
@@ -305,10 +309,18 @@ def main():
     wait("question", lambda: b.peer("pair_state") == "requested_by_peer")
     b.cli("accept", id_a)
     wait("pair", lambda: a.peer("paired") and b.peer("paired"))
+
+    def linked():
+        """Pairing ends the link, and a real computer is found again by itself. Here nothing is searched."""
+        if a.peer("connected") and b.peer("connected"):
+            return True
+        a.cli("connect", f"127.0.0.1:{b.port}")
+        time.sleep(0.5)
     b.cli("allow", id_a, "be-controlled")
     a.cli("kvm", "place", id_b, "right")
     allow(a, "allow", id_b, "be-controlled")
     allow(a, "allow", id_b, "control")
+    wait("second link", linked)
 
     for _ in range(ROUNDS):
         crossed, took = bare()
