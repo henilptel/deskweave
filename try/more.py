@@ -182,6 +182,42 @@ def strips_there():
     return found
 
 
+def hurry(times=10):
+    """The hand stops pushing and lets go at once, and then moves away: speeding up as a hand does, or with a jump."""
+    def away(delay, jump):
+        time.sleep(delay / 1000)
+        if jump:
+            return mouse.to(700, 500)
+        speed = 0.0
+        while mouse.where()[0] > 700:
+            speed = min(speed + 0.25, 12)  # 2 ms each: 6 px a ms after 0.1 s
+            mouse.by(-round(speed), 0)
+            time.sleep(0.002)
+    for name, hold in ("window", drag_window), ("marking", lambda: fresh(marks)):
+        for what, delay, jump in (("speeding up at once", 0, False), ("after 20 ms", 20, False), ("a jump at once", 0, True),
+                                  ("a jump after 20 ms", 20, True), ("a jump after 100 ms", 100, True)):
+            hung = crossed = repairs = lost = 0
+            for _ in range(times):
+                hold()
+                n, r, g = (a.count(t) for t in ("kvm: driving", "home still holds", "did not take the input again"))
+                pushing("right")
+                pump(0.7)
+                mouse.stop()
+                mouse.button(False)
+                away(delay, jump)
+                pump(0.5)
+                crossed += a.count("kvm: driving") > n
+                repairs += a.count("home still holds") > r
+                lost += a.count("did not take the input again") > g
+                go_home(a)
+                pump(0.2)
+                hung += hangs(name)
+                clean()
+                arrange()
+            answer("m10", "%s, %s" % (name, what), "HANGS %d of %d, crossed %d, repaired %d, repair gave up %d" % (
+                hung, times, crossed, repairs, lost))
+
+
 def corner(way):
     subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "enable-hot-corners", "true"], check=True)
     if way:
@@ -259,7 +295,12 @@ try:
         for way in (None, "left", "top"):
             corner(way)
         both("top")  if False else None
+    if "hurry" in MORE:
+        both("plain", times=1)
+        hurry()
     if "frozen" in MORE:
+        import faulthandler
+        faulthandler.dump_traceback_later(200, exit=True)
         both("plain", times=2)
         frozen()
         click_after("right", "right")

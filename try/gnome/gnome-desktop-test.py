@@ -335,6 +335,7 @@ def main():
             crossed = comes(driving, 0.7)  # the bare pointer needs 0.2 s
             mouse.rest()
             mouse.button(False)
+            time.sleep(0.3)  # a hand does not jump away in the same moment either
             check(f"{name} stays at home", not crossed)
             go_home()
             check(f"{name} is let go", not still_held())

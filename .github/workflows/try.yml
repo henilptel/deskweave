@@ -76,17 +76,19 @@ jobs:
       - name: Test
         run: chmod -R +x try/bins && for i in 1 2 3; do time bash try/gnome/gnome-desktop-test.sh try/bins/${{ matrix.version }} 3; done
   try:
-    if: false
     needs: bins
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, image: 'debian:13', parts: real, rounds: 10, versions: before}
-          - {os: ubuntu-26.04, image: '', parts: more, more: frozen, versions: strip}
+          - {os: ubuntu-24.04, image: '', parts: more, more: hurry, versions: before}
+          - {os: ubuntu-24.04, image: '', parts: more, more: hurry, versions: strip}
           - {os: ubuntu-24.04, image: '', parts: more, more: frozen, versions: strip}
+          - {os: ubuntu-26.04, image: '', parts: more, more: hurry, versions: before}
+          - {os: ubuntu-26.04, image: '', parts: more, more: hurry, versions: strip}
+          - {os: ubuntu-26.04, image: '', parts: more, more: frozen, versions: strip}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
