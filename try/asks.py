@@ -14,9 +14,9 @@ while True:
 """
 
 
-def dialogs(a, do, limit=5):
+def dialogs(a, do, limit=5, known=None):
     """Does it, and says yes as often as the desktop asks."""
-    known, n = [w[:2] for w in windows()], 0
+    known, n = [w[:2] for w in windows()] if known is None else known, 0
     do()
     end = time.monotonic() + limit
     while time.monotonic() < end:
@@ -68,7 +68,7 @@ def home_when(version, a, what, do, restart=None):
         return answer("q2", "%s | %s" % (version, what), "BROKEN it does not cross; %s" % state(a))
     pump(0.2)
     start, home = time.monotonic(), None
-    asked = 0
+    asked, known = 0, [w[:2] for w in windows()]
     do()
     while time.monotonic() < start + 6:
         before = mouse.where()[0]
@@ -81,7 +81,7 @@ def home_when(version, a, what, do, restart=None):
     told = a.count("kvm: driving") == a.count("the pointer is back")
     text = "home after %s ms; Weave knows it: %s" % (home, told)
     if restart:
-        asked = dialogs(a, restart)
+        asked = dialogs(a, restart, known=known)
         text += "; started again: asked %d times" % asked
     answer("q2", "%s | %s" % (version, what), text + "; then crosses " + crosses(a))
     log("   status:", state(a))
