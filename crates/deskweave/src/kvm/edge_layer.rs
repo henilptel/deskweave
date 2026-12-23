@@ -221,14 +221,15 @@ impl Layer {
             return;
         };
         let surface = &strip.surface;
-        let lock =
-            self.constraints
-                .lock_pointer(surface, pointer, None, Lifetime::Persistent, &qh, ());
         pointer.set_cursor(self.state.entered, None, 0, 0);
         strip
             .layer
             .set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         surface.commit();
+        // sway locks the pointer only for what has the keyboard, so in this order.
+        let lock =
+            self.constraints
+                .lock_pointer(surface, pointer, None, Lifetime::Persistent, &qh, ());
         let inhibitor = self.inhibit.as_ref();
         let inhibitor = inhibitor.map(|i| i.inhibit_shortcuts(surface, &self.seat, &qh, ()));
         self.state.grabbed = true;

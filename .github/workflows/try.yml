@@ -58,7 +58,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, image: '', parts: none}
+          - {os: ubuntu-24.04, image: '', parts: real, rounds: 8, versions: own}
+          - {os: ubuntu-26.04, image: '', parts: real, rounds: 8, versions: own}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:

@@ -210,8 +210,14 @@ impl Portal {
 
     /// Gives the input back, so far inside the edge.
     pub async fn release(&mut self, inside: f64) -> Result<(), String> {
-        self.early.clear();
-        self.ready.clear();
+        // A button that was let go is not forgotten: home may still hold it.
+        let read = self.ready.drain(..).filter_map(|seen| match seen {
+            Seen::Input(input) | Seen::Late(input) => Some(input),
+            _ => None,
+        });
+        let late = read.chain(self.early.drain(..));
+        let late: Vec<_> = late.filter(|i| matches!(i, Input::Button(..))).collect();
+        self.ready.extend(late.into_iter().map(Seen::Late));
         let Some((id, x, y)) = self.active.take() else {
             return Ok(());
         };
