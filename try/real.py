@@ -159,10 +159,17 @@ def one(a, kind, when):
         pump(0.3)
     out = a.count("kvm: driving") > crossed
     at, fixed = mouse.where(), a.count("home still holds")
+    n = a.count("kvm: driving")
     mouse.button(False)
+    up, over = time.monotonic(), None
     pump(0.1)
     mouse.stop()
-    pump(0.4)
+    stopped = time.monotonic() - up
+    while time.monotonic() < up + 0.5:
+        if over is None and a.count("kvm: driving") > n:
+            over = time.monotonic() - up
+        pump(0.005)
+    log("   AFTER the release: the hand stopped at %.0f ms, crossed at" % (stopped * 1000), over and round(over * 1000))
     home = a.count("kvm: driving") == a.count("the pointer is back")
     go_home(a)
     pump(0.4)
