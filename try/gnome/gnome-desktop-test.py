@@ -274,7 +274,13 @@ def main():
                     "--wayland-display", "wayland-try"])
     owned = lambda name: call("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "NameHasOwner", "(s)", name)[0]
     wait("GNOME Shell", lambda: owned(SHELL) and owned("org.gnome.Mutter.InputCapture") and owned(REMOTE), 60)
-    wait("the end of its start", lambda: js("!Main.layoutManager._startingUp"))
+
+    def is_up():
+        try:
+            return js("!Main.layoutManager._startingUp")
+        except (GLib.Error, RuntimeError):
+            return False  # it has its name before it can answer
+    wait("the end of its start", is_up, 60)
     version = call(SHELL, "/org/gnome/Shell", "org.freedesktop.DBus.Properties", "Get", "(ss)", SHELL, "ShellVersion")
     log("GNOME Shell", version[0])
     for key in "enable-hot-corners", "enable-animations":
