@@ -127,6 +127,17 @@ def many_times(a, b, name, kind, speed, times, **more):
 FAST, HAND, SLOW = (30, 0.002), (4, 0.002), (1, 0.008)
 
 
+def linked(a, b):
+    """New rights can need a new link, and there is no network here to find each other."""
+    pump(1)
+    for _ in range(8):
+        if a.device("connected") and b.device("connected"):
+            return
+        a.cli("connect", "127.0.0.1:%d" % b.port, must=False)
+        pump(1)
+    raise RuntimeError("no link")
+
+
 def drags(version):
     a, b = pair(version, True)
     ida, idb = b.device("device_id") or b.device("id"), a.device("device_id") or a.device("id")
@@ -135,12 +146,16 @@ def drags(version):
         answer("d0", "the bare pointer crosses", first)
         if first.startswith("0"):
             raise RuntimeError("the capture does not work: " + " ".join(a.cli("kvm").split()))
-        b.cli("allow", ida, "files")
+        b.cli("allow", ida, "be-controlled", "files")
+        linked(a, b)
         order()
         many_times(a, b, "file, may not be dragged", "file", HAND, 3)
         many_times(a, b, "nothing, may not be dragged", "nothing", HAND, 10)
-        print(a.cli("allow", idb, "drag"))
-        pump(0.5)
+        again = bare(a, 3)
+        if again.startswith("0"):
+            raise RuntimeError("the bare pointer does not cross any more")
+        print(a.cli("allow", idb, "control", "drag"))
+        linked(a, b)
         if "quick" in MORE:
             many_times(a, b, "file", "file", HAND, 10)
             many_times(a, b, "file, fast", "file", FAST, 5)
