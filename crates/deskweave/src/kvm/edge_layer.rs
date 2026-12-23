@@ -11,8 +11,13 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_keyboard, wl_output::WlOutput, wl_pointer,
-    wl_registry, wl_seat::WlSeat, wl_surface::WlSurface,
+    wl_buffer::WlBuffer,
+    wl_compositor::WlCompositor,
+    wl_keyboard,
+    wl_output::WlOutput,
+    wl_pointer, wl_registry,
+    wl_seat::{self, WlSeat},
+    wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
@@ -62,6 +67,10 @@ struct State {
     grabbed: bool,
     ended: bool,
     places: ZxdgOutputManagerV1,
+    relative: ZwpRelativePointerManagerV1,
+    /// A desktop can start without a mouse, or lose it.
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
     /// See-through.
     pixel: WlBuffer,
 }
@@ -78,7 +87,6 @@ pub struct Layer {
     constraints: ZwpPointerConstraintsV1,
     inhibit: Option<Inhibit>,
     seat: WlSeat,
-    pointer: wl_pointer::WlPointer,
     grab: Option<(ZwpLockedPointerV1, Option<Inhibitor>)>,
 }
 
@@ -96,9 +104,6 @@ impl Layer {
         let relative: ZwpRelativePointerManagerV1 = globals.bind(&qh, 1..=1, ()).map_err(text)?;
         let pixels: WpSinglePixelBufferManagerV1 = globals.bind(&qh, 1..=1, ()).map_err(text)?;
         let seat: WlSeat = globals.bind(&qh, 5..=8, ()).map_err(text)?;
-        let pointer = seat.get_pointer(&qh, ());
-        relative.get_relative_pointer(&pointer, &qh, ());
-        seat.get_keyboard(&qh, ());
         let mut state = State {
             seen: VecDeque::new(),
             outputs: Vec::new(),
@@ -109,6 +114,9 @@ impl Layer {
             grabbed: false,
             ended: false,
             places: globals.bind(&qh, 1..=3, ()).map_err(text)?,
+            relative,
+            pointer: None,
+            keyboard: None,
             pixel: pixels.create_u32_rgba_buffer(0, 0, 0, 0, &qh, ()),
         };
         for global in globals.contents().clone_list() {
@@ -129,7 +137,6 @@ impl Layer {
             constraints,
             inhibit: globals.bind(&qh, 1..=1, ()).ok(),
             seat,
-            pointer,
             grab: None,
             connection,
             queue,
@@ -210,7 +217,10 @@ impl Layer {
             .find(|s| Some(&s.surface) == inside);
         let Some(strip) = strip else { return };
         let qh = self.queue.handle();
-        let (surface, pointer) = (&strip.surface, &self.pointer);
+        let Some(pointer) = &self.state.pointer else {
+            return;
+        };
+        let surface = &strip.surface;
         let lock =
             self.constraints
                 .lock_pointer(surface, pointer, None, Lifetime::Persistent, &qh, ());
@@ -482,7 +492,6 @@ impl Dispatch<ZwpLockedPointerV1, ()> for State {
 }
 
 delegate_noop!(State: ignore WlOutput);
-delegate_noop!(State: ignore WlSeat);
 delegate_noop!(State: ignore WlSurface);
 delegate_noop!(State: ignore WlBuffer);
 delegate_noop!(State: ignore Inhibitor);
@@ -495,3 +504,33 @@ delegate_noop!(State: WpSinglePixelBufferManagerV1);
 delegate_noop!(State: WpViewporter);
 delegate_noop!(State: WpViewport);
 delegate_noop!(State: ZxdgOutputManagerV1);
+
+impl Dispatch<WlSeat, ()> for State {
+    fn event(
+        state: &mut Self,
+        seat: &WlSeat,
+        e: wl_seat::Event,
+        (): &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(has),
+        } = e
+        else {
+            return;
+        };
+        if !has.contains(wl_seat::Capability::Pointer) {
+            state.pointer = None;
+        } else if state.pointer.is_none() {
+            let pointer = seat.get_pointer(qh, ());
+            state.relative.get_relative_pointer(&pointer, qh, ());
+            state.pointer = Some(pointer);
+        }
+        if !has.contains(wl_seat::Capability::Keyboard) {
+            state.keyboard = None;
+        } else if state.keyboard.is_none() {
+            state.keyboard = Some(seat.get_keyboard(qh, ()));
+        }
+    }
+}

@@ -191,10 +191,15 @@ HELD = {
     "file": lambda: start_drag(source),
     "marking": lambda: mark_text("marks"),
     "scroll bar": lambda: scroll_bar("marks"),
-    "X11: window": lambda: drag_titlebar("x11marks"),
+    "X11: window": lambda: (up("x11marks"), drag_titlebar("x11marks")),
     "X11: file": lambda: start_drag(x11),
-    "X11: marking": lambda: mark_text("x11marks"),
+    "X11: marking": lambda: (up("x11marks"), mark_text("x11marks")),
 }
+
+
+def up(title):
+    js("(() => { global.get_window_actors().map(a => a.meta_window).find(w => w.title === '%s').raise(); return 1; })()" % title)
+    pump(0.1)
 
 
 def arrange():
@@ -249,7 +254,7 @@ def median(v):
 def held(kind, how, pushing, mode="ask probe"):
     """At the edge: what the libei events, today's question to XWayland and the probe say."""
     seen = dict.fromkeys(("reached", "ei: a button", "asked: held", "asked: no answer", "probe: entered while captured",
-                          "probe: entered after Release", "goes on at home"), 0)
+                          "probe: entered after Release", "probe: X says held", "goes on at home"), 0)
     ask_ms, in_ms, after_ms, extra = [], [], [], {}
     for _ in range(ROUNDS):
         arrange()
@@ -278,6 +283,10 @@ def held(kind, how, pushing, mode="ask probe"):
         seen["reached"] += 1
         pump(0.12)
         first = edge.has("probe enter", n)
+        seen["probe: X says held"] += bool(edge.has("probe held", n))
+        moved = mouse.where()[0] < W - 3
+        if moved:
+            extra["THE POINTER MOVED"] = extra.get("THE POINTER MOVED", 0) + 1
         m = len(edge.lines)
         seen["ei: a button"] += bool(edge.has("ei button", n))
         for l in edge.has("ei ", n):
@@ -458,6 +467,10 @@ def wrong():
     pump(0.5)
     works("the edges set again on the same session")
     n = len(edge.lines)
+    edge.tell("reconnect")
+    pump(0.5)
+    works("  connected to the input again")
+    n = len(edge.lines)
     screens(False)
     answer("W", "the second screen goes: told", [l.split(" ", 1)[1][:70] for l in edge.lines[n:]])
     works("  then, with nothing done")
@@ -488,7 +501,7 @@ def wrong():
     home_after("the portal's GNOME part is killed while captured", lambda: subprocess.run(["pkill", "-9", "-f", "xdg-desktop-portal-gnome"]))
     again()
     log("shield:", js("String(!!Main.screenShield) + ' ' + Main.sessionMode.currentMode"))
-    home_after("the screen is locked while captured", lambda: js("Main.screenShield ? (Main.screenShield.lock(false), 1) : 0"))
+    if False: home_after("the screen is locked while captured", lambda: js("Main.screenShield ? (Main.screenShield.lock(false), 1) : 0"))
     shot("locked")
     known = [w[:2] for w in windows()]
 

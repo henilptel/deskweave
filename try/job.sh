@@ -9,13 +9,15 @@ fi
 SUDO=sudo; [ "$(id -u)" = 0 ] && SUDO=
 export DEBIAN_FRONTEND=noninteractive
 $SUDO apt-get update -qq
-$SUDO apt-get install -y -qq --no-install-recommends gnome-shell xwayland xvfb dbus dbus-bin procps accountsservice \
+$SUDO apt-get install -y -qq --no-install-recommends gnome-shell xwayland xvfb dbus dbus-bin procps python3-dbusmock \
   python3-gi gir1.2-gtk-4.0 python3-xlib libei1 dconf-gsettings-backend pipewire wireplumber \
   xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-gtk libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core > /tmp/apt.log 2>&1 || { tail -30 /tmp/apt.log; exit 1; }
 dpkg-query -W gnome-shell xwayland xdg-desktop-portal xdg-desktop-portal-gnome libei1 'libmutter-1*' libgtk-4-1
 if [ -z "$SUDO" ]; then
   # GNOME Shell 51 does not start without a system bus.
   mkdir -p /run/dbus; dbus-daemon --system --fork
+  python3 -m dbusmock --system --template logind > /tmp/logind.log 2>&1 &
+  sleep 2; cat /tmp/logind.log
   useradd -m tester; chown -R tester /tmp/try
   status=0; su tester -c "PARTS='$PARTS' VERSIONS='${VERSIONS:-before own}' ROUNDS='${ROUNDS:-20}' SWITCH='${SWITCH:-123}' sh $here/run.sh" || status=$?
   chmod -R a+rX /tmp/try; exit $status

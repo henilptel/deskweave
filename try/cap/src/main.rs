@@ -44,6 +44,20 @@ fn probe(stop: Arc<AtomicBool>, wide: u16) -> Result<(), Box<dyn std::error::Err
         .and_then(|d| d.visuals.iter().find(|v| v.class == VisualClass::TRUE_COLOR))
         .ok_or("no visual")?
         .visual_id;
+    // The X server believes that the pointer is where it saw it last. If that is in our window, it
+    // says "enter" at once, whoever holds the pointer.
+    let old = conn.query_pointer(screen.root)?.reply()?;
+    let edge = (screen.width_in_pixels - wide) as i16;
+    say!("probe old {} {} mask {:#x}", old.root_x, old.root_y, u16::from(old.mask));
+    if u16::from(old.mask) & 0x700 != 0 {
+        say!("probe held");
+        return Ok(());
+    }
+    if old.root_x >= edge - 1 {
+        conn.warp_pointer(x11rb::NONE, screen.root, 0, 0, 0, 0, edge - 40, old.root_y)?;
+        let new = conn.query_pointer(screen.root)?.reply()?;
+        say!("probe moved to {} {}", new.root_x, new.root_y);
+    }
     let map = conn.generate_id()?;
     conn.create_colormap(ColormapAlloc::NONE, map, screen.root, visual)?;
     let win = conn.generate_id()?;
@@ -112,8 +126,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         s
     };
     let fd = portal.connect_to_eis(&session, ConnectToEISOptions::default()).await?;
-    let context = ei::Context::new(UnixStream::from(fd))?;
-    let (_connection, mut events) = context
+    let mut context = ei::Context::new(UnixStream::from(fd))?;
+    let (mut _connection, mut events) = context
         .handshake_tokio("weave-try", ei::handshake::ContextType::Receiver)
         .await?;
     let mut activated = std::pin::pin!(portal.receive_activated().await?);
@@ -195,7 +209,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Some(e) = deactivated.next() => say!("deactivated {:?}", e.activation_id()),
             Some(_) = closed.next() => say!("session closed"),
-            Some(e) = owner.next() => say!("portal owner now {:?}", e.args().map(|a| a.new_owner().is_some())),
+            Some(e) = owner.next() => {
+                let there = e.args().is_ok_and(|a| a.new_owner().is_some());
+                say!("portal owner now {there}");
+                if !there {
+                    // Only the socket of the input ends; the program and its bus connection live on.
+                    drop(events);
+                    drop(_connection);
+                    drop(context);
+                    say!("dropped the socket");
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    return Ok(());
+                }
+            }
             Some(_) = disabled.next() => say!("disabled"),
             Some(e) = changed.next() => say!("zones changed {:?}", e.zone_set()),
             line = lines.next_line() => {
@@ -214,8 +240,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Some("unprobe") => stop.store(true, SeqCst),
                     Some("disable") => { portal.disable(&session, DisableOptions::default()).await?; say!("disabled by us") }
                     Some("enable") => { portal.enable(&session, EnableOptions::default()).await?; say!("enabled") }
+                    Some("reconnect") => {
+                        let fd = portal.connect_to_eis(&session, ConnectToEISOptions::default()).await;
+                        say!("connect again: {:?}", fd.is_ok());
+                        if let Ok(fd) = fd {
+                            context = ei::Context::new(UnixStream::from(fd))?;
+                            (_connection, events) = context.handshake_tokio("weave-try", ei::handshake::ContextType::Receiver).await?;
+                        }
+                    }
                     // The same session, with its edges set once more.
                     Some("barriers") => {
+                        portal.disable(&session, DisableOptions::default()).await?;
                         let zones = portal.zones(&session, GetZonesOptions::default()).await?.response()?;
                         let right = zones.regions().iter().map(|r| r.x_offset() + r.width() as i32).max().unwrap_or(0);
                         let r = zones.regions().iter().find(|r| r.x_offset() + r.width() as i32 == right).ok_or("no zone")?;
