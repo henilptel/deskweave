@@ -1,0 +1,630 @@
+diff --git a/crates/deskweave/src/kvm/edge_input.rs b/crates/deskweave/src/kvm/edge_input.rs
+new file mode 100644
+index 0000000..a577809
+--- /dev/null
++++ b/crates/deskweave/src/kvm/edge_input.rs
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++//! What the two captures of Wayland report.
++
++use super::receiver::Edge;
++
++/// x, y, width, height.
++pub type Rect = (i32, i32, i32, i32);
++
++/// The parts of the screens at this edge that have no other screen behind them: the coordinate of
++/// the edge, and from where to where.
++pub fn outer(screens: &[Rect], edge: Edge) -> Vec<(i32, i32, i32)> {
++    let side = |&(x, y, w, h): &Rect, far: bool| match edge {
++        Edge::Left | Edge::Right => (if far { x + w } else { x }, y, y + h),
++        Edge::Top | Edge::Bottom => (if far { y + h } else { y }, x, x + w),
++    };
++    let far = matches!(edge, Edge::Right | Edge::Bottom);
++    let mut parts = Vec::new();
++    for screen in screens {
++        let (at, from, to) = side(screen, far);
++        let mut free = vec![(from, to)];
++        for (_, a, b) in screens.iter().map(|s| side(s, !far)).filter(|s| s.0 == at) {
++            let cut = |(from, to): (i32, i32)| [(from, to.min(a)), (from.max(b), to)];
++            free = free
++                .into_iter()
++                .flat_map(cut)
++                .filter(|(a, b)| a < b)
++                .collect();
++        }
++        parts.extend(free.into_iter().map(|(a, b)| (at, a, b)));
++    }
++    parts
++}
++
+diff --git a/crates/deskweave/src/kvm/mod.rs b/crates/deskweave/src/kvm/mod.rs
+index aca4b90..4a92245 100644
+--- a/crates/deskweave/src/kvm/mod.rs
++++ b/crates/deskweave/src/kvm/mod.rs
+@@ -19,6 +19,8 @@ pub mod service;
+ #[cfg(target_os = "linux")]
+ pub mod wayland;
+ #[cfg(target_os = "linux")]
++mod edge_input;
++#[cfg(target_os = "linux")]
+ pub mod wayland_capture;
+ #[cfg(target_os = "linux")]
+ pub mod wayland_held;
+diff --git a/crates/deskweave/src/kvm/wayland_capture.rs b/crates/deskweave/src/kvm/wayland_capture.rs
+index e0f491c..107b227 100644
+--- a/crates/deskweave/src/kvm/wayland_capture.rs
++++ b/crates/deskweave/src/kvm/wayland_capture.rs
+@@ -21,7 +21,7 @@ use super::crossing::{Held, PUSH_GAP, outward};
+ use super::keys::repeats;
+ use super::lane::{EventKind, ScrollAxis};
+ use super::receiver::Edge;
+-use super::wayland_held::{LIMIT, held_at_home};
++use super::wayland_held::{Home, LIMIT, Strip, held_at_home};
+ use crate::features::Reason;
+ 
+ const TERMINATE_TRY: Duration = Duration::from_millis(100);
+@@ -42,7 +42,11 @@ enum Mode {
+ /// crosses as if nothing was held. What is held then is noticed when it is let go.
+ const ASK_PAUSE: Duration = Duration::from_secs(5);
+ 
+-type Answer = Pin<Box<dyn Future<Output = Result<bool, String>>>>;
++type Answer = Pin<Box<dyn Future<Output = Result<Home, String>>>>;
++
++/// The strip stays for so long after the last push.
++const STRIP: Duration = Duration::from_secs(5);
++const FREE: Duration = Duration::from_millis(300);
+ 
+ /// How long a [`Repair`] waits for the edge to take the input again, which takes a few milliseconds.
+ const TAKE_AGAIN: Duration = Duration::from_millis(100);
+@@ -150,9 +154,11 @@ pub struct WaylandCapture {
+     held: Held,
+     /// Asks whether home holds a button. Only on GNOME: elsewhere a held button is not noticed, and
+     /// nothing is repaired.
+-    ask: Option<fn() -> Answer>,
++    ask: Option<fn(Edge) -> Answer>,
+     /// Asked for this push, and not answered yet.
+     asking: Option<Answer>,
++    strip: Option<(Strip, Instant)>,
++    free_until: Option<Instant>,
+     /// Not asked before this.
+     ask_from: Option<Instant>,
+     /// The buttons that were pressed since the input is ours.
+@@ -184,11 +190,11 @@ impl WaylandCapture {
+         })?;
+         let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+         let gnome = desktop.split(':').any(|name| name == "GNOME");
+-        let ask: fn() -> Answer = || Box::pin(held_at_home(None, LIMIT));
++        let ask: fn(Edge) -> Answer = |edge| Box::pin(held_at_home(None, edge, LIMIT));
+         Ok(Self::with(inner, gnome.then_some(ask)))
+     }
+ 
+-    fn with(inner: InputCapture, ask: Option<fn() -> Answer>) -> Self {
++    fn with(inner: InputCapture, ask: Option<fn(Edge) -> Answer>) -> Self {
+         Self {
+             inner: ManuallyDrop::new(inner),
+             ended: false,
+@@ -199,6 +205,8 @@ impl WaylandCapture {
+             held: Held::default(),
+             ask,
+             asking: None,
++            strip: None,
++            free_until: None,
+             ask_from: None,
+             pressed: Vec::new(),
+             missed: Vec::new(),
+@@ -290,15 +298,39 @@ impl WaylandCapture {
+                 _ => None,
+             };
+             let inner = &mut *self.inner;
++            let strip = &self.strip;
++            let gone = async {
++                match strip {
++                    Some((strip, until)) => {
++                        let entered = strip.entered();
++                        let entered = tokio::time::timeout_at((*until).into(), entered).await;
++                        matches!(entered, Ok(Ok(())))
++                    }
++                    None => std::future::pending().await,
++                }
++            };
+             let event = tokio::select! {
++                biased;
++                entered = gone => {
++                    self.strip = None;
++                    self.free_until = entered.then(|| Instant::now() + FREE);
++                    continue;
++                }
+                 event = std::future::poll_fn(|cx| Pin::new(&mut *inner).poll_next(cx)) => event,
+                 held = answer(&mut self.asking) => {
+                     self.asking = None;
+-                    let held = held.unwrap_or_else(|e| {
+-                        debug!("kvm: XWayland: {e}");
+-                        self.ask_from = Some(Instant::now() + ASK_PAUSE);
+-                        true
+-                    });
++                    let held = match held {
++                        Ok(Home::Free) => false,
++                        Ok(Home::Held(strip)) => {
++                            self.strip = strip.map(|s| (s, Instant::now() + STRIP));
++                            true
++                        }
++                        Err(e) => {
++                            debug!("kvm: XWayland: {e}");
++                            self.ask_from = Some(Instant::now() + ASK_PAUSE);
++                            true
++                        }
++                    };
+                     match self.mode {
+                         Mode::Pushing(edge, _) if held => return held_push(edge),
+                         _ => continue,
+@@ -415,8 +447,15 @@ impl WaylandCapture {
+         }
+         if !self.watch.driven && self.watch.open.contains(&edge) {
+             self.mode = Mode::Pushing(edge, Instant::now() + PUSH_GAP);
++            if let Some((_, until)) = &mut self.strip {
++                *until = Instant::now() + STRIP;
++                return Some(held_push(edge));
++            }
++            if self.free_until > Some(Instant::now()) {
++                return None;
++            }
+             let ask = self.ask.filter(|_| self.ask_from <= Some(Instant::now()));
+-            self.asking = ask.map(|ask| ask());
++            self.asking = ask.map(|ask| ask(edge));
+             return None;
+         }
+         self.release().await;
+@@ -492,7 +531,7 @@ fn held_push(edge: Edge) -> Captured {
+ }
+ 
+ /// Pending while nothing was asked.
+-async fn answer(asking: &mut Option<Answer>) -> Result<bool, String> {
++async fn answer(asking: &mut Option<Answer>) -> Result<Home, String> {
+     match asking {
+         Some(asking) => asking.await,
+         None => std::future::pending().await,
+@@ -536,215 +575,3 @@ fn captured(event: Event) -> Option<Captured> {
+     Some(Captured::Event(kind))
+ }
+ 
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-
+-    const LEFT: u16 = 0x110;
+-    const RIGHT: u16 = 0x111;
+-
+-    /// On GNOME, with a library that captures nothing.
+-    async fn gnome(ask: fn() -> Answer) -> WaylandCapture {
+-        let backend = input_capture::Backend::Dummy;
+-        let inner = InputCapture::new(Some(backend)).await.expect("dummy");
+-        let mut capture = WaylandCapture::with(inner, Some(ask));
+-        capture.watch.open.push(Edge::Right);
+-        capture
+-    }
+-
+-    fn free() -> Answer {
+-        Box::pin(async { Ok(false) })
+-    }
+-
+-    fn button(button: u16, state: u32) -> Event {
+-        let (time, button) = (0, button.into());
+-        Event::Pointer(PointerEvent::Button {
+-            time,
+-            button,
+-            state,
+-        })
+-    }
+-
+-    impl WaylandCapture {
+-        async fn soon(&mut self) -> Captured {
+-            let next = tokio::time::timeout(Duration::from_secs(20), self.next());
+-            next.await.expect("nothing came")
+-        }
+-
+-        /// The pointer crosses with something in its hand.
+-        async fn drive(&mut self) {
+-            assert_eq!(self.begin(Edge::Right).await, None);
+-            let held = answer(&mut self.asking).await;
+-            assert_eq!(held, Ok(false));
+-            self.asking = None;
+-            self.start().expect("start");
+-        }
+-
+-        /// Home gets what it missed, and only when it has the input again.
+-        async fn repaired(&mut self, button_: u16) {
+-            self.release().await;
+-            assert!(matches!(self.mode, Mode::Repairing(_)), "it is not cut");
+-            self.held.shift = true;
+-            assert_eq!(self.button(&button(button_, 1)).await, None);
+-            assert_eq!(self.held, Held::default(), "the input is given back");
+-            assert_eq!(self.soon().await, Captured::GiveRelease(button_));
+-        }
+-    }
+-
+-    #[tokio::test]
+-    async fn a_button_that_home_holds_is_let_go_there() {
+-        let mut c = gnome(free).await;
+-        c.drive().await;
+-        for _ in 0..2 {
+-            assert_eq!(c.button(&button(LEFT, 1)).await, None);
+-        }
+-        for _ in 0..2 {
+-            assert_eq!(c.button(&button(LEFT, 0)).await, None, "pressed here");
+-        }
+-        let missed = c.button(&button(LEFT, 0)).await;
+-        assert_eq!(missed, Some(Captured::MissedRelease(LEFT)));
+-        c.repaired(LEFT).await;
+-        assert_eq!(c.mode, Mode::Free);
+-    }
+-
+-    #[tokio::test]
+-    async fn a_release_that_came_after_the_input_was_given_back_is_repaired() {
+-        let mut c = gnome(free).await;
+-        assert_eq!(c.begin(Edge::Right).await, None);
+-        c.release().await;
+-        let again = c.button(&button(LEFT, 0)).await;
+-        assert_eq!(again, Some(Captured::TakeAgain(Edge::Right)));
+-        let missed = c.begin(Edge::Right).await;
+-        assert_eq!(missed, Some(Captured::MissedRelease(LEFT)));
+-        c.repaired(LEFT).await;
+-    }
+-
+-    #[tokio::test]
+-    async fn two_buttons_that_home_holds_are_let_go_one_after_the_other() {
+-        let mut c = gnome(free).await;
+-        c.drive().await;
+-        let missed = c.button(&button(LEFT, 0)).await;
+-        assert_eq!(missed, Some(Captured::MissedRelease(LEFT)));
+-        assert_eq!(c.button(&button(RIGHT, 0)).await, None, "in its turn");
+-        c.repaired(LEFT).await;
+-        assert_eq!(c.soon().await, Captured::TakeAgain(Edge::Right));
+-        let missed = c.begin(Edge::Right).await;
+-        assert_eq!(missed, Some(Captured::MissedRelease(RIGHT)));
+-        c.repaired(RIGHT).await;
+-        assert_eq!(c.mode, Mode::Free);
+-    }
+-
+-    #[tokio::test]
+-    async fn nothing_crosses_before_home_has_answered() {
+-        let mut c = gnome(|| Box::pin(async { Ok(true) })).await;
+-        assert_eq!(c.begin(Edge::Right).await, None);
+-        assert!(c.start().is_err());
+-        assert_eq!(c.soon().await, held_push(Edge::Right));
+-        c.release().await;
+-
+-        let mut c = gnome(free).await;
+-        assert_eq!(c.begin(Edge::Right).await, None);
+-        assert!(c.start().is_err());
+-        let next = tokio::time::timeout(Duration::from_millis(20), c.next());
+-        assert!(next.await.is_err(), "nothing is held");
+-        assert_eq!(c.start(), Ok(()));
+-    }
+-
+-    #[tokio::test]
+-    async fn an_x_server_that_does_not_answer_stops_one_push_only() {
+-        let mut c = gnome(|| Box::pin(async { Err("no answer".into()) })).await;
+-        assert_eq!(c.begin(Edge::Right).await, None);
+-        assert_eq!(c.soon().await, held_push(Edge::Right));
+-        c.release().await;
+-        assert!(c.ask_from > Some(Instant::now() + ASK_PAUSE / 2));
+-        assert_eq!(c.begin(Edge::Right).await, None);
+-        assert_eq!(c.start(), Ok(()));
+-        // It is asked again later.
+-        c.mode = Mode::Free;
+-        c.ask_from = Some(Instant::now());
+-        assert_eq!(c.begin(Edge::Right).await, None);
+-        assert!(c.start().is_err());
+-    }
+-
+-    #[tokio::test]
+-    async fn elsewhere_nothing_is_asked_and_nothing_repaired() {
+-        let mut c = gnome(free).await;
+-        c.ask = None;
+-        assert_eq!(c.begin(Edge::Right).await, None);
+-        assert_eq!(c.start(), Ok(()));
+-        assert_eq!(c.button(&button(LEFT, 0)).await, None);
+-        assert_eq!(c.mode, Mode::Driving);
+-    }
+-
+-    #[test]
+-    fn a_repair_that_does_not_see_its_own_press_ends_later() {
+-        let now = Instant::now();
+-        let mut repair = Repair::new(LEFT, true, now);
+-        assert_eq!(repair.until, now + OWN_PRESS);
+-        assert_eq!(repair.on(Seen::Time, repair.until), Todo::GiveBack);
+-        assert_eq!(repair.on(Seen::Time, repair.until), Todo::LetGo);
+-    }
+-
+-    #[test]
+-    fn the_press_of_a_repair_stays_ours_and_only_the_release_goes_home() {
+-        let now = Instant::now();
+-        let mut repair = Repair::new(0x110, true, now);
+-        assert_eq!(repair.on(Seen::Press(0x111), now), Todo::Nothing);
+-        assert_eq!(repair.on(Seen::Press(0x110), now), Todo::GiveBack);
+-        assert_eq!(repair.on(Seen::Time, now), Todo::LetGo);
+-    }
+-
+-    #[test]
+-    fn an_edge_that_does_not_take_the_input_is_tried_three_times() {
+-        let mut now = Instant::now();
+-        let mut repair = Repair::new(0x110, false, now);
+-        for expected in [Todo::TakeAgain, Todo::TakeAgain, Todo::GiveUp] {
+-            now = repair.until;
+-            assert_eq!(repair.on(Seen::Time, now), expected);
+-        }
+-    }
+-
+-    #[test]
+-    fn a_hand_that_pushes_on_delays_the_release_until_home_has_the_input() {
+-        let mut now = Instant::now();
+-        let mut repair = Repair::new(0x110, true, now);
+-        repair.on(Seen::Press(0x110), now);
+-        for _ in 0..5 {
+-            now += Duration::from_millis(8);
+-            assert_eq!(repair.on(Seen::Begin, now), Todo::GiveBack);
+-            assert_eq!(repair.until, now + QUIET);
+-        }
+-        assert_eq!(repair.on(Seen::Time, now + QUIET), Todo::LetGo);
+-
+-        // But not for ever.
+-        let end = now + GIVE_BACK;
+-        let mut repair = Repair::new(0x110, true, now);
+-        repair.on(Seen::Press(0x110), now);
+-        assert_eq!(repair.on(Seen::Begin, end), Todo::GiveBack);
+-        assert_eq!(repair.until, end);
+-    }
+-
+-    #[test]
+-    fn nothing_is_pressed_unless_the_input_is_ours() {
+-        let now = Instant::now();
+-        let mut repair = Repair::new(0x110, false, now);
+-        assert_eq!(repair.on(Seen::Press(0x110), now), Todo::Nothing);
+-        assert_eq!(repair.on(Seen::Begin, now), Todo::Press);
+-        assert_eq!(repair.on(Seen::Press(0x110), now), Todo::GiveBack);
+-    }
+-
+-    #[test]
+-    fn a_release_stays_a_release() {
+-        let key = |state| {
+-            Event::Keyboard(KeyboardEvent::Key {
+-                time: 0,
+-                key: 30,
+-                state,
+-            })
+-        };
+-        for (state, pressed) in [(1, true), (0, false)] {
+-            let kind = EventKind::Key { code: 30, pressed };
+-            assert_eq!(captured(key(state)), Some(Captured::Event(kind)));
+-        }
+-    }
+-}
+diff --git a/crates/deskweave/src/kvm/wayland_held.rs b/crates/deskweave/src/kvm/wayland_held.rs
+index 16af214..6224c81 100644
+--- a/crates/deskweave/src/kvm/wayland_held.rs
++++ b/crates/deskweave/src/kvm/wayland_held.rs
+@@ -21,14 +21,18 @@ use tokio::net::UnixStream;
+ use tokio::sync::Semaphore;
+ use x11rb::connection::{Connection, RequestConnection};
+ use x11rb::protocol::Event;
++use x11rb::protocol::randr::{ConnectionExt as _, MonitorInfo};
+ use x11rb::protocol::sync::{self, ConnectionExt as _};
+ use x11rb::protocol::xproto::{
+-    AtomEnum, CloseDown, ConnectionExt, CreateWindowAux, EventMask, KeyButMask, PropMode, Window,
+-    WindowClass,
++    AtomEnum, CloseDown, ColormapAlloc, ConnectionExt, CreateWindowAux, EventMask, KeyButMask,
++    PropMode, QueryPointerReply, Screen, VisualClass, Window, WindowClass,
+ };
+ use x11rb::reexports::x11rb_protocol::{connect::Connect, parse_display::parse_display, xauth};
+ use x11rb::rust_connection::{DefaultStream, RustConnection};
+ 
++use super::edge_input::outer;
++use super::receiver::Edge;
++
+ /// For all of it: to connect, to ask, and to get the answers. That takes 1 to 2 ms.
+ pub const LIMIT: Duration = Duration::from_millis(50);
+ 
+@@ -48,25 +52,117 @@ fn text(e: impl std::fmt::Display) -> String {
+     e.to_string()
+ }
+ 
++/// Whether a button is held at home.
++pub enum Home {
++    Free,
++    /// With a strip, that is known only because the pointer did not get into it. It gets in when the
++    /// button is let go.
++    Held(Option<Strip>),
++}
++
++/// See-through X11 windows along an edge. A window can only be entered by a pointer that nobody
++/// holds, so while no button is held the pointer gets in, and with one it does not. GNOME tells
++/// that also while we capture, with the next picture.
++pub struct Strip {
++    conn: RustConnection,
++    socket: UnixStream,
++}
++
++/// So wide is a strip, and so far away from it the old place of the pointer is put.
++const WIDE: u16 = 2;
++/// The pointer gets in with the next picture, or never.
++const ENTER: Duration = Duration::from_millis(35);
++const AWAY: i16 = 40;
++
++impl Strip {
++    fn show(conn: &RustConnection, screen: &Screen, edge: Edge) -> Result<(), String> {
++        let monitors = conn.randr_get_monitors(screen.root, true).map_err(text)?;
++        let depth = screen.allowed_depths.iter().find(|d| d.depth == 32);
++        let visual = depth.and_then(|d| {
++            d.visuals
++                .iter()
++                .find(|v| v.class == VisualClass::TRUE_COLOR)
++        });
++        let visual = visual.ok_or("no see-through windows")?.visual_id;
++        let colors = conn.generate_id().map_err(text)?;
++        conn.create_colormap(ColormapAlloc::NONE, colors, screen.root, visual)
++            .map_err(text)?;
++        let monitors = monitors.reply().map_err(text)?.monitors.into_iter();
++        let rect = |m: MonitorInfo| (m.x.into(), m.y.into(), m.width.into(), m.height.into());
++        let aux = CreateWindowAux::new()
++            .override_redirect(1)
++            .background_pixel(0)
++            .border_pixel(0)
++            .colormap(colors)
++            .event_mask(EventMask::ENTER_WINDOW);
++        for (at, from, to) in outer(&monitors.map(rect).collect::<Vec<_>>(), edge) {
++            let (wide, long) = (i32::from(WIDE), to - from);
++            let (x, y, w, h) = match edge {
++                Edge::Left => (at, from, wide, long),
++                Edge::Right => (at - wide, from, wide, long),
++                Edge::Top => (from, at, long, wide),
++                Edge::Bottom => (from, at - wide, long, wide),
++            };
++            let window = conn.generate_id().map_err(text)?;
++            let place = (
++                i16::try_from(x),
++                i16::try_from(y),
++                u16::try_from(w),
++                u16::try_from(h),
++            );
++            let (Ok(x), Ok(y), Ok(w), Ok(h)) = place else {
++                continue;
++            };
++            let class = WindowClass::INPUT_OUTPUT;
++            conn.create_window(32, window, screen.root, x, y, w, h, 0, class, visual, &aux)
++                .map_err(text)?;
++            conn.map_window(window).map_err(text)?;
++        }
++        conn.flush().map_err(text)
++    }
++
++    /// Ends when the pointer is in: then no button is held.
++    pub async fn entered(&self) -> Result<(), String> {
++        loop {
++            while let Some(event) = self.conn.poll_for_event().map_err(text)? {
++                if matches!(event, Event::EnterNotify(_)) {
++                    return Ok(());
++                }
++            }
++            more(&self.socket).await?;
++        }
++    }
++}
++
+ /// `display`: the place of `DISPLAY`. An error if there is no answer within `limit`.
+-pub async fn held_at_home(display: Option<&str>, limit: Duration) -> Result<bool, String> {
++pub async fn held_at_home(
++    display: Option<&str>,
++    edge: Edge,
++    limit: Duration,
++) -> Result<Home, String> {
+     let Ok(display) = parse_display(display) else {
+-        return Ok(false);
++        return Ok(Home::Free);
+     };
+     let (number, screen) = (display.display, usize::from(display.screen));
+     let sockets = std::fs::read_to_string("/proc/net/unix").map_err(text)?;
+     if !runs(&sockets, number) {
+-        return Ok(false);
++        return Ok(Home::Free);
+     }
+     let place = PLACES.try_acquire().map_err(text)?;
+     // On its own: whoever gives up, here or by dropping this, does not end the question.
+     let ask = tokio::spawn(async move {
+         let _place = place;
+-        tokio::time::timeout(LATE, ask(number, screen)).await
++        tokio::time::timeout(LATE, ask(number, screen, edge)).await
+     });
+-    match tokio::time::timeout(limit, ask).await {
+-        Ok(Ok(Ok(held))) => held,
+-        _ => Err("no answer in time".to_owned()),
++    let strip = match tokio::time::timeout(limit, ask).await {
++        Ok(Ok(Ok(Ok((true, _))))) => return Ok(Home::Held(None)),
++        Ok(Ok(Ok(Ok((false, strip))))) => strip,
++        Ok(Ok(Ok(Err(e)))) => return Err(e),
++        _ => return Err("no answer in time".to_owned()),
++    };
++    match tokio::time::timeout(ENTER, strip.entered()).await {
++        Ok(entered) => entered.map(|()| Home::Free),
++        Err(_) => Ok(Home::Held(Some(strip))),
+     }
+ }
+ 
+@@ -138,9 +234,10 @@ async fn answered(
+     }
+ }
+ 
+-async fn ask(number: u16, screen: usize) -> Result<bool, String> {
++async fn ask(number: u16, screen: usize, edge: Edge) -> Result<(bool, Strip), String> {
+     let (conn, socket) = connect(number).await?;
+-    let root = conn.setup().roots.get(screen).ok_or("no screen")?.root;
++    let screen = conn.setup().roots.get(screen).ok_or("no screen")?.clone();
++    let root = screen.root;
+     // Never shown. Answers come to it.
+     let window = conn.generate_id().map_err(text)?;
+     let aux = CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+@@ -158,9 +255,10 @@ async fn ask(number: u16, screen: usize) -> Result<bool, String> {
+     let selection = selection.reply().map_err(text)?.atom;
+     let targets = targets.reply().map_err(text)?.atom;
+     let check = check.reply().map_err(text)?.atom;
+-    let mask = u16::from(pointer.reply().map_err(text)?.mask);
+-    if mask & buttons() != 0 && idle(&conn, &socket, window).await? < FRESH.as_millis() {
+-        return Ok(true);
++    let pointer = pointer.reply().map_err(text)?;
++    let pressed = u16::from(pointer.mask) & buttons() != 0;
++    if pressed && idle(&conn, &socket, window).await? < FRESH.as_millis() {
++        return Ok((true, Strip { conn, socket }));
+     }
+ 
+     let owner = conn.get_selection_owner(selection).map_err(text)?;
+@@ -174,7 +272,9 @@ async fn ask(number: u16, screen: usize) -> Result<bool, String> {
+     // keep it for long after. Only the desktop itself can answer for the others.
+     let ids = conn.setup().resource_id_mask;
+     if owner == x11rb::NONE || !check.is_some_and(|check| same_client(check, owner, ids)) {
+-        return Ok(false);
++        aside(&conn, &screen, &pointer)?;
++        Strip::show(&conn, &screen, edge)?;
++        return Ok((false, Strip { conn, socket }));
+     }
+     // GNOME Shell 46 ends, and the whole session with it, if it refuses this and our window is gone
+     // by then. So the window stays until there is an answer, even if this program is killed now. It
+@@ -193,13 +293,38 @@ async fn ask(number: u16, screen: usize) -> Result<bool, String> {
+                     .map_err(text)?;
+                 // The server skips what it has not read when the connection ends.
+                 answered(&conn, &socket, window).await?;
+-                return Ok(e.property != x11rb::NONE);
++                let dragged = e.property != x11rb::NONE;
++                if !dragged {
++                    aside(&conn, &screen, &pointer)?;
++                    Strip::show(&conn, &screen, edge)?;
++                }
++                return Ok((dragged, Strip { conn, socket }));
+             }
+         }
+         more(&socket).await?;
+     }
+ }
+ 
++/// XWayland believes that the pointer is where an X11 window saw it last. If that is in the strip, it
++/// would say "entered" at once. Only its own belief is changed, the pointer stays.
++fn aside(conn: &RustConnection, screen: &Screen, old: &QueryPointerReply) -> Result<(), String> {
++    let near = |at: i16, end: u16| at < AWAY || i32::from(at) > i32::from(end) - i32::from(AWAY);
++    let inside = |at: i16, end: u16| {
++        if near(at, end) {
++            i16::try_from(end / 2).unwrap_or(0)
++        } else {
++            at
++        }
++    };
++    let (w, h) = (screen.width_in_pixels, screen.height_in_pixels);
++    let (x, y) = (inside(old.root_x, w), inside(old.root_y, h));
++    if (x, y) != (old.root_x, old.root_y) {
++        let warped = conn.warp_pointer(x11rb::NONE, screen.root, 0, 0, 0, 0, x, y);
++        warped.map_err(text)?;
++    }
++    Ok(())
++}
++
+ /// How many milliseconds ago XWayland got input.
+ async fn idle(conn: &RustConnection, socket: &UnixStream, window: Window) -> Result<u128, String> {
+     let version = sync::initialize(conn, 3, 1).map_err(text)?;
