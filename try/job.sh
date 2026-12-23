@@ -10,7 +10,7 @@ SUDO=sudo; [ "$(id -u)" = 0 ] && SUDO=
 export DEBIAN_FRONTEND=noninteractive
 [ -z "${OLD:-}" ] || sed -i 's,http://[a-z.]*ubuntu.com,http://old-releases.ubuntu.com,' /etc/apt/sources.list.d/ubuntu.sources
 $SUDO apt-get update -qq
-$SUDO apt-get install -y -qq --no-install-recommends gnome-shell xwayland xvfb dbus dbus-bin procps python3-dbusmock \
+$SUDO apt-get install -y -qq --no-install-recommends gnome-shell gjs xwayland xvfb dbus dbus-bin procps python3-dbusmock \
   python3-gi gir1.2-gtk-4.0 python3-xlib libei1 dconf-gsettings-backend pipewire wireplumber \
   xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-gtk libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core > /tmp/apt.log 2>&1 || { tail -30 /tmp/apt.log; exit 1; }
 case "${MORE:-}" in *dock*) $SUDO apt-get install -y -qq --no-install-recommends gnome-shell-extension-ubuntu-dock > /tmp/apt.log 2>&1 ;; esac
