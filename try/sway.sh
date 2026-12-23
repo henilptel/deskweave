@@ -10,4 +10,4 @@ printf 'output HEADLESS-1 resolution 1280x720\nseat * hide_cursor 0\nexec foot s
 sway -c sway.conf > sway.log 2>&1 &
 sleep 4
 WAYLAND_DISPLAY=$(ls $XDG_RUNTIME_DIR | grep -m1 'wayland-[0-9]*$') timeout 120 ./try/bins/layer || { tail -30 sway.log; exit 1; }
-tail -5 sway.log
+tail -5 sway.log; grep -i error sway.log | head

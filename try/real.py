@@ -242,9 +242,7 @@ def measure(version, may_inject, times):
             mouse.button(False)
             pump(0.1)
             place("source", 60, 60)
-            log("XWayland:", xstate())
             answer("e4", name + ": a bare push right after a drag of an X11 program", bare(a, 1))
-            log("XWayland:", xstate())
             mouse.to(*middle("x11"))
             pump(0.3)
     finally:

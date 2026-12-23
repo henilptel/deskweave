@@ -57,13 +57,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, image: '', parts: held}
-          - {os: ubuntu-26.04, image: '', parts: held}
-          - {os: ubuntu-24.04, image: 'ubuntu:26.10', parts: held}
-          - {os: ubuntu-24.04, image: 'ubuntu:26.10', parts: race ask}
-          - {os: ubuntu-24.04, image: 'ubuntu:26.10', parts: wrong}
-          - {os: ubuntu-24.04, image: '', parts: wrong}
-          - {os: ubuntu-26.04, image: '', parts: wrong}
+          - {os: ubuntu-24.04, image: '', parts: real, rounds: 6, versions: own}
+          - {os: ubuntu-26.04, image: '', parts: real, rounds: 6, versions: own}
+          - {os: ubuntu-24.04, image: 'ubuntu:26.10', parts: real, rounds: 6, versions: own}
+          - {os: ubuntu-24.04, image: 'ubuntu:26.10', parts: real, rounds: 4, versions: before}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:

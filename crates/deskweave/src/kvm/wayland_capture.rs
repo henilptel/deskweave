@@ -19,7 +19,7 @@ use super::edge_portal::Portal;
 use super::keys::repeats;
 use super::lane::{EventKind, ScrollAxis};
 use super::receiver::Edge;
-use super::wayland_held::{LIMIT, held_at_home};
+use super::wayland_held::{Home, LIMIT, Strip, held_at_home};
 use crate::features::Reason;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,7 +37,10 @@ enum Mode {
 /// crosses as if nothing was held. What is held then is noticed when it is let go.
 const ASK_PAUSE: Duration = Duration::from_secs(5);
 
-type Answer = Pin<Box<dyn Future<Output = Result<bool, String>>>>;
+type Answer = Pin<Box<dyn Future<Output = Result<Home, String>>>>;
+
+/// The strip stays for so long after the last push.
+const STRIP: Duration = Duration::from_secs(5);
 
 /// How long a [`Repair`] waits for the edge to take the input again, which takes a few milliseconds.
 const TAKE_AGAIN: Duration = Duration::from_millis(100);
@@ -141,9 +144,11 @@ pub struct WaylandCapture {
     held: Held,
     /// Asks whether home holds a button. Only on GNOME: elsewhere a held button is not noticed, and
     /// nothing is repaired.
-    ask: Option<fn() -> Answer>,
+    ask: Option<fn(Edge) -> Answer>,
     /// Asked for this push, and not answered yet.
     asking: Option<Answer>,
+    /// A button is held as long as the pointer does not get into it.
+    strip: Option<(Strip, Instant)>,
     /// Not asked before this.
     ask_from: Option<Instant>,
     /// The buttons that were pressed since the input is ours.
@@ -166,7 +171,7 @@ impl WaylandCapture {
         let inner = Self::inner().await?;
         let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
         let gnome = desktop.split(':').any(|name| name == "GNOME");
-        let ask: fn() -> Answer = || Box::pin(held_at_home(None, LIMIT));
+        let ask: fn(Edge) -> Answer = |edge| Box::pin(held_at_home(None, edge, LIMIT));
         Ok(Self::with(inner, gnome.then_some(ask)))
     }
 
@@ -188,7 +193,7 @@ impl WaylandCapture {
         Ok(Inner::Layer(Box::new(layer)))
     }
 
-    fn with(inner: Inner, ask: Option<fn() -> Answer>) -> Self {
+    fn with(inner: Inner, ask: Option<fn(Edge) -> Answer>) -> Self {
         Self {
             inner,
             ended: false,
@@ -197,6 +202,7 @@ impl WaylandCapture {
             held: Held::default(),
             ask,
             asking: None,
+            strip: None,
             ask_from: None,
             pressed: Vec::new(),
             missed: Vec::new(),
@@ -282,15 +288,36 @@ impl WaylandCapture {
                     Inner::Layer(layer) => layer.next().await,
                 }
             };
+            let strip = &self.strip;
+            let gone = async {
+                match strip {
+                    Some((strip, until)) => {
+                        let _ = tokio::time::timeout_at((*until).into(), strip.entered()).await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
             let event = tokio::select! {
+                biased;
+                () = gone => {
+                    self.strip = None;
+                    continue;
+                }
                 event = told => event,
                 held = answer(&mut self.asking) => {
                     self.asking = None;
-                    let held = held.unwrap_or_else(|e| {
-                        debug!("kvm: XWayland: {e}");
-                        self.ask_from = Some(Instant::now() + ASK_PAUSE);
-                        true
-                    });
+                    let held = match held {
+                        Ok(Home::Free) => false,
+                        Ok(Home::Held(strip)) => {
+                            self.strip = strip.map(|s| (s, Instant::now() + STRIP));
+                            true
+                        }
+                        Err(e) => {
+                            debug!("kvm: XWayland: {e}");
+                            self.ask_from = Some(Instant::now() + ASK_PAUSE);
+                            true
+                        }
+                    };
                     match self.mode {
                         Mode::Pushing(edge, _) if held => return held_push(edge),
                         _ => continue,
@@ -408,8 +435,12 @@ impl WaylandCapture {
         }
         if !self.watch.driven && self.watch.open.contains(&edge) {
             self.mode = Mode::Pushing(edge, Instant::now() + PUSH_GAP);
+            if let Some((_, until)) = &mut self.strip {
+                *until = Instant::now() + STRIP;
+                return Some(held_push(edge));
+            }
             let ask = self.ask.filter(|_| self.ask_from <= Some(Instant::now()));
-            self.asking = ask.map(|ask| ask());
+            self.asking = ask.map(|ask| ask(edge));
             return None;
         }
         self.release().await;
@@ -463,7 +494,7 @@ fn held_push(edge: Edge) -> Captured {
 }
 
 /// Pending while nothing was asked.
-async fn answer(asking: &mut Option<Answer>) -> Result<bool, String> {
+async fn answer(asking: &mut Option<Answer>) -> Result<Home, String> {
     match asking {
         Some(asking) => asking.await,
         None => std::future::pending().await,

@@ -21,13 +21,17 @@ use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
+use x11rb::protocol::randr::{ConnectionExt as _, MonitorInfo};
 use x11rb::protocol::sync::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    AtomEnum, CloseDown, ConnectionExt, CreateWindowAux, EventMask, KeyButMask, PropMode, Window,
-    WindowClass,
+    AtomEnum, CloseDown, ColormapAlloc, ConnectionExt, CreateWindowAux, EventMask, KeyButMask,
+    PropMode, QueryPointerReply, Screen, VisualClass, Window, WindowClass,
 };
 use x11rb::reexports::x11rb_protocol::{connect::Connect, parse_display::parse_display, xauth};
 use x11rb::rust_connection::{DefaultStream, RustConnection};
+
+use super::edge_input::outer;
+use super::receiver::Edge;
 
 /// For all of it: to connect, to ask, and to get the answers. That takes 1 to 2 ms.
 pub const LIMIT: Duration = Duration::from_millis(50);
@@ -48,25 +52,115 @@ fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Whether a button is held at home.
+pub enum Home {
+    Free,
+    /// With a strip, that is known only because the pointer did not get into it. It gets in when the
+    /// button is let go.
+    Held(Option<Strip>),
+}
+
+/// See-through X11 windows along an edge. A window can only be entered by a pointer that nobody
+/// holds, so while no button is held the pointer gets in, and with one it does not. GNOME tells
+/// that also while we capture, with the next picture.
+pub struct Strip {
+    conn: RustConnection,
+    socket: UnixStream,
+}
+
+/// So wide is a strip, and so far away from it the old place of the pointer is put.
+const WIDE: u16 = 2;
+const AWAY: i16 = 40;
+
+impl Strip {
+    fn show(conn: &RustConnection, screen: &Screen, edge: Edge) -> Result<(), String> {
+        let monitors = conn.randr_get_monitors(screen.root, true).map_err(text)?;
+        let depth = screen.allowed_depths.iter().find(|d| d.depth == 32);
+        let visual = depth.and_then(|d| {
+            d.visuals
+                .iter()
+                .find(|v| v.class == VisualClass::TRUE_COLOR)
+        });
+        let visual = visual.ok_or("no see-through windows")?.visual_id;
+        let colors = conn.generate_id().map_err(text)?;
+        conn.create_colormap(ColormapAlloc::NONE, colors, screen.root, visual)
+            .map_err(text)?;
+        let monitors = monitors.reply().map_err(text)?.monitors.into_iter();
+        let rect = |m: MonitorInfo| (m.x.into(), m.y.into(), m.width.into(), m.height.into());
+        let aux = CreateWindowAux::new()
+            .override_redirect(1)
+            .background_pixel(0)
+            .border_pixel(0)
+            .colormap(colors)
+            .event_mask(EventMask::ENTER_WINDOW);
+        for (at, from, to) in outer(&monitors.map(rect).collect::<Vec<_>>(), edge) {
+            let (wide, long) = (i32::from(WIDE), to - from);
+            let (x, y, w, h) = match edge {
+                Edge::Left => (at, from, wide, long),
+                Edge::Right => (at - wide, from, wide, long),
+                Edge::Top => (from, at, long, wide),
+                Edge::Bottom => (from, at - wide, long, wide),
+            };
+            let window = conn.generate_id().map_err(text)?;
+            let place = (
+                i16::try_from(x),
+                i16::try_from(y),
+                u16::try_from(w),
+                u16::try_from(h),
+            );
+            let (Ok(x), Ok(y), Ok(w), Ok(h)) = place else {
+                continue;
+            };
+            let class = WindowClass::INPUT_OUTPUT;
+            conn.create_window(32, window, screen.root, x, y, w, h, 0, class, visual, &aux)
+                .map_err(text)?;
+            conn.map_window(window).map_err(text)?;
+        }
+        conn.flush().map_err(text)
+    }
+
+    /// Ends when the pointer is in: then no button is held.
+    pub async fn entered(&self) -> Result<(), String> {
+        loop {
+            while let Some(event) = self.conn.poll_for_event().map_err(text)? {
+                if matches!(event, Event::EnterNotify(_)) {
+                    return Ok(());
+                }
+            }
+            more(&self.socket).await?;
+        }
+    }
+}
+
 /// `display`: the place of `DISPLAY`. An error if there is no answer within `limit`.
-pub async fn held_at_home(display: Option<&str>, limit: Duration) -> Result<bool, String> {
+pub async fn held_at_home(
+    display: Option<&str>,
+    edge: Edge,
+    limit: Duration,
+) -> Result<Home, String> {
     let Ok(display) = parse_display(display) else {
-        return Ok(false);
+        return Ok(Home::Free);
     };
     let (number, screen) = (display.display, usize::from(display.screen));
     let sockets = std::fs::read_to_string("/proc/net/unix").map_err(text)?;
     if !runs(&sockets, number) {
-        return Ok(false);
+        return Ok(Home::Free);
     }
     let place = PLACES.try_acquire().map_err(text)?;
     // On its own: whoever gives up, here or by dropping this, does not end the question.
     let ask = tokio::spawn(async move {
         let _place = place;
-        tokio::time::timeout(LATE, ask(number, screen)).await
+        tokio::time::timeout(LATE, ask(number, screen, edge)).await
     });
-    match tokio::time::timeout(limit, ask).await {
-        Ok(Ok(Ok(held))) => held,
-        _ => Err("no answer in time".to_owned()),
+    let strip = match tokio::time::timeout(limit, ask).await {
+        Ok(Ok(Ok(Ok((true, _))))) => return Ok(Home::Held(None)),
+        Ok(Ok(Ok(Ok((false, strip))))) => strip,
+        Ok(Ok(Ok(Err(e)))) => return Err(e),
+        _ => return Err("no answer in time".to_owned()),
+    };
+    match tokio::time::timeout(limit, strip.entered()).await {
+        Ok(entered) => entered.map(|()| Home::Free),
+        Err(_) => Ok(Home::Held(Some(strip))),
     }
 }
 
@@ -138,9 +232,10 @@ async fn answered(
     }
 }
 
-async fn ask(number: u16, screen: usize) -> Result<bool, String> {
+async fn ask(number: u16, screen: usize, edge: Edge) -> Result<(bool, Strip), String> {
     let (conn, socket) = connect(number).await?;
-    let root = conn.setup().roots.get(screen).ok_or("no screen")?.root;
+    let screen = conn.setup().roots.get(screen).ok_or("no screen")?.clone();
+    let root = screen.root;
     // Never shown. Answers come to it.
     let window = conn.generate_id().map_err(text)?;
     let aux = CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE);
@@ -158,9 +253,10 @@ async fn ask(number: u16, screen: usize) -> Result<bool, String> {
     let selection = selection.reply().map_err(text)?.atom;
     let targets = targets.reply().map_err(text)?.atom;
     let check = check.reply().map_err(text)?.atom;
-    let mask = u16::from(pointer.reply().map_err(text)?.mask);
-    if mask & buttons() != 0 && idle(&conn, &socket, window).await? < FRESH.as_millis() {
-        return Ok(true);
+    let pointer = pointer.reply().map_err(text)?;
+    let pressed = u16::from(pointer.mask) & buttons() != 0;
+    if pressed && idle(&conn, &socket, window).await? < FRESH.as_millis() {
+        return Ok((true, Strip { conn, socket }));
     }
 
     let owner = conn.get_selection_owner(selection).map_err(text)?;
@@ -174,7 +270,9 @@ async fn ask(number: u16, screen: usize) -> Result<bool, String> {
     // keep it for long after. Only the desktop itself can answer for the others.
     let ids = conn.setup().resource_id_mask;
     if owner == x11rb::NONE || !check.is_some_and(|check| same_client(check, owner, ids)) {
-        return Ok(false);
+        aside(&conn, &screen, &pointer)?;
+        Strip::show(&conn, &screen, edge)?;
+        return Ok((false, Strip { conn, socket }));
     }
     // GNOME Shell 46 ends, and the whole session with it, if it refuses this and our window is gone
     // by then. So the window stays until there is an answer, even if this program is killed now. It
@@ -193,11 +291,36 @@ async fn ask(number: u16, screen: usize) -> Result<bool, String> {
                     .map_err(text)?;
                 // The server skips what it has not read when the connection ends.
                 answered(&conn, &socket, window).await?;
-                return Ok(e.property != x11rb::NONE);
+                let dragged = e.property != x11rb::NONE;
+                if !dragged {
+                    aside(&conn, &screen, &pointer)?;
+                    Strip::show(&conn, &screen, edge)?;
+                }
+                return Ok((dragged, Strip { conn, socket }));
             }
         }
         more(&socket).await?;
     }
+}
+
+/// XWayland believes that the pointer is where an X11 window saw it last. If that is in the strip, it
+/// would say "entered" at once. Only its own belief is changed, the pointer stays.
+fn aside(conn: &RustConnection, screen: &Screen, old: &QueryPointerReply) -> Result<(), String> {
+    let near = |at: i16, end: u16| at < AWAY || i32::from(at) > i32::from(end) - i32::from(AWAY);
+    let inside = |at: i16, end: u16| {
+        if near(at, end) {
+            i16::try_from(end / 2).unwrap_or(0)
+        } else {
+            at
+        }
+    };
+    let (w, h) = (screen.width_in_pixels, screen.height_in_pixels);
+    let (x, y) = (inside(old.root_x, w), inside(old.root_y, h));
+    if (x, y) != (old.root_x, old.root_y) {
+        let warped = conn.warp_pointer(x11rb::NONE, screen.root, 0, 0, 0, 0, x, y);
+        warped.map_err(text)?;
+    }
+    Ok(())
 }
 
 /// How many milliseconds ago XWayland got input.
