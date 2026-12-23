@@ -1,0 +1,18 @@
+[package]
+name = "cap"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[workspace]
+
+[dependencies]
+ashpd = { version = "=0.13.13", default-features = false, features = ["input_capture", "tokio"] }
+reis = { version = "=0.7.1", features = ["tokio"] }
+tokio = { version = "=1.55.0", features = ["rt", "macros", "net", "io-util", "io-std", "time", "sync"] }
+futures-util = { version = "0.3", default-features = false }
+x11rb = { version = "=0.14.0", default-features = false, features = ["sync"] }
+libc = "0.2"
+wayland-client = "=0.31.15"
+wayland-protocols = { version = "=0.32.13", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
