@@ -838,10 +838,10 @@ index d0990f6..5033e84 100644
  /// Which edges matter at the moment.
 diff --git a/crates/deskweave/src/kvm/edge_portal.rs b/crates/deskweave/src/kvm/edge_portal.rs
 new file mode 100644
-index 0000000..9adaaa2
+index 0000000..1b0bb49
 --- /dev/null
 +++ b/crates/deskweave/src/kvm/edge_portal.rs
-@@ -0,0 +1,1228 @@
+@@ -0,0 +1,1222 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +
 +//! The pointer at an edge, through the InputCapture portal, on the versions of GNOME where this was
@@ -1013,12 +1013,6 @@ index 0000000..9adaaa2
 +    T::try_from(results.remove(name)?.into()).ok()
 +}
 +
-+fn distance((x, y): (f64, f64), line: Line) -> f64 {
-+    let (x1, y1, x2, y2) = line;
-+    let beside = |v: f64, from: i32, to: i32| (f64::from(from) - v).max(v - f64::from(to)).max(0.0);
-+    beside(x, x1, x2) + beside(y, y1, y2)
-+}
-+
 +impl Portal {
 +    /// Waits as long as the user takes to answer. `None`: not a desktop for this.
 +    pub async fn open(bus: &Path) -> Result<Option<Self>, Reason> {
@@ -1061,11 +1055,16 @@ index 0000000..9adaaa2
 +            let message = read(&mut bus).await?;
 +            if let Some(answer) = response(&message, "/weave") {
 +                let refused = |()| Reason::new("portal_refused", "the desktop or the user said no");
-+                break take::<String>(&mut answer.map_err(refused)?, "session_handle");
++                break answer.map_err(refused)?.remove("session_handle");
 +            }
 +        };
-+        let session = session.ok_or("the desktop gave no session")?;
-+        let session = OwnedObjectPath::try_from(session).map_err(text)?;
++        // A text by the specification, but a path from the real portal.
++        let session = session.and_then(|s| match &*s {
++            Value::ObjectPath(path) => Some(path.to_owned().into()),
++            Value::Str(path) => OwnedObjectPath::try_from(path.as_str()).ok(),
++            _ => None,
++        });
++        let session: OwnedObjectPath = session.ok_or("the desktop gave no session")?;
 +        let connect = call(
 +            PORTAL,
 +            PATH,
@@ -1270,15 +1269,9 @@ index 0000000..9adaaa2
 +                let (Some(id), Some(at)) = (id, at) else {
 +                    return Err("the desktop does not say where the pointer is".into());
 +                };
-+                let named = take::<u32>(&mut more, "barrier_id").and_then(|b| b.checked_sub(1));
-+                let named = named.and_then(|b| self.barriers.get(usize::try_from(b).ok()?));
-+                let near = |b: &&(Edge, Line)| distance(at, b.1);
-+                let nearest = || {
-+                    self.barriers
-+                        .iter()
-+                        .min_by(|a, b| near(a).total_cmp(&near(b)))
-+                };
-+                let edge = named.or_else(nearest).ok_or("the desktop names no edge")?.0;
++                let barrier = take::<u32>(&mut more, "barrier_id").and_then(|b| b.checked_sub(1));
++                let barrier = barrier.and_then(|b| self.barriers.get(usize::try_from(b).ok()?));
++                let edge = barrier.ok_or("the desktop names no edge")?.0;
 +                self.active = Some((id, edge, at));
 +                if id >= self.sending {
 +                    self.silent = None;
@@ -1611,7 +1604,8 @@ index 0000000..9adaaa2
 +                    reply(&|m| m.build(&Value::from(version)))
 +                }
 +                "CreateSession" => {
-+                    results = [("session_handle", SESSION.into())].into();
++                    let session = ObjectPath::try_from(SESSION).expect("path");
++                    results = [("session_handle", session.into())].into();
 +                    done = Some(request("weave"));
 +                    reply(&|m| m.build(&ObjectPath::try_from(request("weave")).expect("path")))
 +                }
@@ -1930,10 +1924,10 @@ index 0000000..9adaaa2
 +                }
 +                portal.release(1.0);
 +                assert!(soon(portal.next()).await.is_err());
-+                let world = desk.world.clone();
-+                let mut world = world.borrow_mut();
-+                (world.silent, world.refuses) = ("", "Close");
-+                drop(world);
++                {
++                    let mut world = desk.world.borrow_mut();
++                    (world.silent, world.refuses) = ("", "Close");
++                }
 +                soon(portal.close()).await;
 +                until("the input is let go", || desk.world.borrow().let_go).await;
 +                desk.asked("Close", 1).await;
