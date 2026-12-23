@@ -56,8 +56,11 @@ def one(a, b, kind, speed, let_go_after=None):
     n, drops, keys = a.count("kvm: driving"), target.count("DROP"), source.count("key")
     deletes = app.count("drag-end delete=True")
     ends = app.count("drag-end")
+    if len(speed) > 2:
+        mouse.to(1240, 300)
+        pump(0.1)
     start = time.monotonic()
-    push(*speed)
+    push(*speed[:2])
     if let_go_after is not None:
         time.sleep(let_go_after)
         mouse.do("NotifyPointerButton", "(ib)", (LEFT, False))
@@ -66,7 +69,7 @@ def one(a, b, kind, speed, let_go_after=None):
         out = a.count("kvm: driving") > n
         ms = 0
     else:
-        out = wait("driving", lambda: a.count("kvm: driving") > n, 1.5, must=False)
+        out = wait("driving", lambda: a.count("kvm: driving") > n, 4 if len(speed) > 2 else 1.5, must=False)
         ms = (time.monotonic() - start) * 1000
         pump(0.15)
         mouse.stop()
@@ -124,7 +127,8 @@ def many_times(a, b, name, kind, speed, times, **more):
         times - broken, ", ".join("%s %d" % (k, v) for k, v in total.items() if v), statistics.median(took or [0]), max(took or [0])))
 
 
-FAST, HAND, SLOW = (30, 0.002), (4, 0.002), (1, 0.008)
+FAST, HAND = (30, 0.002), (4, 0.002)
+SLOW = {125: (1, 0.008, 0), 250: (1, 0.004, 0), 400: (1, 0.0025, 0), 600: (3, 0.005, 0), 1000: (4, 0.004, 0)}
 
 
 def linked(a, b):
@@ -159,15 +163,16 @@ def drags(version):
         if "quick" in MORE:
             many_times(a, b, "file", "file", HAND, 10)
             many_times(a, b, "file, fast", "file", FAST, 5)
-            many_times(a, b, "file, slow", "file", SLOW, 5)
             for line in [l for l in a.lines() if "DIAG" in l or " dragged: " in l]:
                 log("  D:", line.split("kvm: ")[-1][-230:] if "DIAG" not in line else line[line.index("DIAG"):][:230])
             return
         for kind in KINDS:
             many_times(a, b, kind, kind, HAND, ROUNDS)
         many_times(a, b, "file, fast", "file", FAST, ROUNDS)
-        many_times(a, b, "file, slow", "file", SLOW, 5)
-        for ms in range(150, 420, 15):
+        for px, speed in SLOW.items():
+            for kind in ("nothing", "file"):
+                many_times(a, b, "%s, %d px/s" % (kind, px), kind, speed, 5)
+        for ms in range(560, 780, 10):
             many_times(a, b, "file, let go after %d ms" % ms, "file", HAND, 3, let_go_after=ms / 1000)
         for key, code in (("Alt", 56), ("Ctrl", 29), ("Shift", 42)):
             KINDS["file with " + key] = ((lambda c: lambda: (start_drag(source), mouse.key("key", c, True)))(code), 0)
@@ -179,6 +184,8 @@ def drags(version):
                 pump(1)
                 mouse.stop()
                 mouse.button(False)
+                pump(0.5)
+                log("  D: arrived", len(arrived(b)))
                 mouse.key("key", code, False)
                 answer("d2", "file with " + key, "crossed %s; %s" % (a.count("kvm: driving") > n, " ".join(a.cli("kvm").split())[-160:]))
                 go_home(a)

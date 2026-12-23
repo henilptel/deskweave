@@ -25,7 +25,6 @@ pub const INSIDE: f64 = 200.0;
 /// Until the desktop says that it has the input again.
 const HOME_WAIT: Duration = Duration::from_secs(1);
 /// From Escape until the drag has ended. It took 3 ms.
-#[allow(dead_code)]
 const END_WAIT: Duration = Duration::from_millis(100);
 /// From then until the pointer is at the edge again. After an ordinary drop GNOME refuses the list, too,
 /// so later something else may be dragged.
@@ -100,10 +99,6 @@ pub async fn take(
     ended.map(|()| (paths, 0))
 }
 
-pub fn diag() -> u128 {
-    std::time::SystemTime::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_micros() / 100 % 1_000_000)
-}
-
 /// The end of a drag, step by step.
 #[derive(Debug)]
 pub struct Ending {
@@ -163,7 +158,6 @@ impl Ending {
     }
 
     pub fn on(&mut self, seen: Seen, now: Instant) -> Todo {
-        info!("DIAG {} {seen:?}", diag());
         let no_end = || {
             Todo::GiveUp(Reason::new(
                 "drag_no_end",
@@ -172,7 +166,7 @@ impl Ending {
         };
         match (&self.step, seen) {
             (Step::GivingBack, Seen::Home) => {
-                (self.step, self.until) = (Step::Escaped, now + Duration::from_millis(std::env::var("DW_END").ok().and_then(|v| v.parse().ok()).unwrap_or(600)));
+                (self.step, self.until) = (Step::Escaped, now + END_WAIT);
                 Todo::Escape
             }
             (_, Seen::LetGo) => {
@@ -197,7 +191,11 @@ impl Ending {
             (Step::Ended, Seen::Nothing(false)) => {
                 Todo::GiveUp("something else is dragged now".into())
             }
-            (Step::Ended, Seen::Time) => Todo::GiveUp("the hand does not push any more".into()),
+            // Nothing was dropped either, so they hear of it.
+            (Step::Ended, Seen::Time) => Todo::GiveUp(Reason::new(
+                "drag_no_end",
+                "the pointer did not go on over the edge",
+            )),
             (_, Seen::Home) => Todo::Wait,
             _ => no_end(),
         }

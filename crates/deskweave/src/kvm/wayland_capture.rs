@@ -595,10 +595,7 @@ impl WaylandCapture {
                     continue;
                 }
             };
-            #[cfg(feature = "drag")]
-            if self.drag.ending.is_some() {
-                info!("DIAG {} told {told:?}", x_drag::diag());
-            }
+            // Nothing below waits: release() only tells the backend.
             let captured = match told {
                 Err(e) => {
                     (self.ended, self.strip) = (true, None);
