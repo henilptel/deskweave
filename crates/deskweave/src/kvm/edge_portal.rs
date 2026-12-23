@@ -521,6 +521,7 @@ impl Portal {
                 return Ok(());
             }
             EiEvent::DeviceStopEmulating(_) => {
+                log::info!("DIAG {} stopped", super::x_drag::diag());
                 self.silent = None;
                 return Ok(());
             }
@@ -542,6 +543,7 @@ impl Portal {
             EiEvent::ScrollDelta(e) => [axis(0, e.dy.into()), axis(1, e.dx.into())],
             EiEvent::ScrollDiscrete(e) => [wheel(0, e.discrete_dy), wheel(1, e.discrete_dx)],
             EiEvent::KeyboardKey(e) => {
+                log::info!("DIAG {} key {} came to us", super::x_drag::diag(), e.key);
                 let (key, state) = (e.key, u8::from(e.state == KeyState::Press));
                 [
                     Some(Event::Keyboard(KeyboardEvent::Key { time, key, state })),

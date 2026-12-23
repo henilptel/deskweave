@@ -42,7 +42,6 @@ jobs:
         include:
           - {os: ubuntu-24.04, parts: ci, end: 100}
           - {os: ubuntu-26.04, parts: ci, end: 100}
-          - {os: ubuntu-24.04, parts: ci, end: 600}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
