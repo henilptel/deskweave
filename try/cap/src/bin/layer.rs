@@ -99,7 +99,7 @@ async fn main() {
         for _ in 0..5 { hand.by(-20.0, 0.0); }
         let home = told(&mut layer, 60).await;
         crossed += usize::from(push.contains(&Seen::Begin(Edge::Right)) && taken.contains(&Seen::Input(Input::Button(0x110, false))) && home.contains(&Seen::Gone));
-        if round < 4 { println!("push: {} | taken: {} | given back: {}", count(&push), count(&taken), count(&home)); }
+        if round < 4 { println!("raw {taken:?}"); println!("push: {} | taken: {} | given back: {}", count(&push), count(&taken), count(&home)); }
         // The same with a button held in the window under the pointer.
         hand.by(-600.0, 0.0);
         told(&mut layer, 30).await;
