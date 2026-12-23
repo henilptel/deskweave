@@ -206,12 +206,32 @@ def bare(a, times):
     return "%d of %d, median %.0f ms, max %.0f ms" % (len(ms), times, statistics.median(ms or [0]), max(ms or [0]))
 
 
+def rest(a, name, when):
+    """Memory, threads and wakeups of the program at rest for 10 s."""
+    mouse.to(700, 650)
+    pump(12)
+    def read():
+        t = open("/proc/%d/status" % a.p.pid).read()
+        f = {l.split(":")[0]: l.split()[1] for l in t.splitlines() if ":" in l and len(l.split()) > 1}
+        cpu = sum(int(v) for v in open("/proc/%d/stat" % a.p.pid).read().rsplit(")", 1)[1].split()[11:13])
+        return f, cpu, len(os.listdir("/proc/%d/fd" % a.p.pid))
+    (f, cpu, fds) = read()
+    time.sleep(10)
+    (g, cpu2, _) = read()
+    answer("e9", name + ": at rest " + when, "RssAnon %s kB, threads %s, fds %d, wakeups in 10 s %d, cpu ticks %d" % (
+        g["RssAnon"], g["Threads"], fds, int(g["voluntary_ctxt_switches"]) - int(f["voluntary_ctxt_switches"]), cpu2 - cpu))
+
+
 def measure(version, may_inject, times):
     name = version + ("" if may_inject else ", may not inject")
     a, b = pair(version, may_inject)
     try:
         arrange()
+        rest(a, name, "before any push")
         answer("e0", name + ": a bare push crosses", bare(a, 10))
+        rest(a, name, "after 10 crossings")
+        if times == 0:
+            return
         for kind in KINDS:
             for when in ("early", "late", "at rest"):
                 total, broken = {}, 0
