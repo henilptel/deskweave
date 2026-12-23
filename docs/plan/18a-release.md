@@ -225,7 +225,8 @@ that belongs to the owner of the computer. The window already names the firewall
 - **The update as people see it,** only for a release: the programs are built a second time with a higher version. The new window has the button
   "Start again"; after a press on it the daemon answers with the new version. (Changing the number in a finished program does not work: tried.)
 - **`scripts/try-mac-image.sh <image> <processors>`, on each Mac:** open the image, copy the app; the signature is whole, with the hardened runtime;
-  both kinds of processor are in each program; it starts, the daemon answers, and it ends. From the image itself it starts no daemon. The press on
+  both kinds of processor are in each program; it starts, the daemon answers, and it ends. From the image itself it starts no daemon. No program
+  may contain the path of a home folder other than GitHub's. The press on
   "Quit Weave" is tried on Linux, with a real window and a real daemon.
 - **Not possible on GitHub:** the warning of macOS, which needs a hand; macOS 13, 14 and 27, which GitHub does not offer.
 - **By hand, before the owner approves:** install, update and remove with a double click on Ubuntu 22.04, 24.04 and 26.04, Debian and Fedora
