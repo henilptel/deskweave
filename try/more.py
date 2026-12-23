@@ -122,6 +122,7 @@ def frozen():
     pump(0.4)
     mouse.stop()
     a.p.send_signal(19)
+    log("frozen, strips:", strips_there())
     was = mouse.where()
     mouse.do("NotifyPointerButton", "(ib)", (LEFT, False))
     pump(0.1)
@@ -134,6 +135,7 @@ def frozen():
             mouse.button(False)
         pump(0.2)
         return marks.count("raw-press") - n
+    log("let go, strips:", strips_there())
     edge_, near, far = clicks((1278, 500)), clicks((1272, 500)), clicks((1100, 500))
     a.p.send_signal(18)
     pump(0.5)
@@ -164,23 +166,45 @@ def panel(way):
     answer("m5", "edge %s: the clock in the top bar opens by a click at its upper pixels" % way, "%d of 5" % ok)
 
 
+def strips_there():
+    """The see-through windows that are on the X server now."""
+    found = []
+    for w in lister.d.screen().root.query_tree().children:
+        try:
+            g, t = w.get_geometry(), w.get_attributes()
+            if t.override_redirect and t.map_state and 6 in (g.width, g.height):
+                found.append([g.x, g.y, g.width, g.height])
+        except Exception:
+            pass
+    return found
+
+
 def corner(way):
     subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "enable-hot-corners", "true"], check=True)
-    at(way)
-    ok = 0
-    for _ in range(5):
-        overview(False)
-        mouse.to(300, 300)
-        pump(0.6)
-        for _i in range(60):
-            mouse.by(-12, -12)
-            time.sleep(0.004)
-        pump(0.7)
-        ok += bool(js("Main.overview.visible"))
-        go_home(a)
+    if way:
+        at(way)
+    for what, start, step, steps in (("a flick", (300, 300), (-12, -12), 60), ("a slow push", (60, 60), (-3, -3), 120),
+                                     ("along the top", (300, 2), (-12, 0), 40), ("along the left", (2, 300), (0, -12), 40)):
+        seen = []
+        for _ in range(3):
+            overview(False)
+            mouse.to(*start)
+            pump(0.7)
+            n, t0, line = a.count("kvm: driving"), time.monotonic(), []
+            for i in range(steps):
+                mouse.by(*step)
+                time.sleep(0.004)
+            for _i in range(60):
+                state = (bool(js("Main.overview.visible")), a.count("kvm: driving") - n, len(strips_there()), mouse.where()[:2])
+                if not line or line[-1][1:] != state:
+                    line.append((round((time.monotonic() - t0) * 1000),) + state)
+                pump(0.02)
+            log(what, way, line)
+            seen.append("%s%s" % ("open" if line[-1][1] else "no", " crossed" if line[-1][2] else ""))
+            go_home(a)
+        answer("m6", "edge %s, %s: the hot corner opens the overview" % (way, what), ", ".join(seen))
     overview(False)
     subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "enable-hot-corners", "false"], check=True)
-    answer("m6", "edge %s: the hot corner opens the overview" % way, "%d of 5" % ok)
 
 
 a, b = pair(VERSION, True)
@@ -228,6 +252,14 @@ try:
             panel(way)
         for way in ("right", "top", "left"):
             corner(way)
+    if "corner" in MORE:
+        for way in (None, "left", "top"):
+            corner(way)
+        both("top")  if False else None
+    if "frozen" in MORE:
+        both("plain", times=2)
+        frozen()
+        click_after("right", "right")
     if "dock" in MORE:
         log("dock:", js("Object.keys(Main.extensionManager._extensions).join()"), js("JSON.stringify(Main.layoutManager.primaryMonitor.width)"))
         shot("dock")

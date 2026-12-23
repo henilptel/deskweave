@@ -76,22 +76,17 @@ jobs:
       - name: Test
         run: chmod -R +x try/bins && time bash try/gnome/gnome-desktop-test.sh try/bins/${{ matrix.version }} 3
   try:
-    if: false
     needs: bins
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, image: 'debian:13', parts: real, rounds: 10, versions: strip}
-          - {os: ubuntu-24.04, image: 'ubuntu:24.10', old: 1, parts: real, rounds: 10, versions: strip}
-          - {os: ubuntu-24.04, image: 'ubuntu:25.10', parts: real, rounds: 10, versions: strip}
-          - {os: ubuntu-24.04, image: '', parts: more, more: places, versions: strip}
-          - {os: ubuntu-26.04, image: '', parts: more, more: places, versions: strip}
-          - {os: ubuntu-24.04, image: '', parts: more, more: places, versions: before}
-          - {os: ubuntu-24.04, image: '', parts: more, more: dock, versions: strip}
-          - {os: ubuntu-26.04, image: '', parts: more, more: two, size2: 1000x500, versions: before}
-          - {os: ubuntu-26.04, image: '', parts: more, more: two, size2: 1000x500, versions: own}
-          - {os: ubuntu-24.04, image: '', parts: more, more: scale, size: 1600x900, scale: '1.25', features: "['scale-monitor-framebuffer']", versions: strip}
+          - {os: ubuntu-24.04, image: '', parts: more, more: corner, versions: before}
+          - {os: ubuntu-24.04, image: '', parts: more, more: corner, versions: strip}
+          - {os: ubuntu-24.04, image: '', parts: more, more: frozen, versions: strip}
+          - {os: ubuntu-26.04, image: '', parts: more, more: corner, versions: before}
+          - {os: ubuntu-26.04, image: '', parts: more, more: corner, versions: strip}
+          - {os: ubuntu-26.04, image: '', parts: more, more: frozen, versions: strip}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
