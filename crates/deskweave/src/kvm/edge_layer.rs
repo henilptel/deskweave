@@ -279,9 +279,10 @@ impl Layer {
                 {
                     ready.clear_ready();
                 }
+                // There may be more: only an empty socket is waited for.
                 read => {
                     read.map_err(text)?;
-                    ready.clear_ready();
+                    ready.retain_ready();
                 }
             }
         }

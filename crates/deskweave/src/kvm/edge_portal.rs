@@ -77,7 +77,11 @@ impl Portal {
     /// Waits as long as the user takes to answer.
     pub async fn open(token: Option<PathBuf>) -> Result<Self, No> {
         let err = |e: String| (false, e);
-        let portal = soon(InputCapture::new()).await.map_err(err)?;
+        // The portal sends its signals only to the connection that asked.
+        let bus = soon(zbus::Connection::session()).await.map_err(err)?;
+        let portal = soon(InputCapture::with_connection(bus.clone()))
+            .await
+            .map_err(err)?;
         let wanted = Capabilities::Keyboard | Capabilities::Pointer;
         let refused = |e: ashpd::Error| (matches!(e, ashpd::Error::Response(_)), text(e));
         let session = if portal.version() >= 2 {
@@ -104,15 +108,18 @@ impl Portal {
                 .map_err(refused)?
                 .0
         };
-        Self::connect(portal, session).await.map_err(err)
+        Self::connect(&bus, portal, session).await.map_err(err)
     }
 
-    async fn connect(portal: InputCapture, session: Session<InputCapture>) -> Result<Self, String> {
+    async fn connect(
+        bus: &zbus::Connection,
+        portal: InputCapture,
+        session: Session<InputCapture>,
+    ) -> Result<Self, String> {
         let fd = soon(portal.connect_to_eis(&session, ConnectToEISOptions::default())).await?;
         let context = ei::Context::new(UnixStream::from(fd)).map_err(text)?;
         let kind = ei::handshake::ContextType::Receiver;
         let (connection, events) = soon(context.handshake_tokio("weave", kind)).await?;
-        let bus = zbus::Connection::session().await.map_err(text)?;
         let rule = |sender, interface| {
             let rule = zbus::MatchRule::builder()
                 .msg_type(Type::Signal)
@@ -122,12 +129,12 @@ impl Portal {
         let signals = rule(NAME, INTERFACE)
             .map_err(|e: zbus::Error| text(e))?
             .build();
-        let signals = MessageStream::for_match_rule(signals, &bus, None).await;
+        let signals = MessageStream::for_match_rule(signals, bus, None).await;
         let dbus = "org.freedesktop.DBus";
         let owner =
             rule(dbus, dbus).and_then(|r| Ok(r.member("NameOwnerChanged")?.arg(0, NAME)?));
         let owner = owner.map_err(text)?.build();
-        let owner = MessageStream::for_match_rule(owner, &bus, None).await;
+        let owner = MessageStream::for_match_rule(owner, bus, None).await;
         let session = Rc::new(session);
         let watched = session.clone();
         let closed = Box::pin(async move {
