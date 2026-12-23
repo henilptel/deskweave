@@ -221,6 +221,62 @@ def hurry(times=10):
                 hung, times, crossed, repairs, lost))
 
 
+def hidden(kind):
+    """An X11 program over the whole screen, with its cursor hidden."""
+    env = dict(os.environ, DISPLAY=x11_name)
+    app = App("hidden", ["/usr/bin/python3", "-u", HERE + "/hidden.py", kind], env)
+    wait("its window", lambda: frame("hidden") == [0, 0, 1280, 720], 10)
+    js("(() => { const w = global.get_window_actors().map(a => a.meta_window).find(w => w.title === 'hidden');"
+       " w.raise(); w.focus(0); return 1; })()")
+    crossed, jumps, after = 0, [], []
+    for _ in range(5):
+        go_home(a)
+        mouse.to(1200, 400)
+        pump(0.7)
+        n, seen = a.count("kvm: driving"), []
+        pushing("right")
+        end = time.monotonic() + 0.8
+        while time.monotonic() < end:
+            seen.append(round(mouse.where()[0]))
+            pump(0.004)
+        mouse.stop()
+        crossed += a.count("kvm: driving") > n
+        jumps.append(min(seen[seen.index(max(seen)):]))
+        go_home(a)
+        pump(0.2)
+        was = mouse.where()[0]
+        for _i in range(20):
+            mouse.by(-10, 0)
+            pump(0.01)
+        after.append(round(mouse.where()[0] - was))
+    answer("m12", kind + ": the bare pointer", "crosses %d of 5; the least x once it was at the edge %s; after coming home "
+           "200 to the left moved it by %s" % (crossed, jumps, after))
+    crossed, moved, gone = 0, [], []
+    for _ in range(5):
+        go_home(a)
+        mouse.to(1100, 400)
+        mouse.button(True)
+        for _i in range(18):
+            mouse.by(10, 0)
+            pump(0.01)
+        pump(2.6)
+        n, k = a.count("kvm: driving"), len(app.lines)
+        pushing("right")
+        pump(0.8)
+        mouse.stop()
+        crossed += a.count("kvm: driving") > n
+        moved.append(min([1279] + [int(l.split()[1]) for l in app.lines[k:] if l.startswith("motion")]))
+        gone.append(round(mouse.where()[0]))
+        mouse.button(False)
+        pump(0.5)
+    answer("m13", kind + ": a button that rested at the edge for 2.6 s", "crossed %d of 5; the program was told x %s; the pointer is at %s" % (
+        crossed, moved, gone))
+    go_home(a)
+    app.p.terminate()
+    apps.remove(app)
+    wait("its end", lambda: frame("hidden") is None, 10)
+
+
 def corner(way):
     subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "enable-hot-corners", "true"], check=True)
     if way:
@@ -302,6 +358,9 @@ try:
         for when in ("early", "late"):
             seen = [one(a, "marking in an X11 program", when) for _ in range(30)]
             answer("m11", "marking in an X11 program, " + when, ", ".join("%s %d" % (k, sum(bool(r[k]) for r in seen)) for k in seen[0]))
+    if "hidden" in MORE:
+        for kind in ("blank", "xfixes"):
+            hidden(kind)
     if "hurry" in MORE:
         both("plain", times=1)
         hurry()

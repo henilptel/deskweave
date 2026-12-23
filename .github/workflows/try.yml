@@ -31,11 +31,12 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          mkdir -p bins/before bins/own bins/strip
+          mkdir -p bins/before bins/own bins/strip bins/warp
           cargo build --profile interop --locked -p deskweave 2>&1 | tail -2
           cp target/interop/deskweave target/interop/deskweaved bins/own/
           (cd before && cargo build --profile interop --locked -p deskweave 2>&1 | tail -2 && cp target/interop/deskweave target/interop/deskweaved ../bins/before/)
           (cd before && git apply ../try/strip.patch && cargo build --profile interop --locked -p deskweave 2>&1 | tail -2 && cp target/interop/deskweave target/interop/deskweaved ../bins/strip/)
+          (cd before && git checkout -q . && git clean -fdq crates vendor && git apply ../try/warp.patch && cargo build --profile interop --locked -p deskweave 2>&1 | tail -2 && cp target/interop/deskweave target/interop/deskweaved ../bins/warp/)
           (cd try/cap && cargo build --release --locked 2>&1 | tail -2) && cp try/cap/target/release/cap try/cap/target/release/layer bins/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: {name: bins, path: bins, retention-days: 7}
@@ -55,6 +56,7 @@ jobs:
         with: {name: bins, path: try/bins}
       - run: chmod -R +x try/bins && exec sh try/sway.sh
   gnome:
+    if: false
     needs: bins
     strategy:
       fail-fast: false
@@ -94,18 +96,21 @@ jobs:
       - name: Test
         run: chmod -R +x try/bins && for i in 1; do time bash try/gnome/gnome-desktop-test.sh try/bins/${{ matrix.version }} 3; done
   try:
-    if: false
     needs: bins
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, image: '', parts: more, more: xmarks, versions: before, again: 0}
-          - {os: ubuntu-24.04, image: '', parts: more, more: xmarks, versions: strip, again: 1}
-          - {os: ubuntu-24.04, image: '', parts: more, more: xmarks, versions: before, again: 2}
-          - {os: ubuntu-24.04, image: '', parts: more, more: xmarks, versions: strip, again: 3}
+          - {os: ubuntu-24.04, image: '', parts: real, rounds: 10, versions: strip}
+          - {os: ubuntu-24.04, image: '', parts: more, more: hidden, versions: warp}
+          - {os: ubuntu-24.04, image: '', parts: more, more: hidden, versions: strip}
+          - {os: ubuntu-24.04, image: '', parts: more, more: hidden, versions: before}
+          - {os: ubuntu-26.04, image: '', parts: real, rounds: 10, versions: strip}
+          - {os: ubuntu-26.04, image: '', parts: more, more: hidden, versions: warp}
+          - {os: ubuntu-26.04, image: '', parts: more, more: hidden, versions: strip}
+          - {os: ubuntu-26.04, image: '', parts: more, more: hidden, versions: before}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
