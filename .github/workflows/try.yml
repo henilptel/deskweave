@@ -1,0 +1,37 @@
+name: try drag1
+on:
+  push:
+    branches: ['try/**']
+permissions:
+  contents: read
+concurrency:
+  group: try-drag1
+  cancel-in-progress: true
+jobs:
+  real:
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: real
+          save-if: true
+          cache-on-failure: true
+      - run: |
+          cargo test -p deskweave --locked --lib --no-run
+          cargo test -p deskweave --locked --test files --no-run
+      - timeout-minutes: 25
+        env:
+          DESKWEAVE_TEST_KVM: macos
+        run: |
+          a() { cargo test -p deskweave --locked --lib -- --nocapture --test-threads=1 what_a_drag_at > a.log 2>&1; }
+          b() { cargo test -p deskweave --locked --test files a_file_from_finder -- --nocapture > b.log 2>&1; }
+          say() { # <name> <function>
+            local s=$SECONDS r=ok; $2 || r=BAD
+            echo "TIME $1 $2 $r $((SECONDS-s)) s: $(grep -hE '^(the hand|opened|all is there|try [0-9]|done after|test result)' $2.log | sed 's/; 0 ignored.*finished//' | tr '\n' ';')"
+            [ $r = ok ] || tail -40 $2.log | cut -c1-220 | sed "s/^/  $2 /"
+          }
+          # as in ci.yml, on a Mac that has just started
+          say cold a; say cold b
+          for i in 1 2 3 4 5 6; do say "$i" b; done
