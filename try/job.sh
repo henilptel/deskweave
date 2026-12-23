@@ -20,6 +20,7 @@ if [ -z "$SUDO" ]; then
   mkdir -p /run/dbus; dbus-daemon --system --fork
   python3 -m dbusmock --system --template logind > /tmp/logind.log 2>&1 &
   sleep 2; cat /tmp/logind.log
+  mkdir -p -m 1777 /tmp/.X11-unix; chmod 1777 /tmp/.X11-unix
   useradd -m tester; chown -R tester /tmp/try
   status=0; su tester -c "PARTS='$PARTS' VERSIONS='${VERSIONS:-before own}' ROUNDS='${ROUNDS:-20}' SWITCH='${SWITCH:-123}' MORE='${MORE:-}' SIZE='${SIZE:-}' SIZE2='${SIZE2:-}' SCALE='${SCALE:-}' FEATURES=\"${FEATURES:-}\" ${NO_STRIP:+NO_STRIP=1} sh $here/run.sh" || status=$?
   chmod -R a+rX /tmp/try; exit $status

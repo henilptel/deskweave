@@ -4,6 +4,14 @@ MORE = os.environ.get("MORE", "").split()
 WAYS = {"right": (4, 0), "left": (-4, 0), "top": (0, -4), "bottom": (0, 4)}
 
 
+def at(way):
+    """The other computer goes to another edge. GNOME asks again for that."""
+    known = [w[:2] for w in windows()]
+    a.cli("kvm", "place", idb, way)
+    log("asked again:", answer_portal("place-" + way, known))
+    pump(1)
+
+
 def pushing(way):
     dx, dy = WAYS[way]
 
@@ -114,7 +122,7 @@ def frozen():
     pump(0.4)
     mouse.stop()
     a.p.send_signal(19)
-    at = mouse.where()
+    was = mouse.where()
     mouse.do("NotifyPointerButton", "(ib)", (LEFT, False))
     pump(0.1)
 
@@ -130,14 +138,13 @@ def frozen():
     a.p.send_signal(18)
     pump(0.5)
     answer("m4", "frozen while the strip is there: of 3 clicks at the last pixel, 8 px inside, far",
-           "%s %s %s; after it goes on: %s; it was at %s" % (edge_, near, far, clicks((1278, 500)), at))
+           "%s %s %s; after it goes on: %s; it was at %s" % (edge_, near, far, clicks((1278, 500)), was))
     clean()
     arrange()
 
 
 def panel(way):
-    a.cli("kvm", "place", idb, way)
-    pump(0.5)
+    at(way)
     ok = 0
     for _ in range(5):
         mouse.to(640, 300)
@@ -159,8 +166,7 @@ def panel(way):
 
 def corner(way):
     subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "enable-hot-corners", "true"], check=True)
-    a.cli("kvm", "place", idb, way)
-    pump(0.5)
+    at(way)
     ok = 0
     for _ in range(5):
         overview(False)
@@ -188,8 +194,7 @@ try:
         both("scale %s" % os.environ.get("SCALE"))
         place("x11", 1000, 440)
         push_bare("scale %s, over an X11 window" % os.environ.get("SCALE"), "right", (1200, 550))
-        a.cli("kvm", "place", idb, "bottom")
-        pump(0.5)
+        at("bottom")
         both("scale %s, bottom" % os.environ.get("SCALE"), "bottom", (1200, 600))
     if "two" in MORE:
         for what, start in (("upper part of the left screen", (1200, 50)), ("lower part of the left screen", (1200, 650)),
@@ -215,8 +220,7 @@ try:
         push_held("full screen, marking", "right", lambda: (win("marks", "w.make_fullscreen(); w.raise()"), mark_text(marks)), None)
         win("marks", "w.unmake_fullscreen()")
         arrange()
-        a.cli("kvm", "place", idb, "top")
-        pump(0.5)
+        at("top")
         push_bare("top", "top", (640, 300))
         push_held("top, marking", "top", lambda: fresh(marks), (500, 100))
         push_held("top, window", "top", drag_window, (800, 100))
@@ -227,8 +231,7 @@ try:
     if "dock" in MORE:
         log("dock:", js("Object.keys(Main.extensionManager._extensions).join()"), js("JSON.stringify(Main.layoutManager.primaryMonitor.width)"))
         shot("dock")
-        a.cli("kvm", "place", idb, "left")
-        pump(0.5)
+        at("left")
         both("left, with a dock", "left", (300, 400), (200, 400))
         ok = 0
         for _ in range(5):
