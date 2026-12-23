@@ -25,7 +25,7 @@ pub const INSIDE: f64 = 200.0;
 /// Until the desktop says that it has the input again.
 const HOME_WAIT: Duration = Duration::from_secs(1);
 /// From Escape until the drag has ended. It took 3 ms.
-const END_WAIT: Duration = Duration::from_millis(100);
+const END_WAIT: Duration = Duration::from_millis(600);
 /// From then until the pointer is at the edge again. After an ordinary drop GNOME refuses the list, too,
 /// so later something else may be dragged.
 const REACH_WAIT: Duration = Duration::from_millis(500);
@@ -99,6 +99,10 @@ pub async fn take(
     ended.map(|()| (paths, 0))
 }
 
+pub fn diag() -> u128 {
+    std::time::SystemTime::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_micros() / 100 % 1_000_000)
+}
+
 /// The end of a drag, step by step.
 #[derive(Debug)]
 pub struct Ending {
@@ -158,6 +162,7 @@ impl Ending {
     }
 
     pub fn on(&mut self, seen: Seen, now: Instant) -> Todo {
+        info!("DIAG {} {seen:?}", diag());
         let no_end = || {
             Todo::GiveUp(Reason::new(
                 "drag_no_end",

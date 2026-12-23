@@ -326,7 +326,10 @@ impl KvmManager {
                     code: KEY_ESC,
                     pressed,
                 };
+                let wait = std::env::var("DW_DELAY").ok().and_then(|v| v.parse().ok());
+                tokio::time::sleep(std::time::Duration::from_millis(wait.unwrap_or(0))).await;
                 self.apply_ops(&[key(true), key(false)]).await;
+                info!("DIAG {} escaped", super::x_drag::diag());
             }
         }
     }

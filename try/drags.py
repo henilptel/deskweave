@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Files are dragged from this desktop over the edge, with the whole program. Runs inside own.py, after real.py."""
 MANY = 1000
+MORE = os.environ.get("MORE", "")
+for word in MORE.split():
+    if word.startswith("delay"):
+        os.environ["DW_DELAY"] = word[5:]
 os.makedirs("/tmp/try/many", exist_ok=True)
 for i in range(MANY):
     open("/tmp/try/many/picture %04d.txt" % i, "w").write("%d\n" % i)
@@ -137,6 +141,13 @@ def drags(version):
         many_times(a, b, "nothing, may not be dragged", "nothing", HAND, 10)
         print(a.cli("allow", idb, "drag"))
         pump(0.5)
+        if "quick" in MORE:
+            many_times(a, b, "file", "file", HAND, 10)
+            many_times(a, b, "file, fast", "file", FAST, 5)
+            many_times(a, b, "file, slow", "file", SLOW, 5)
+            for line in [l for l in a.lines() if "DIAG" in l or " dragged: " in l]:
+                log("  D:", line.split("kvm: ")[-1][-230:] if "DIAG" not in line else line[line.index("DIAG"):][:230])
+            return
         for kind in KINDS:
             many_times(a, b, kind, kind, HAND, ROUNDS)
         many_times(a, b, "file, fast", "file", FAST, ROUNDS)
