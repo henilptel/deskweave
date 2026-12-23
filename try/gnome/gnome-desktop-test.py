@@ -105,7 +105,7 @@ def frame(title):
 def place(title, x, y):
     js(f"(() => {{ const w = global.get_window_actors().map(a => a.meta_window).find(w => w.title === '{title}');"
        f" w.move_resize_frame(true, {x}, {y}, 360, 260); w.raise(); w.focus(0); return 1; }})()")
-    wait("the window at its place", lambda: frame(title)[:2] == [x, y])
+    wait("window at its place", lambda: frame(title)[:2] == [x, y])
 
 
 class Mouse:
@@ -198,19 +198,16 @@ def allow(daemon, *args):
     known = {w[0] for w in windows()}
     asking = subprocess.Popen([BIN + "/deskweave", *args], stdout=subprocess.DEVNULL,
                               env={k: v for k, v in {**os.environ, **daemon.env}.items() if v is not None})
-    title, x, y, w, _h = wait("the question of GNOME", lambda: next(
-        (w for w in windows() if w[0] not in known and w[3] > 100), None))
+    asks = lambda: next((w for w in windows() if w[0] not in known and w[3] > 100), None)
+    wait("question of GNOME", asks)
+    time.sleep(1)  # it is drawn, and takes clicks
+    title, x, y, w, _h = asks()
     # The switch "Allow", then the button "Share" at the top.
-    switch = (x + w - 80, y + (157 if "Remote" in title else 123))
-    share = (x + w - 40, y + 24)
-
-    def answered():
-        for place in switch, share:
-            mouse.to(*place)
-            time.sleep(0.4)  # the switch moves, and the button is grey until then
-            mouse.click()
-        return comes(lambda: frame(title) is None, 2)
-    wait("an end of the question", answered)
+    for place in (x + w - 80, y + (157 if "Remote" in title else 123)), (x + w - 40, y + 24):
+        mouse.to(*place)
+        mouse.click()
+        time.sleep(0.4)  # the switch moves, and the button is grey until then
+    wait("end of the question", lambda: frame(title) is None)
     asking.wait(30)
 
 
@@ -280,13 +277,13 @@ def main():
             return js("!Main.layoutManager._startingUp")
         except (GLib.Error, RuntimeError):
             return False  # it has its name before it can answer
-    wait("the end of its start", is_up, 60)
+    wait("end of its start", is_up, 60)
     version = call(SHELL, "/org/gnome/Shell", "org.freedesktop.DBus.Properties", "Get", "(ss)", SHELL, "ShellVersion")
     log("GNOME Shell", version[0])
     for key in "enable-hot-corners", "enable-animations":
         subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", key, "false"], check=True)
     js("Main.overview.hide(); 1")
-    wait("the desktop", lambda: not js("Main.overview.visible"))
+    wait("desktop", lambda: not js("Main.overview.visible"))
     env = {name: js(f"imports.gi.GLib.getenv('{name}')") or "" for name in ("DISPLAY", "XAUTHORITY")}
     env["WAYLAND_DISPLAY"] = "wayland-try"
     subprocess.run(["dbus-update-activation-environment", "XDG_CURRENT_DESKTOP=GNOME", "XDG_SESSION_TYPE=wayland",
@@ -294,7 +291,7 @@ def main():
     # XWayland runs only while a program uses it. The clipboard does that in a real session, and is off here.
     start("x11", [sys.executable, __file__, "window", "x11"], **env, GDK_BACKEND="x11")
     start("window", [sys.executable, __file__, "window", "window"], **env, GDK_BACKEND="wayland")
-    wait("the windows", lambda: frame("window") and frame("x11"), 40)
+    wait("windows", lambda: frame("window") and frame("x11"), 40)
     mouse = Mouse()
 
     start("xvfb", ["Xvfb", ":77", "-screen", "0", "1280x800x24", "-nolisten", "tcp"])
@@ -302,12 +299,12 @@ def main():
     a = Daemon("A", 1826, **env)
     b = Daemon("B", 1827, DISPLAY=":77", WAYLAND_DISPLAY=None, XDG_SESSION_TYPE="x11")
     a.cli("connect", f"127.0.0.1:{b.port}")
-    wait("a link", lambda: a.peer("connected") and b.peer("connected"))
+    wait("link", lambda: a.peer("connected") and b.peer("connected"))
     id_a, id_b = b.peer("device_id") or b.peer("id"), a.peer("device_id") or a.peer("id")
     a.cli("pair", id_b)
-    wait("the question", lambda: b.peer("pair_state") == "requested_by_peer")
+    wait("question", lambda: b.peer("pair_state") == "requested_by_peer")
     b.cli("accept", id_a)
-    wait("a pair", lambda: a.peer("paired") and b.peer("paired"))
+    wait("pair", lambda: a.peer("paired") and b.peer("paired"))
     b.cli("allow", id_a, "be-controlled")
     a.cli("kvm", "place", id_b, "right")
     allow(a, "allow", id_b, "be-controlled")

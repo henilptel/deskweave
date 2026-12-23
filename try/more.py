@@ -118,8 +118,11 @@ def frozen():
     for _i in range(6):
         mouse.by(10, 5)
         pump(0.02)
+    log("before the push:", strips_there())
     pushing("right")
-    pump(0.4)
+    for _i in range(8):
+        pump(0.05)
+        log("pushing:", strips_there())
     mouse.stop()
     a.p.send_signal(19)
     log("frozen, strips:", strips_there())
@@ -167,15 +170,15 @@ def panel(way):
 
 
 def strips_there():
-    """The see-through windows that are on the X server now."""
+    """The windows on the X server now that GNOME does not manage."""
     found = []
     for w in lister.d.screen().root.query_tree().children:
         try:
             g, t = w.get_geometry(), w.get_attributes()
-            if t.override_redirect and t.map_state and 6 in (g.width, g.height):
-                found.append([g.x, g.y, g.width, g.height])
-        except Exception:
-            pass
+            if t.map_state:
+                found.append([g.x, g.y, g.width, g.height, t.override_redirect])
+        except Exception as e:
+            found.append(repr(e)[:60])
     return found
 
 

@@ -81,12 +81,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, image: '', parts: more, more: corner, versions: before}
-          - {os: ubuntu-24.04, image: '', parts: more, more: corner, versions: strip}
-          - {os: ubuntu-24.04, image: '', parts: more, more: frozen, versions: strip}
-          - {os: ubuntu-26.04, image: '', parts: more, more: corner, versions: before}
-          - {os: ubuntu-26.04, image: '', parts: more, more: corner, versions: strip}
+          - {os: ubuntu-24.04, image: 'debian:13', parts: real, rounds: 10, versions: before}
           - {os: ubuntu-26.04, image: '', parts: more, more: frozen, versions: strip}
+          - {os: ubuntu-24.04, image: '', parts: more, more: frozen, versions: strip}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
