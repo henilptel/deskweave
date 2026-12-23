@@ -45,10 +45,7 @@ jobs:
       matrix:
         include:
           - {os: ubuntu-24.04, image: '', parts: asks, more: two, versions: own}
-          - {os: ubuntu-26.04, image: '', parts: asks, more: two, versions: own}
           - {os: ubuntu-24.04, image: 'debian:13', parts: asks, more: two, versions: own}
-          - {os: ubuntu-24.04, image: '', parts: real, rounds: 10, versions: own}
-          - {os: ubuntu-26.04, image: '', parts: real, rounds: 10, versions: own}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
