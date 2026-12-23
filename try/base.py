@@ -185,9 +185,14 @@ if os.environ.get("PART") == "no-xwayland":
     keep = ["%s=%s" % (k, os.environ[k]) for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")]
     as_unit = ["env", "-u", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR=/run/user/%d" % os.getuid(),
                "systemd-run", "--user", "--scope", "-q", "--", "env"] + keep
+for features in [os.environ.get("FEATURES")]:
+    if features:
+        subprocess.run(["gsettings", "set", "org.gnome.mutter", "experimental-features", features], check=True)
+if "dock" in os.environ.get("MORE", ""):
+    subprocess.run(["gsettings", "set", "org.gnome.shell", "enabled-extensions", "['ubuntu-dock@ubuntu.com']"], check=True)
 helped = subprocess.run(["gnome-shell", "--help"], capture_output=True, text=True).stdout
 shell = subprocess.Popen(
-    as_unit + ["gnome-shell", "--headless"] + ["--wayland"] * ("--wayland " in helped) + [ "--unsafe-mode", "--virtual-monitor", "%dx%d" % (W, H)] + ["--virtual-monitor", "%dx%d" % (W, H)] * (os.environ.get("PARTS") == "wrong") + [
+    as_unit + ["gnome-shell", "--headless"] + ["--wayland"] * ("--wayland " in helped) + [ "--unsafe-mode", "--virtual-monitor", os.environ.get("SIZE") or "%dx%d" % (W, H)] + ["--virtual-monitor", os.environ.get("SIZE2") or "%dx%d" % (W, H)] * (os.environ.get("PARTS") == "wrong" or "two" in os.environ.get("MORE", "")) + [
      "--wayland-display", "wayland-try"], stdout=shell_log, stderr=subprocess.STDOUT)
 bus = Gio.bus_get_sync(Gio.BusType.SESSION)
 

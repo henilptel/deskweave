@@ -76,6 +76,9 @@ const AWAY: i16 = 40;
 
 impl Strip {
     fn show(conn: &RustConnection, screen: &Screen, edge: Edge) -> Result<(), String> {
+        if std::env::var_os("NO_STRIP").is_some() {
+            return Ok(());
+        }
         let monitors = conn.randr_get_monitors(screen.root, true).map_err(text)?;
         let depth = screen.allowed_depths.iter().find(|d| d.depth == 32);
         let visual = depth.and_then(|d| {
@@ -156,6 +159,9 @@ pub async fn held_at_home(
     });
     let strip = match tokio::time::timeout(limit, ask).await {
         Ok(Ok(Ok(Ok((true, _))))) => return Ok(Home::Held(None)),
+        Ok(Ok(Ok(Ok((false, _))))) if std::env::var_os("NO_STRIP").is_some() => {
+            return Ok(Home::Free);
+        }
         Ok(Ok(Ok(Ok((false, strip))))) => strip,
         Ok(Ok(Ok(Err(e)))) => return Err(e),
         _ => return Err("no answer in time".to_owned()),
@@ -308,6 +314,9 @@ async fn ask(number: u16, screen: usize, edge: Edge) -> Result<(bool, Strip), St
 /// XWayland believes that the pointer is where an X11 window saw it last. If that is in the strip, it
 /// would say "entered" at once. Only its own belief is changed, the pointer stays.
 fn aside(conn: &RustConnection, screen: &Screen, old: &QueryPointerReply) -> Result<(), String> {
+    if std::env::var_os("NO_STRIP").is_some() {
+        return Ok(());
+    }
     let near = |at: i16, end: u16| at < AWAY || i32::from(at) > i32::from(end) - i32::from(AWAY);
     let inside = |at: i16, end: u16| {
         if near(at, end) {

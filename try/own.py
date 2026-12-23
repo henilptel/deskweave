@@ -523,6 +523,21 @@ try:
     for key in ("enable-hot-corners", "enable-animations"):
         subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", key, "false"], check=True)
     overview(False)
+    if os.environ.get("SCALE") or "two" in os.environ.get("MORE", ""):
+        dc = ("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig")
+        serial, monitors, _l, props = call(*dc, "GetCurrentState")
+        want = float(os.environ.get("SCALE") or 1)
+        logical = []
+        for i, m in enumerate(monitors):
+            mode = m[1][0]
+            scale = min(mode[5], key=lambda s: abs(s - want))
+            log("monitor", m[0], mode[:4], "scales", mode[5], "->", scale)
+            logical.append(((0, 1280)[i], (0, 100)[i], scale, 0, i == 0, [(m[0][0], mode[0], {})]))
+        try:
+            call(*dc, "ApplyMonitorsConfig", "(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, logical, {}))
+        except GLib.Error as e:
+            answer("m0", "the screens", "NOT ACCEPTED %s" % e.message)
+        pump(2)
     env = dict(os.environ, WAYLAND_DISPLAY="wayland-try", GDK_BACKEND="wayland", GSK_RENDERER="cairo")
     x11_name = js("imports.gi.GLib.getenv('DISPLAY')")
     os.environ["XAUTHORITY"] = js("imports.gi.GLib.getenv('XAUTHORITY')") or ""
@@ -541,6 +556,12 @@ try:
     eis.append(hand)
     wait("a keyboard to send Escape with", lambda: hand.keyboard and hand.pointer)
     arrange()
+    if "more" in PARTS:
+        NO_X, VERSION = False, os.environ.get("VERSIONS", "strip").split()[0]
+        exec(compile(open(HERE + "/real.py").read(), "real.py", "exec"), globals())
+        edge = type("NoEdge", (), {"active": False})()
+        exec(compile(open(HERE + "/more.py").read(), "more.py", "exec"), globals())
+        raise SystemExit
     if "real" in PARTS:
         NO_X = False
         exec(compile(open(HERE + "/real.py").read(), "real.py", "exec"), globals())

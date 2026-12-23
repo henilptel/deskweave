@@ -1,0 +1,253 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""The strip in unusual places: scaled screens, two unequal ones, top bar, dock, full screen, a program that stands still."""
+MORE = os.environ.get("MORE", "").split()
+WAYS = {"right": (4, 0), "left": (-4, 0), "top": (0, -4), "bottom": (0, 4)}
+
+
+def pushing(way):
+    dx, dy = WAYS[way]
+
+    def work():
+        due = time.monotonic()
+        while mouse.pushing:
+            mouse.by(dx, dy)
+            due = max(due + 0.002, time.monotonic() - 0.002)
+            time.sleep(max(0, due - time.monotonic()))
+    mouse.pushing = True
+    mouse.thread = threading.Thread(target=work, daemon=True)
+    mouse.thread.start()
+
+
+def push_bare(what, way, start, times=5):
+    ms = []
+    for _ in range(times):
+        mouse.to(*start)
+        pump(0.6)
+        n, t = a.count("kvm: driving"), time.monotonic()
+        pushing(way)
+        if wait("driving", lambda: a.count("kvm: driving") > n, 3, must=False):
+            ms.append((time.monotonic() - t) * 1000)
+        mouse.stop()
+        go_home(a)
+    answer("m1", what + ": the bare pointer crosses", "%d of %d, median %.0f ms, max %.0f" % (
+        len(ms), times, statistics.median(ms or [0]), max(ms or [0])))
+
+
+def push_held(what, way, hold, over, times=5):
+    """`hold` takes something; `over` moves along the edge before the push."""
+    crossed = hung = broken = 0
+    for _ in range(times):
+        try:
+            hold()
+            if over:
+                mouse.to(*over)
+            n = a.count("kvm: driving")
+            pushing(way)
+            pump(0.9)
+            crossed += a.count("kvm: driving") > n
+            mouse.stop()
+            mouse.button(False)
+            pump(0.5)
+            go_home(a)
+            pump(0.2)
+            hung += hangs("window" if hold is drag_window else "marking")
+        except Exception as e:
+            broken += 1
+            log("BROKEN", what, e)
+            mouse.stop()
+            mouse.button(False)
+            go_home(a)
+        clean()
+        arrange()
+    answer("m2", what + ": held", "crossed %d of %d, hangs %d, broken %d" % (crossed, times, hung, broken))
+
+
+def win(title, code):
+    js("(() => { const w = global.get_window_actors().map(a => a.meta_window).find(w => w.title === '%s'); %s; return 1; })()" % (title, code))
+    pump(0.6)
+
+
+def both(what, way="right", start=(1200, 650), over=None, times=5):
+    push_bare(what, way, start, times)
+    push_held(what + ", window", way, drag_window, over, times)
+    push_held(what + ", marking", way, lambda: fresh(marks), over, times)
+
+
+def click_after(what, way, delays=(0, 5, 20, 100)):
+    """Marked text is held at the edge and let go, and then the same place is clicked."""
+    got = []
+    for ms in delays:
+        for _ in range(3):
+            place("marks", 920, 330)
+            x, y, _w, _h = frame("marks")
+            mouse.to(x + 60, y + 80)
+            mouse.do("NotifyPointerButton", "(ib)", (LEFT, True))
+            for _i in range(6):
+                mouse.by(10, 5)
+                pump(0.02)
+            pushing(way)
+            pump(0.4)
+            mouse.stop()
+            mouse.do("NotifyPointerButton", "(ib)", (LEFT, False))
+            n = marks.count("raw-press")
+            time.sleep(ms / 1000)
+            mouse.do("NotifyPointerButton", "(ib)", (LEFT, True))
+            mouse.do("NotifyPointerButton", "(ib)", (LEFT, False))
+            pump(0.3)
+            got.append((ms, marks.count("raw-press") - n))
+            clean()
+            arrange()
+            pump(1.2)
+    answer("m3", what + ": a click at the edge so many ms after letting go: presses that the program got",
+           " ".join("%d:%d" % g for g in got))
+
+
+def frozen():
+    place("marks", 920, 330)
+    x, y, _w, _h = frame("marks")
+    mouse.to(x + 60, y + 80)
+    mouse.do("NotifyPointerButton", "(ib)", (LEFT, True))
+    for _i in range(6):
+        mouse.by(10, 5)
+        pump(0.02)
+    pushing("right")
+    pump(0.4)
+    mouse.stop()
+    a.p.send_signal(19)
+    at = mouse.where()
+    mouse.do("NotifyPointerButton", "(ib)", (LEFT, False))
+    pump(0.1)
+
+    def clicks(where):
+        mouse.to(*where)
+        n = marks.count("raw-press")
+        for _ in range(3):
+            mouse.button(True)
+            mouse.button(False)
+        pump(0.2)
+        return marks.count("raw-press") - n
+    edge_, near, far = clicks((1278, 500)), clicks((1272, 500)), clicks((1100, 500))
+    a.p.send_signal(18)
+    pump(0.5)
+    answer("m4", "frozen while the strip is there: of 3 clicks at the last pixel, 8 px inside, far",
+           "%s %s %s; after it goes on: %s; it was at %s" % (edge_, near, far, clicks((1278, 500)), at))
+    clean()
+    arrange()
+
+
+def panel(way):
+    a.cli("kvm", "place", idb, way)
+    pump(0.5)
+    ok = 0
+    for _ in range(5):
+        mouse.to(640, 300)
+        pump(0.6)
+        n = a.count("kvm: driving")
+        pushing("top")
+        wait("driving", lambda: a.count("kvm: driving") > n, 1, must=False)
+        mouse.stop()
+        go_home(a)
+        mouse.to(640, 2)
+        mouse.button(True)
+        mouse.button(False)
+        pump(0.4)
+        ok += bool(js("Main.panel.statusArea.dateMenu.menu.isOpen"))
+        js("Main.panel.statusArea.dateMenu.menu.close(); 1")
+        pump(0.4)
+    answer("m5", "edge %s: the clock in the top bar opens by a click at its upper pixels" % way, "%d of 5" % ok)
+
+
+def corner(way):
+    subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "enable-hot-corners", "true"], check=True)
+    a.cli("kvm", "place", idb, way)
+    pump(0.5)
+    ok = 0
+    for _ in range(5):
+        overview(False)
+        mouse.to(300, 300)
+        pump(0.6)
+        for _i in range(60):
+            mouse.by(-12, -12)
+            time.sleep(0.004)
+        pump(0.7)
+        ok += bool(js("Main.overview.visible"))
+        go_home(a)
+    overview(False)
+    subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "enable-hot-corners", "false"], check=True)
+    answer("m6", "edge %s: the hot corner opens the overview" % way, "%d of 5" % ok)
+
+
+a, b = pair(VERSION, True)
+idb = a.device("device_id") or a.device("id")
+try:
+    arrange()
+    log("screens:", js("Main.layoutManager.monitors.map(m => [m.x, m.y, m.width, m.height, m.geometry_scale])"))
+    x = lister.d.screen()
+    log("X screen:", x.width_in_pixels, x.height_in_pixels)
+    if "scale" in MORE:
+        both("scale %s" % os.environ.get("SCALE"))
+        place("x11", 1000, 440)
+        push_bare("scale %s, over an X11 window" % os.environ.get("SCALE"), "right", (1200, 550))
+        a.cli("kvm", "place", idb, "bottom")
+        pump(0.5)
+        both("scale %s, bottom" % os.environ.get("SCALE"), "bottom", (1200, 600))
+    if "two" in MORE:
+        for what, start in (("upper part of the left screen", (1200, 50)), ("lower part of the left screen", (1200, 650)),
+                            ("right screen", (2200, 300))):
+            place("x11", 1000, 440)
+            both(what, "right", start, (start[0] - 100, start[1]))
+            place("x11", 1000, 440)
+            push_bare(what + ", over an X11 window", "right", start)
+        mouse.to(1200, 300)
+        n = a.count("kvm: driving")
+        pushing("right")
+        pump(0.15)
+        mouse.stop()
+        answer("m7", "between the screens nothing crosses", "%s, at %s" % (a.count("kvm: driving") == n, mouse.where()[:2]))
+        go_home(a)
+    if "places" in MORE:
+        both("plain")
+        click_after("right", "right")
+        frozen()
+        win("marks", "w.make_fullscreen()")
+        push_bare("full screen", "right", (1200, 650))
+        win("marks", "w.make_fullscreen()")
+        push_held("full screen, marking", "right", lambda: (win("marks", "w.make_fullscreen(); w.raise()"), mark_text(marks)), None)
+        win("marks", "w.unmake_fullscreen()")
+        arrange()
+        a.cli("kvm", "place", idb, "top")
+        pump(0.5)
+        push_bare("top", "top", (640, 300))
+        push_held("top, marking", "top", lambda: fresh(marks), (500, 100))
+        push_held("top, window", "top", drag_window, (800, 100))
+        for way in ("top", "right"):
+            panel(way)
+        for way in ("right", "top", "left"):
+            corner(way)
+    if "dock" in MORE:
+        log("dock:", js("Object.keys(Main.extensionManager._extensions).join()"), js("JSON.stringify(Main.layoutManager.primaryMonitor.width)"))
+        shot("dock")
+        a.cli("kvm", "place", idb, "left")
+        pump(0.5)
+        both("left, with a dock", "left", (300, 400), (200, 400))
+        ok = 0
+        for _ in range(5):
+            n = a.count("kvm: driving")
+            mouse.to(300, 690)
+            pushing("left")
+            wait("driving", lambda: a.count("kvm: driving") > n, 1, must=False)
+            mouse.stop()
+            go_home(a)
+            mouse.to(1, 690)
+            mouse.button(True)
+            mouse.button(False)
+            pump(0.8)
+            ok += bool(js("Main.overview.visible"))
+            overview(False)
+        answer("m8", "a click on the dock at its outer pixels right after coming home", "%d of 5" % ok)
+    answer("m9", "the strip was given up; no answer in time", "%d; %d" % (
+        a.count("does not say whether a window"), a.count("no answer in time")))
+finally:
+    for d in (a, b):
+        d.p.terminate()
+        d.p.wait(10)
