@@ -152,8 +152,6 @@ def asks(version):
         scene2(version, a, "the second screen comes", lambda: screens(True))
         scene2(version, a, "nothing happens", lambda: None)
         home_when(version, a, "Ctrl twice", keys_home)
-        home_when(version, a, "a screen goes", lambda: screens(False), lambda: None)
-        scene2(version, a, "the screen comes back", lambda: screens(True))
         home_when(version, a, "the portal stands still, then Ctrl twice", lambda: (kill("libexec/xdg-desktop-portal$", "-STOP")(), pump(0.1), keys_home()))
         kill("libexec/xdg-desktop-portal$", "-CONT")()
         scene2(version, a, "  allowed again", lambda: allow(a, idb))
@@ -164,6 +162,8 @@ def asks(version):
         home_when(version, a, "locked", lambda: (inhibit(True), pump(0.3), inhibit(False), globals().update(mouse=Mouse())), lambda: allow(a, idb))
         mouse.to(1200, 650)
         rest(a, version, "at the end")
+        home_when(version, a, "a screen goes", lambda: screens(False), lambda: None)
+        scene2(version, a, "the screen comes back", lambda: screens(True))
         home_when(version, a, "Weave is killed", lambda: a.p.kill())
     except Exception as e:
         traceback.print_exc()
@@ -181,8 +181,10 @@ def asks(version):
 watcher = subprocess.Popen("exec dbus-monitor --session \"interface='org.freedesktop.portal.InputCapture'\" "
                            "\"interface='org.freedesktop.portal.Session'\" \"interface='org.freedesktop.impl.portal.Session'\" "
                            "\"interface='org.freedesktop.portal.Request'\" > %s/bus.txt 2>&1" % OUT, shell=True)
-for version in os.environ.get("VERSIONS", "strip own").split():
-    asks(version)
-watcher.terminate()
-print("--- bus")
-print(open(OUT + "/bus.txt", errors="replace").read()[:120000])
+try:
+    for version in os.environ.get("VERSIONS", "strip own").split():
+        asks(version)
+finally:
+    watcher.terminate()
+    print("--- bus")
+    print(open(OUT + "/bus.txt", errors="replace").read()[:120000])
