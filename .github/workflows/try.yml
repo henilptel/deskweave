@@ -1,0 +1,32 @@
+name: try
+on: push
+permissions:
+  contents: read
+env:
+  WINDOWS_FEATURES: mdns,notifications,icon,files,clipboard,kvm
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      DESKWEAVE_TEST_KVM: windows
+      PYTHONUTF8: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0 }
+      - run: |
+          git checkout -f 140a425
+          cargo build -p deskweave --release --locked --no-default-features --features $env:WINDOWS_FEATURES --target-dir target/before
+          git checkout -f $env:GITHUB_SHA
+      - run: cargo build -p deskweave --release --locked --no-default-features --features $env:WINDOWS_FEATURES --target-dir target/with
+      - run: "'SIZE before {0} after {1}' -f (Get-Item target/before/release/deskweaved.exe).Length, (Get-Item target/with/release/deskweaved.exe).Length"
+      - run: |
+          python -c "p='crates/deskweave/src/kvm/sending.rs'; s=open(p,encoding='utf8').read(); a='self.backend.listen(true);'; assert s.count(a)==1; open(p,'w',encoding='utf8',newline='').write(s.replace(a,''))"
+          cargo build -p deskweave --release --locked --no-default-features --features $env:WINDOWS_FEATURES --target-dir target/without
+          git checkout -- crates
+          Get-Content benchhere/bench.rs | Add-Content crates/deskweave/tests/kvm/windows.rs
+      - run: cargo test -p deskweave --locked --no-default-features --features $env:WINDOWS_FEATURES --test kvm -- --test-threads=1 --nocapture bench_how
