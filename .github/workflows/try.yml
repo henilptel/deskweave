@@ -1,0 +1,25 @@
+name: try
+on: push
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo test -p deskweave --lib --locked --no-run
+      - run: cargo test -p deskweave --lib --locked -- --nocapture a_check_ends without_our_address after_sleep_each
+      - run: cargo test -p deskweave --lib --locked
+      - name: Planted mistakes, each has to be noticed
+        run: |
+          f=crates/deskweave/src/link.rs; cp $f keep; bad=0
+          try() { cmp -s $f keep && { echo "SAME: $1"; bad=1; }; if cargo test -p deskweave --lib --locked a_check_ends > out 2>&1; then echo "NOT NOTICED: $1"; bad=1; else echo "noticed: $1"; grep -A2 panicked out || { tail -20 out; bad=1; }; fi; cp keep $f; }
+          sed -i '' 's/info.tcpi_flags & LOSS_RECOVERY != 0/false/' $f; try 'never gone'
+          exit $bad
