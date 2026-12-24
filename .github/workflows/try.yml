@@ -1,0 +1,63 @@
+name: try
+on:
+  push:
+    branches: [try/windows]
+permissions:
+  contents: read
+
+env:
+  # A cache download can hang. After this time a job goes on without it; the default is 10 minutes.
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+  # Give up on a request that hangs after 10 s and ask again. By default one that finds no DNS server
+  # takes 30 s, and a job on a Mac lost 97 s that way.
+  CARGO_HTTP_TIMEOUT: 10
+  CARGO_NET_RETRY: 10
+  # What works on Windows so far. scripts/ci_plan.py knows which files the others need.
+  WINDOWS_FEATURES: mdns,notifications,icon
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      todo: ${{ steps.plan.outputs.todo }}
+      stored: ${{ steps.plan.outputs.stored }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: python3 scripts/ci_plan.py --self-test
+      - run: python3 scripts/release.py --self-test
+      - id: plan
+        run: python3 scripts/ci_plan.py | tee -a "$GITHUB_OUTPUT"
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+
+  windows-tests:
+    needs: plan
+    if: fromJSON(needs.plan.outputs.todo)['windows-tests']
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/[0-9]*
+            ~/.rustup/update-hashes
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-toolchain-v2-${{ hashFiles('rust-toolchain.toml') }}
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+          save-if: true
+      - run: ./scripts/windows-tests.ps1 $env:WINDOWS_FEATURES
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: rust-toolchain.toml
+          key: ${{ fromJSON(needs.plan.outputs.todo)['windows-tests'] }}
+
