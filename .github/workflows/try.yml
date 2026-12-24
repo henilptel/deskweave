@@ -1,0 +1,124 @@
+name: try
+on: push
+permissions:
+  contents: read
+env:
+  WINDOWS_FEATURES: mdns,notifications,icon,files,clipboard,kvm
+  CARGO_TERM_COLOR: never
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/[0-9]*
+            ~/.rustup/update-hashes
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-toolchain-v2-${{ hashFiles('rust-toolchain.toml') }}
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p deskweave -p deskweave-core --all-targets --locked --no-default-features -- -D warnings
+      - run: cargo clippy -p deskweave -p deskweave-core --all-targets --locked --no-default-features --features $env:WINDOWS_FEATURES -- -D warnings
+      - run: cargo clippy -p deskweave --all-targets --locked --no-default-features --features files -- -D warnings
+      - run: cargo build -p deskweave --release --locked --no-default-features --features $env:WINDOWS_FEATURES
+      - run: (Get-Item target/release/deskweaved.exe, target/release/deskweave.exe).Length
+      - run: ./scripts/budget.ps1 target/release
+
+  before:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: git checkout 6a6c22ca3a2f29487ad3f745a52774c9a7569b63
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/[0-9]*
+            ~/.rustup/update-hashes
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-toolchain-v2-${{ hashFiles('rust-toolchain.toml') }}
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build -p deskweave --release --locked --no-default-features --features $env:WINDOWS_FEATURES
+      - run: (Get-Item target/release/deskweaved.exe, target/release/deskweave.exe).Length
+      - run: ./scripts/budget.ps1 target/release
+  windows-tests:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/[0-9]*
+            ~/.rustup/update-hashes
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-toolchain-v2-${{ hashFiles('rust-toolchain.toml') }}
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: ./scripts/windows-tests.ps1 $env:WINDOWS_FEATURES
+
+  windows-arm-tests:
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/[0-9]*
+            ~/.rustup/update-hashes
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-toolchain-v2-${{ hashFiles('rust-toolchain.toml') }}
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: ./scripts/windows-tests.ps1 $env:WINDOWS_FEATURES
+
+  windows-window:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/[0-9]*
+            ~/.rustup/update-hashes
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-toolchain-v2-${{ hashFiles('rust-toolchain.toml') }}
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt -p deskweave-ui --check
+      - run: cargo clippy -p deskweave-ui --all-targets --profile drawn --locked -- -D warnings
+      - run: cargo build -p deskweave --release --locked --no-default-features --features $env:WINDOWS_FEATURES
+      - run: cargo test -p deskweave-ui --profile drawn --locked
+        env:
+          DESKWEAVED: ${{ github.workspace }}\target\release\deskweaved.exe
+      - run: cargo build -p deskweave-ui --bins --profile window --locked
+      - run: Copy-Item target/release/deskweave.exe, target/release/deskweaved.exe target/window
+      - run: ./scripts/budget.ps1 target/window -Window
+      # To try by hand: put all three in one folder, then a double click on deskweave-ui.exe.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deskweave-windows
+          path: target/window/*.exe
+          retention-days: 14
+          if-no-files-found: error
+
+  # Like `macos-arm-tests`: only in a full run. It stores no builds, because all together have 10 GB.
