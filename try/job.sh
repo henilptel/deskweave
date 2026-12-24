@@ -14,6 +14,7 @@ $SUDO apt-get install -y -qq --no-install-recommends gnome-shell xwayland xvfb d
   python3-gi gir1.2-gtk-4.0 python3-xlib libei1 dconf-gsettings-backend pipewire wireplumber \
   xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-gtk libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core > /tmp/apt.log 2>&1 || { tail -30 /tmp/apt.log; exit 1; }
 case "${MORE:-}" in *dock*) $SUDO apt-get install -y -qq --no-install-recommends gnome-shell-extension-ubuntu-dock > /tmp/apt.log 2>&1 ;; esac
+case "${PARTS:-}" in *managers*) $SUDO apt-get install -y -qq --no-install-recommends nautilus thunar gir1.2-gdkpixbuf-2.0 gnome-shell-extension-desktop-icons-ng > /tmp/apt.log 2>&1 || tail -20 /tmp/apt.log; dpkg-query -W nautilus thunar gnome-shell-extension-desktop-icons-ng ;; esac
 dpkg-query -W gnome-shell xwayland xdg-desktop-portal xdg-desktop-portal-gnome libei1 'libmutter-1*' libgtk-4-1
 if [ -z "$SUDO" ]; then
   # GNOME Shell 51 does not start without a system bus.

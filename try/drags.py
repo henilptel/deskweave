@@ -253,4 +253,5 @@ def drags(version):
             d.p.wait(10)
 
 
-drags("own")
+if "managers" not in PARTS:
+    drags("own")

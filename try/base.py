@@ -190,6 +190,13 @@ for features in [os.environ.get("FEATURES")]:
         subprocess.run(["gsettings", "set", "org.gnome.mutter", "experimental-features", features], check=True)
 if "dock" in os.environ.get("MORE", ""):
     subprocess.run(["gsettings", "set", "org.gnome.shell", "enabled-extensions", "['ubuntu-dock@ubuntu.com']"], check=True)
+if "ding" in os.environ.get("MORE", ""):
+    home = os.environ["HOME"]
+    os.makedirs(home + "/Desktop"), os.makedirs(home + "/.config", exist_ok=True)
+    open(home + "/.config/user-dirs.dirs", "w").write('XDG_DESKTOP_DIR="$HOME/Desktop"\n')
+    for name, size in {"a.txt": 10, "big one.bin": 3 << 20, "c%20.dat": 200000, "d \u00fcber #1.txt": 5000, "e.txt": 0}.items():
+        open(home + "/Desktop/" + name, "wb").write(os.urandom(size))
+    subprocess.run(["gsettings", "set", "org.gnome.shell", "enabled-extensions", "['ding@rastersoft.com']"], check=True)
 helped = subprocess.run(["gnome-shell", "--help"], capture_output=True, text=True).stdout
 shell = subprocess.Popen(
     as_unit + ["gnome-shell", "--headless"] + ["--wayland"] * ("--wayland " in helped) + [ "--unsafe-mode", "--virtual-monitor", os.environ.get("SIZE") or "%dx%d" % (W, H)] + ["--virtual-monitor", os.environ.get("SIZE2") or "%dx%d" % (W, H)] * (os.environ.get("PARTS") == "wrong" or "two" in os.environ.get("MORE", "")) + [

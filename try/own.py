@@ -556,11 +556,13 @@ try:
     eis.append(hand)
     wait("a keyboard to send Escape with", lambda: hand.keyboard and hand.pointer)
     arrange()
-    if "drags" in PARTS:
+    if "drags" in PARTS or "managers" in PARTS:
         NO_X = False
         exec(compile(open(HERE + "/real.py").read(), "real.py", "exec"), globals())
         edge = type("NoEdge", (), {"active": False})()
         exec(compile(open(HERE + "/drags.py").read(), "drags.py", "exec"), globals())
+        if "managers" in PARTS:
+            exec(compile(open(HERE + "/managers.py").read(), "managers.py", "exec"), globals())
         raise SystemExit
     if "real" in PARTS:
         NO_X = False

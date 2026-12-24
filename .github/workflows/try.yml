@@ -40,10 +40,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, parts: ci}
-          - {os: ubuntu-24.04, image: '', parts: drags, versions: own}
-          - {os: ubuntu-26.04, parts: ci}
-          - {os: ubuntu-26.04, image: '', parts: drags, versions: own}
+          - {os: ubuntu-24.04, image: '', parts: managers, versions: own, more: files}
+          - {os: ubuntu-24.04, image: '', parts: managers, versions: own, more: ding}
+          - {os: ubuntu-26.04, image: '', parts: managers, versions: own, more: files}
+          - {os: ubuntu-26.04, image: '', parts: managers, versions: own, more: ding}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
