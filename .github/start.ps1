@@ -2,6 +2,7 @@ $ErrorActionPreference = 'Stop'
 $env:DESKWEAVE_DISCOVERY_TARGETS = ''
 $base = Join-Path ([IO.Path]::GetTempPath()) 'dws'
 $late = 0
+"RESULT an empty handle counts as: $([bool][IntPtr]::Zero)"
 foreach ($n in 1..40) {
     # Odd numbers: programs that Windows has never seen in this place. Even ones: the same again.
     $folder = if ($n % 2) { (New-Item -ItemType Directory "$base\p$n").FullName } else { "$base\p$($n - 1)" }
@@ -13,7 +14,7 @@ foreach ($n in 1..40) {
     $p = Start-Process "$folder\deskweave-ui.exe" -PassThru
     $null = $p.Handle
     $started = $clock.ElapsedMilliseconds
-    while (!$p.MainWindowHandle -and $clock.Elapsed.TotalSeconds -lt 20) { Start-Sleep -Milliseconds 10; $p.Refresh() }
+    while ($p.MainWindowHandle -eq [IntPtr]::Zero -and $clock.Elapsed.TotalSeconds -lt 20) { Start-Sleep -Milliseconds 5; $p.Refresh() }
     $shown = $clock.ElapsedMilliseconds
     $cpu = [int]$p.TotalProcessorTime.TotalMilliseconds
     $d = $null
