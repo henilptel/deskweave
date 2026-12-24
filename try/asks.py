@@ -273,6 +273,12 @@ try:
     for version in os.environ.get("VERSIONS", "strip own").split():
         if "only" not in MORE:
             asks(version)
+        if "dead" in MORE:
+            a, b = pair(version, True)
+            idb = a.device("device_id") or a.device("id")
+            for n in range(3):
+                home_when(version, a, "the portal is killed, %d" % n, kill("libexec/xdg-desktop-portal$"), lambda: allow(a, idb))
+            a.p.terminate(), b.p.terminate()
         if "stuck" in MORE:
             stuck(version)
 finally:

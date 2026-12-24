@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 8f24d40..fc385c0 100644
+index 8f24d40..40a18d4 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -948,6 +948,7 @@ dependencies = [
@@ -10,7 +10,19 @@ index 8f24d40..fc385c0 100644
   "ring",
   "rustls",
   "serde",
-@@ -5010,6 +5011,7 @@ version = "1.29.3"
+@@ -969,8 +970,11 @@ dependencies = [
+ name = "deskweave-core"
+ version = "0.1.0"
+ dependencies = [
++ "log",
+  "serde",
+  "serde_json",
++ "tokio",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -5010,6 +5014,7 @@ version = "1.29.3"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
  dependencies = [
@@ -43,6 +55,877 @@ index d5dd0bd..f37cea1 100644
  
  # The window: all small, which saves 1.6 MB. Sending files still takes about 100 ms of processor time in 10 s.
  [profile.window]
+diff --git a/crates/deskweave-core/Cargo.toml b/crates/deskweave-core/Cargo.toml
+index eac98d0..0ae2dd7 100644
+--- a/crates/deskweave-core/Cargo.toml
++++ b/crates/deskweave-core/Cargo.toml
+@@ -10,3 +10,14 @@ publish = false
+ [dependencies]
+ serde = { version = "=1.0.230", features = ["derive"] }
+ serde_json = "=1.0.157"
++
++[target.'cfg(windows)'.dependencies]
++windows-sys = { version = "=0.61.2", features = [
++    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem",
++    "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading",
++] }
++
++# For the tests of the control pipe.
++[target.'cfg(windows)'.dev-dependencies]
++log = "=0.4.35"
++tokio = { version = "=1.55.0", default-features = false, features = ["rt", "net", "io-util", "time", "macros", "sync"] }
+diff --git a/crates/deskweave-core/src/lib.rs b/crates/deskweave-core/src/lib.rs
+index 0204563..cf29059 100644
+--- a/crates/deskweave-core/src/lib.rs
++++ b/crates/deskweave-core/src/lib.rs
+@@ -5,5 +5,7 @@ pub mod name;
+ #[cfg(test)]
+ mod name_test;
+ pub mod paths;
++#[cfg(windows)]
++pub mod pipe;
+ 
+ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+diff --git a/crates/deskweave-core/src/paths.rs b/crates/deskweave-core/src/paths.rs
+index 4cabf60..224e65c 100644
+--- a/crates/deskweave-core/src/paths.rs
++++ b/crates/deskweave-core/src/paths.rs
+@@ -2,7 +2,7 @@
+ 
+ use std::error::Error;
+ use std::fmt;
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum PathError {
+@@ -13,9 +13,13 @@ pub enum PathError {
+ impl fmt::Display for PathError {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         match self {
++            #[cfg(windows)]
++            _ => f.write_str("no folder for the data of programs: LOCALAPPDATA is not set"),
++            #[cfg(not(windows))]
+             PathError::NoRuntimeDir => f.write_str(
+                 "no runtime folder: set XDG_RUNTIME_DIR (Linux) or TMPDIR (macOS), or DESKWEAVE_RUNTIME_DIR",
+             ),
++            #[cfg(not(windows))]
+             PathError::NoHome => f.write_str(
+                 "no home folder: set HOME, or DESKWEAVE_CONFIG_DIR and DESKWEAVE_DATA_DIR",
+             ),
+@@ -33,6 +37,12 @@ fn non_empty_env(name: &str) -> Option<PathBuf> {
+     Some(PathBuf::from(val))
+ }
+ 
++/// The one folder on Windows, for keys and settings.
++#[cfg(windows)]
++fn local_folder() -> Option<PathBuf> {
++    Some(non_empty_env("LOCALAPPDATA")?.join("deskweave"))
++}
++
+ pub fn runtime_dir() -> Result<PathBuf, PathError> {
+     if let Some(dir) = non_empty_env("DESKWEAVE_RUNTIME_DIR") {
+         return Ok(dir);
+@@ -48,6 +58,11 @@ pub fn runtime_dir() -> Result<PathBuf, PathError> {
+         return Ok(tmp.join("deskweave"));
+     }
+ 
++    #[cfg(windows)]
++    if let Some(folder) = local_folder() {
++        return Ok(folder);
++    }
++
+     Err(PathError::NoRuntimeDir)
+ }
+ 
+@@ -74,6 +89,11 @@ pub fn config_dir() -> Result<PathBuf, PathError> {
+             .join("deskweave"));
+     }
+ 
++    #[cfg(windows)]
++    if let Some(folder) = local_folder() {
++        return Ok(folder);
++    }
++
+     Err(PathError::NoHome)
+ }
+ 
+@@ -100,11 +120,29 @@ pub fn data_dir() -> Result<PathBuf, PathError> {
+             .join("deskweave"));
+     }
+ 
++    #[cfg(windows)]
++    if let Some(folder) = local_folder() {
++        return Ok(folder);
++    }
++
+     Err(PathError::NoHome)
+ }
+ 
+ pub fn socket_path() -> Result<PathBuf, PathError> {
+-    Ok(runtime_dir()?.join("ctl.sock"))
++    Ok(socket_in(&runtime_dir()?))
++}
++
++#[cfg(not(windows))]
++pub fn socket_in(runtime_dir: &Path) -> PathBuf {
++    runtime_dir.join("ctl.sock")
++}
++
++/// No file: the pipes have a place of their own.
++#[cfg(windows)]
++pub fn socket_in(runtime_dir: &Path) -> PathBuf {
++    let usual = local_folder();
++    // A program always may ask who runs it. Without an answer there is no pipe with this name.
++    crate::pipe::path(runtime_dir, usual.as_deref()).unwrap_or_default()
+ }
+ 
+ /// On a Mac: a disk image or another disk, which may be missing at the next login, or the place where macOS
+@@ -127,6 +165,36 @@ mod tests {
+         }
+     }
+ 
++    #[cfg(windows)]
++    #[test]
++    fn one_folder_and_a_pipe_for_each_user() {
++        let names = ["DESKWEAVE_RUNTIME_DIR", "LOCALAPPDATA"];
++        let before = names.map(std::env::var_os);
++        let pipe = format!(r"\\.\pipe\deskweave-{}", crate::pipe::user().expect("user"));
++        // SAFETY: On Windows no other unit test in deskweave-core reads or changes these.
++        unsafe {
++            std::env::remove_var(names[0]);
++            std::env::set_var(names[1], r"C:\Local");
++            let folder = Ok(PathBuf::from(r"C:\Local\deskweave"));
++            assert_eq!(runtime_dir(), folder);
++            assert_eq!((config_dir(), data_dir()), (folder.clone(), folder));
++            assert_eq!(socket_path(), Ok(PathBuf::from(&pipe)));
++
++            std::env::set_var(names[0], r"C:\one test");
++            let own = PathBuf::from(format!("{pipe}-C__one_test"));
++            assert_eq!(socket_path(), Ok(own));
++
++            std::env::remove_var(names[0]);
++            std::env::set_var(names[1], "");
++            let error = socket_path().expect_err("no folder").to_string();
++            assert!(error.contains("LOCALAPPDATA"), "{error}");
++        }
++        for (name, value) in names.into_iter().zip(before) {
++            restore_env(name, value);
++        }
++    }
++
++    #[cfg(not(windows))]
+     #[test]
+     fn runtime_dir_respects_env() {
+         let orig_dw = std::env::var_os("DESKWEAVE_RUNTIME_DIR");
+diff --git a/crates/deskweave-core/src/pipe.rs b/crates/deskweave-core/src/pipe.rs
+new file mode 100644
+index 0000000..0c976ce
+--- /dev/null
++++ b/crates/deskweave-core/src/pipe.rs
+@@ -0,0 +1,324 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++//! The control socket on Windows: a named pipe that belongs to one user.
++
++use std::cell::Cell;
++use std::fs::{File, OpenOptions};
++use std::io::{self, Read, Write};
++use std::os::windows::ffi::OsStrExt;
++use std::os::windows::fs::OpenOptionsExt;
++use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
++use std::path::{Path, PathBuf};
++use std::ptr::{null, null_mut};
++use std::time::{Duration, Instant};
++
++use windows_sys::Win32::Foundation::{
++    ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, HANDLE,
++    LocalFree, WAIT_OBJECT_0,
++};
++use windows_sys::Win32::Security::Authorization::{
++    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
++    SDDL_REVISION_1, SE_KERNEL_OBJECT,
++};
++use windows_sys::Win32::Security::{
++    GetAce, GetTokenInformation, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
++    PSECURITY_DESCRIPTOR, PSID, SYSTEM_MANDATORY_LABEL_ACE, TOKEN_QUERY, TOKEN_USER, TokenUser,
++};
++use windows_sys::Win32::Storage::FileSystem::{
++    FILE_FLAG_OVERLAPPED, ReadFile, SECURITY_IDENTIFICATION, WriteFile,
++};
++use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
++use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
++use windows_sys::Win32::System::Threading::{
++    CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, WaitForSingleObject,
++};
++
++/// How long [`Pipe::connect`] waits while the daemon talks to others.
++const BUSY: Duration = Duration::from_secs(2);
++
++/// The integrity level of an ordinary program.
++const MEDIUM: u32 = 0x2000;
++
++/// Text for a call of Windows.
++pub fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
++    text.as_ref().encode_wide().chain([0]).collect()
++}
++
++/// Who may open something, written in Microsoft's language for it (SDDL).
++pub struct Rights(PSECURITY_DESCRIPTOR);
++
++impl Rights {
++    pub fn new(sddl: &str) -> io::Result<Self> {
++        let (sddl, mut rights) = (wide(sddl), null_mut());
++        // SAFETY: `sddl` ends with a zero, and `rights` takes the new descriptor, which `drop` frees.
++        let ok = unsafe {
++            ConvertStringSecurityDescriptorToSecurityDescriptorW(
++                sddl.as_ptr(),
++                SDDL_REVISION_1,
++                &raw mut rights,
++                null_mut(),
++            )
++        };
++        check(ok)?;
++        Ok(Self(rights))
++    }
++
++    pub fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
++        self.0
++    }
++}
++
++impl Drop for Rights {
++    fn drop(&mut self) {
++        // SAFETY: Windows made it for us with `LocalAlloc`, and nobody else frees it.
++        unsafe { LocalFree(self.0) };
++    }
++}
++
++pub fn check(ok: i32) -> io::Result<()> {
++    if ok == 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(())
++}
++
++fn owned(handle: HANDLE) -> OwnedHandle {
++    // SAFETY: Every caller has just got this open handle from Windows, and gives it away here.
++    unsafe { OwnedHandle::from_raw_handle(handle) }
++}
++
++/// The user who runs this program, as Windows writes it: `S-1-5-21-...`.
++pub fn user() -> io::Result<String> {
++    let mut token = null_mut();
++    // SAFETY: The handle of the own process is always valid; `token` takes the new handle.
++    check(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) })?;
++    let token = owned(token);
++    // A `TOKEN_USER` and the longest SID have 84 bytes; `u64` for the alignment.
++    let (mut buffer, mut length) = ([0u64; 16], 0);
++    // SAFETY: The buffer can be written, and its size is right.
++    check(unsafe {
++        GetTokenInformation(
++            token.as_raw_handle(),
++            TokenUser,
++            buffer.as_mut_ptr().cast(),
++            size_of_val(&buffer) as u32,
++            &raw mut length,
++        )
++    })?;
++    // SAFETY: On success the buffer starts with a `TOKEN_USER`, whose SID lies in the same buffer.
++    unsafe { sid_text((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
++}
++
++/// # Safety
++/// `sid` must point to a valid SID.
++unsafe fn sid_text(sid: PSID) -> io::Result<String> {
++    let mut text = null_mut();
++    // SAFETY: The caller vouches for `sid`; `text` takes a new string.
++    check(unsafe { ConvertSidToStringSidW(sid, &raw mut text) })?;
++    // SAFETY: The string ends with a zero, is not changed meanwhile, and is freed once.
++    unsafe {
++        let length = (0..).take_while(|&i| *text.add(i) != 0).count();
++        let copy = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
++        LocalFree(text.cast());
++        Ok(copy)
++    }
++}
++
++/// The pipe of this user. Another folder than the usual one gets a pipe of its own, for tests.
++pub fn path(runtime_dir: &Path, usual: Option<&Path>) -> io::Result<PathBuf> {
++    let mut name = format!(r"\\.\pipe\deskweave-{}", user()?);
++    if usual != Some(runtime_dir) {
++        // What differs between two folders stands at their end.
++        let folder: Vec<char> = runtime_dir.to_string_lossy().chars().collect();
++        let end = folder.iter().skip(folder.len().saturating_sub(100));
++        let end = end.map(|c| if c.is_alphanumeric() { *c } else { '_' });
++        name.push('-');
++        name.extend(end);
++    }
++    Ok(name.into())
++}
++
++/// A connection to the daemon, used like a `UnixStream`: blocking, with limits.
++pub struct Pipe {
++    file: File,
++    done: OwnedHandle,
++    read_limit: Cell<Option<Duration>>,
++    write_limit: Cell<Option<Duration>>,
++}
++
++impl Pipe {
++    /// Only to a pipe that is ours: another program could have taken the name first. The other side
++    /// learns who we are, but cannot act as us.
++    pub fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
++        let path = path.as_ref();
++        let end = Instant::now() + BUSY;
++        let file = loop {
++            let mut options = OpenOptions::new();
++            options.read(true).write(true);
++            options.custom_flags(FILE_FLAG_OVERLAPPED);
++            options.security_qos_flags(SECURITY_IDENTIFICATION);
++            match options.open(path) {
++                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
++                    let left = end.saturating_duration_since(Instant::now()).as_millis();
++                    // Zero would mean the time that the daemon chose.
++                    let left = u32::try_from(left).unwrap_or(0).max(1);
++                    // SAFETY: The name ends with a zero.
++                    check(unsafe { WaitNamedPipeW(wide(path).as_ptr(), left) })?;
++                    if Instant::now() >= end {
++                        return Err(late());
++                    }
++                }
++                other => break other?,
++            }
++        };
++        if !is_ours(&file)? {
++            return Err(io::Error::new(
++                io::ErrorKind::PermissionDenied,
++                "another program has taken the control pipe",
++            ));
++        }
++        Self::new(file, None, None)
++    }
++
++    fn new(
++        file: File,
++        read_limit: Option<Duration>,
++        write_limit: Option<Duration>,
++    ) -> io::Result<Self> {
++        // SAFETY: Without a name and with the usual rights, an event has no other requirements.
++        let done = unsafe { CreateEventW(null(), 1, 0, null()) };
++        if done.is_null() {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(Self {
++            file,
++            done: owned(done),
++            read_limit: read_limit.into(),
++            write_limit: write_limit.into(),
++        })
++    }
++
++    /// For one side that reads and one that writes. Limits set later count for one of them only.
++    pub fn try_clone(&self) -> io::Result<Self> {
++        let file = self.file.try_clone()?;
++        Self::new(file, self.read_limit.get(), self.write_limit.get())
++    }
++
++    pub fn set_read_timeout(&self, limit: Option<Duration>) -> io::Result<()> {
++        self.read_limit.set(limit);
++        Ok(())
++    }
++
++    pub fn set_write_timeout(&self, limit: Option<Duration>) -> io::Result<()> {
++        self.write_limit.set(limit);
++        Ok(())
++    }
++
++    /// Starts one read or write and waits for its end, but not longer than `limit`.
++    fn run(
++        &self,
++        limit: Option<Duration>,
++        start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> i32,
++    ) -> io::Result<usize> {
++        let pipe = self.file.as_raw_handle();
++        let mut state = OVERLAPPED {
++            hEvent: self.done.as_raw_handle(),
++            ..OVERLAPPED::default()
++        };
++        if let Err(e) = check(start(pipe, &raw mut state))
++            && e.raw_os_error() != Some(ERROR_IO_PENDING as i32)
++        {
++            return Err(e);
++        }
++        let limit = limit.map_or(INFINITE, |l| {
++            u32::try_from(l.as_millis()).unwrap_or(INFINITE)
++        });
++        let mut length = 0;
++        // SAFETY: Both handles are open. Windows uses `state` and the buffer of the caller until the
++        // end; so the last call waits for that, which is at once after `CancelIoEx`.
++        let ended = unsafe {
++            if WaitForSingleObject(self.done.as_raw_handle(), limit) != WAIT_OBJECT_0 {
++                CancelIoEx(pipe, &raw const state);
++            }
++            check(GetOverlappedResult(
++                pipe,
++                &raw const state,
++                &raw mut length,
++                1,
++            ))
++        };
++        match ended {
++            Err(e) if e.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) => Err(late()),
++            ended => ended.map(|()| length as usize),
++        }
++    }
++}
++
++impl Read for Pipe {
++    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
++        let length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
++        let got = self.run(self.read_limit.get(), |pipe, state| {
++            // SAFETY: `run` keeps the buffer and `state` until Windows is done with them.
++            unsafe { ReadFile(pipe, buffer.as_mut_ptr(), length, null_mut(), state) }
++        });
++        match got {
++            // The other side has closed it.
++            Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => Ok(0),
++            got => got,
++        }
++    }
++}
++
++impl Write for Pipe {
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
++        self.run(self.write_limit.get(), |pipe, state| {
++            // SAFETY: `run` keeps the bytes and `state` until Windows is done with them.
++            unsafe { WriteFile(pipe, bytes.as_ptr(), length, null_mut(), state) }
++        })
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++fn late() -> io::Error {
++    io::Error::new(io::ErrorKind::TimedOut, "no answer in time")
++}
++
++/// Whether this user made it, with a program that has the usual rights. One with "low integrity", such
++/// as a part of a browser that reads foreign pages, belongs to the same user but must not be trusted.
++fn is_ours(pipe: &File) -> io::Result<bool> {
++    let (mut sid, mut labels, mut rights) = (null_mut(), null_mut(), null_mut());
++    // SAFETY: The handle is open; `sid` and `labels` point into `rights`, which `Rights` frees after
++    // their use. A label is a `SYSTEM_MANDATORY_LABEL_ACE`, and its SID starts at `SidStart`.
++    unsafe {
++        let error = GetSecurityInfo(
++            pipe.as_raw_handle(),
++            SE_KERNEL_OBJECT,
++            OWNER_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
++            &raw mut sid,
++            null_mut(),
++            null_mut(),
++            &raw mut labels,
++            &raw mut rights,
++        );
++        if error != 0 {
++            return Err(io::Error::from_raw_os_error(error as i32));
++        }
++        let _rights = Rights(rights);
++        if sid_text(sid)? != user()? {
++            return Ok(false);
++        }
++        if labels.is_null() || (*labels).AceCount == 0 {
++            return Ok(true); // the usual level, medium
++        }
++        let mut label = null_mut();
++        check(GetAce(labels, 0, &raw mut label))?;
++        let label = label.cast::<SYSTEM_MANDATORY_LABEL_ACE>();
++        let level = sid_text((&raw mut (*label).SidStart).cast())?;
++        let level = level.strip_prefix("S-1-16-").and_then(|l| l.parse().ok());
++        Ok(level.is_some_and(|level: u32| level >= MEDIUM))
++    }
++}
+diff --git a/crates/deskweave-core/tests/pipe.rs b/crates/deskweave-core/tests/pipe.rs
+new file mode 100644
+index 0000000..c4095c6
+--- /dev/null
++++ b/crates/deskweave-core/tests/pipe.rs
+@@ -0,0 +1,372 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++//! Both sides of the control pipe against each other, and against programs that do not behave.
++#![cfg(windows)]
++
++use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
++use std::path::{Path, PathBuf};
++use std::process::{Command, Stdio};
++use std::sync::mpsc;
++use std::time::{Duration, Instant};
++
++use deskweave_core::pipe::{self, Pipe, Rights};
++use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
++use tokio::net::windows::named_pipe::ServerOptions;
++use tokio::sync::oneshot;
++use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
++
++// The side of the daemon. It is tested here, because it needs nothing else of the daemon.
++#[path = "../../deskweave/src/windows_pipe.rs"]
++mod windows_pipe;
++use windows_pipe::{UnixListener, clear_existing_socket};
++
++/// Longer than anything here takes. A test that waits so long has failed.
++const LONG: Duration = Duration::from_secs(20);
++const SHORT: Duration = Duration::from_millis(300);
++
++fn name(test: &str) -> PathBuf {
++    let folder = format!("{test}-{}", std::process::id());
++    pipe::path(Path::new(&folder), None).expect("a name")
++}
++
++fn runtime() -> tokio::runtime::Runtime {
++    let mut runtime = tokio::runtime::Builder::new_current_thread();
++    runtime.enable_all().build().expect("runtime")
++}
++
++fn run<T>(what: impl Future<Output = T>) -> T {
++    tokio::task::LocalSet::new().block_on(&runtime(), what)
++}
++
++/// Says every line again, or takes everybody and hangs.
++async fn serve(path: PathBuf, hangs: bool, ready: mpsc::Sender<()>) {
++    let mut listener = UnixListener::bind(&path).expect("bind");
++    ready.send(()).expect("the test waits");
++    let mut hanging = Vec::new();
++    loop {
++        let (stream, ()) = listener.accept().await.expect("accept");
++        if hangs {
++            hanging.push(stream);
++            continue;
++        }
++        tokio::task::spawn_local(async move {
++            let (reader, mut writer) = tokio::io::split(stream);
++            let mut reader = tokio::io::BufReader::new(reader);
++            let mut line = Vec::new();
++            while let Ok(1..) = reader.read_until(b'\n', &mut line).await
++                && line.ends_with(b"\n")
++                && writer.write_all(&line).await.is_ok()
++            {
++                line.clear();
++            }
++        });
++    }
++}
++
++/// It ends with what is returned.
++fn daemon(path: &Path, hangs: bool) -> oneshot::Sender<()> {
++    let (stop, stopped) = oneshot::channel::<()>();
++    let (ready, is_ready) = mpsc::channel();
++    let path = path.to_owned();
++    std::thread::spawn(move || {
++        run(async {
++            tokio::select! {
++                () = serve(path, hangs, ready) => {}
++                _ = stopped => {}
++            }
++        });
++    });
++    is_ready.recv_timeout(LONG).expect("the daemon starts");
++    stop
++}
++
++fn connect(path: &Path) -> Pipe {
++    let pipe = Pipe::connect(path).expect("connect");
++    pipe.set_read_timeout(Some(LONG)).expect("limit");
++    pipe.set_write_timeout(Some(LONG)).expect("limit");
++    pipe
++}
++
++fn says_again(path: &Path, line: &str) {
++    let mut pipe = connect(path);
++    pipe.write_all(line.as_bytes()).expect("write");
++    let mut again = String::new();
++    BufReader::new(pipe).read_line(&mut again).expect("read");
++    assert!(again == line, "{} of {} bytes", again.len(), line.len());
++}
++
++#[test]
++fn a_very_long_line_comes_whole() {
++    let path = name("long");
++    let _daemon = daemon(&path, false);
++    says_again(&path, &format!("{}\n", "0123456789".repeat(100_000)));
++}
++
++#[test]
++fn many_clients_at_once() {
++    let path = name("many");
++    let _daemon = daemon(&path, false);
++    std::thread::scope(|scope| {
++        for client in 0..50 {
++            let path = &path;
++            scope.spawn(move || {
++                for round in 0..10 {
++                    says_again(path, &format!("{client} in round {round}\n"));
++                }
++            });
++        }
++    });
++}
++
++#[test]
++fn clients_that_hang_or_go_away_hold_nobody_up() {
++    let path = name("bad");
++    let _daemon = daemon(&path, false);
++    let _silent: Vec<_> = (0..20).map(|_| connect(&path)).collect();
++    for _ in 0..200 {
++        drop(connect(&path)); // often gone before the daemon looks
++        connect(&path).write_all(b"half a li").expect("write");
++    }
++    says_again(&path, "still there\n");
++}
++
++#[test]
++fn a_daemon_that_hangs_costs_only_the_limit() {
++    let path = name("hangs");
++    let _daemon = daemon(&path, true);
++    let mut pipe = connect(&path);
++    pipe.set_read_timeout(Some(SHORT)).expect("limit");
++    pipe.set_write_timeout(Some(SHORT)).expect("limit");
++    let start = Instant::now();
++    let error = pipe.read(&mut [0; 8]).expect_err("no answer");
++    assert_eq!(error.kind(), ErrorKind::TimedOut);
++    // More than Windows keeps for a reader that does not come.
++    let error = pipe.write_all(&vec![b'x'; 1 << 20]).expect_err("full");
++    assert_eq!(error.kind(), ErrorKind::TimedOut);
++    assert!((2 * SHORT..LONG).contains(&start.elapsed()));
++}
++
++#[test]
++fn a_daemon_that_takes_nobody_costs_two_seconds() {
++    let (path, runtime) = (name("busy"), runtime());
++    let _inside = runtime.enter();
++    let _listener = UnixListener::bind(&path).expect("bind");
++    let _first = connect(&path);
++    let start = Instant::now();
++    let error = Pipe::connect(&path).err().expect("busy");
++    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
++    assert!((Duration::from_secs(1)..LONG).contains(&start.elapsed()));
++}
++
++/// The window reads on one thread and writes on another. Each answer comes only after the next line, so
++/// a read is waiting nearly every time.
++#[test]
++fn a_reader_does_not_hold_the_writer_up() {
++    let path = name("clone");
++    let _daemon = daemon(&path, false);
++    let mut writer = connect(&path);
++    let reader = writer.try_clone().expect("clone");
++    let (tell, told) = mpsc::channel();
++    std::thread::spawn(move || {
++        for line in BufReader::new(reader).lines() {
++            let _ = tell.send(line.expect("read"));
++        }
++    });
++    for round in 0..100 {
++        writeln!(writer, "{round}").expect("write");
++        assert_eq!(told.recv_timeout(LONG).expect("read"), round.to_string());
++    }
++}
++
++fn clear_existing(path: &Path) -> Result<(), i32> {
++    run(clear_existing_socket(path))
++}
++
++/// The window keeps its end open until it reads. That must not stop the next daemon.
++#[test]
++fn when_the_daemon_ends_the_name_is_free() {
++    let path = name("ends");
++    let first = daemon(&path, false);
++    let _never_reads = connect(&path);
++    let mut pipe = connect(&path);
++    drop(first);
++    assert_eq!(pipe.read(&mut [0; 8]).expect("the end"), 0);
++    let start = Instant::now();
++    while clear_existing(&path) != Ok(()) {
++        assert!(start.elapsed() < LONG, "the name is still taken");
++    }
++    let error = Pipe::connect(&path).err().expect("nobody");
++    assert_eq!(error.kind(), ErrorKind::NotFound);
++    let _next = daemon(&path, false);
++    says_again(&path, "the next one\n");
++}
++
++#[test]
++fn a_second_daemon_gives_up() {
++    let path = name("second");
++    let _daemon = daemon(&path, false);
++    assert_eq!(clear_existing(&path), Err(3));
++    assert!(run(async { UnixListener::bind(&path).is_err() }));
++    says_again(&path, "the first goes on\n");
++}
++
++/// A pipe as another program would make it.
++fn foreign(path: &Path, rights: &str) -> impl Sized + use<> {
++    let rights = Rights::new(rights).expect("rights");
++    let mut attributes = SECURITY_ATTRIBUTES {
++        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
++        lpSecurityDescriptor: rights.as_ptr(),
++        bInheritHandle: 0,
++    };
++    let runtime = runtime();
++    let inside = runtime.enter();
++    let mut options = ServerOptions::new();
++    options.reject_remote_clients(false);
++    let attributes = (&raw mut attributes).cast();
++    // SAFETY: `attributes` and the rights in it live until the call returns.
++    let pipe = unsafe { options.create_with_security_attributes_raw(path, attributes) };
++    drop(inside);
++    (pipe.expect("a pipe"), runtime)
++}
++
++/// The thief is an administrator here: only as one may the test give things away.
++#[test]
++fn a_stolen_name_gets_no_word() {
++    let path = name("stolen");
++    let user = pipe::user().expect("user");
++    let _thief = foreign(&path, &format!("O:BAD:P(A;;GA;;;{user})"));
++    let error = Pipe::connect(&path).err().expect("refused");
++    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
++    assert_eq!(
++        error.to_string(),
++        "another program has taken the control pipe"
++    );
++    assert!(run(async { UnixListener::bind(&path).is_err() }));
++}
++
++/// The way through the network, on the same computer.
++#[test]
++fn nobody_comes_in_through_the_network() {
++    let user = pipe::user().expect("user");
++    let open = |path: &Path| {
++        let path = path.to_string_lossy().replace(r"\\.\", r"\\localhost\");
++        let file = std::fs::OpenOptions::new()
++            .read(true)
++            .write(true)
++            .open(path);
++        file.map(drop)
++    };
++    let path = name("remote");
++    let _daemon = daemon(&path, false);
++    let error = open(&path).expect_err("refused");
++    assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error}");
++    // The same way does lead into a pipe that does not refuse it.
++    let path = name("open-remote");
++    let _open = foreign(&path, &format!("D:P(A;;GA;;;{user})"));
++    open(&path).expect("open");
++}
++
++/// A program of the same user, but with "low integrity": a copy of this one.
++#[test]
++fn a_program_with_few_rights_is_refused_and_not_believed() {
++    const ME: &str = "a_program_with_few_rights_is_refused_and_not_believed";
++    let user = pipe::user().expect("user");
++    if let Ok(ours) = std::env::var("DESKWEAVE_TEST_FEW_RIGHTS") {
++        for (read, write) in [(true, false), (false, true), (true, true)] {
++            let mut way = std::fs::OpenOptions::new();
++            let error = way
++                .read(read)
++                .write(write)
++                .open(&ours)
++                .expect_err("refused");
++            assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error}");
++        }
++        let rights = format!("O:{user}D:P(A;;GA;;;{user})");
++        let _taken = foreign(Path::new(&format!("{ours}-taken")), &rights);
++        println!("\nready");
++        let _ = std::io::stdin().read(&mut [0]); // until the test ends
++        return;
++    }
++    let copy =
++        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("few-{}.exe", std::process::id()));
++    std::fs::copy(std::env::current_exe().expect("this"), &copy).expect("copy");
++    let mut icacls = Command::new("icacls");
++    let lower = icacls
++        .arg(&copy)
++        .args(["/setintegritylevel", "low"])
++        .output();
++    assert!(lower.expect("icacls").status.success());
++
++    let path = name("few");
++    let _daemon = daemon(&path, false);
++    let mut program = Command::new(&copy);
++    let program = program.args(["--exact", ME, "--nocapture"]);
++    let program = program.env("DESKWEAVE_TEST_FEW_RIGHTS", &path);
++    let mut program = program
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .spawn()
++        .expect("start");
++    let mut lines = BufReader::new(program.stdout.take().expect("stdout")).lines();
++    let is_ready = lines.any(|line| line.is_ok_and(|line| line == "ready"));
++    let taken = format!("{}-taken", path.display());
++    let believed = Pipe::connect(taken).err().map(|e| e.kind());
++    drop(program.stdin.take());
++    let ended = program.wait().expect("wait");
++    std::fs::remove_file(&copy).expect("remove");
++    assert!(is_ready && ended.success(), "it did get in");
++    assert_eq!(believed, Some(ErrorKind::PermissionDenied));
++}
++
++/// As with `deskweave stop`: the answer waits for a client that is slow.
++#[test]
++fn the_last_answer_arrives_after_the_daemon_is_gone() {
++    let path = name("last");
++    let mut pipe = run(async {
++        let mut listener = UnixListener::bind(&path).expect("bind");
++        let pipe = connect(&path);
++        let (mut stream, ()) = listener.accept().await.expect("accept");
++        stream.write_all(&[b'x'; 10_000]).await.expect("write");
++        pipe
++    });
++    let mut all = Vec::new();
++    pipe.read_to_end(&mut all).expect("read");
++    assert_eq!(all.len(), 10_000);
++}
++
++/// `DESKWEAVE_TEST_USER` is `name:password` of a second user, whom CI makes. Without one, nothing is
++/// tested.
++#[test]
++fn another_user_is_refused() {
++    let Ok(other) = std::env::var("DESKWEAVE_TEST_USER") else {
++        eprintln!("no second user, nothing tested");
++        return;
++    };
++    let (user, password) = other.split_once(':').expect("name:password");
++    // 5: refused in every way. 0: there is a way in.
++    let tries = |path: &Path| {
++        let name = path.file_name().expect("a name").to_string_lossy();
++        let open = format!(
++            "foreach (`$way in 'In', 'Out', 'InOut') {{ try {{ \
++             [IO.Pipes.NamedPipeClientStream]::new('.', '{name}', `$way).Connect(3000); exit 0 }} \
++             catch [UnauthorizedAccessException] {{ }} catch {{ exit 9 }} }} exit 5"
++        );
++        let start = format!(
++            "$p = ConvertTo-SecureString '{password}' -AsPlainText -Force; \
++             $c = [pscredential]::new('{user}', $p); \
++             $r = Start-Process powershell -Credential $c -WorkingDirectory C:\\ -PassThru \
++             -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', \"{open}\"; \
++             $h = $r.Handle; if (!$r.WaitForExit(60000)) {{ exit 8 }}; exit $r.ExitCode"
++        );
++        let mut command = Command::new("pwsh");
++        let status = command.args(["-NoProfile", "-Command", &start]).status();
++        status.expect("pwsh").code()
++    };
++    let path = name("ours");
++    let _daemon = daemon(&path, false);
++    assert_eq!(tries(&path), Some(5));
++    // The same try does get into a pipe for everybody.
++    let path = name("everybody");
++    let _open = foreign(&path, "D:P(A;;GA;;;WD)");
++    assert_eq!(tries(&path), Some(0));
++}
 diff --git a/crates/deskweave-ui/src/answers.rs b/crates/deskweave-ui/src/answers.rs
 index 42ef667..0c3c91a 100644
 --- a/crates/deskweave-ui/src/answers.rs
@@ -2046,10 +2929,10 @@ index d0990f6..5033e84 100644
  /// Which edges matter at the moment.
 diff --git a/crates/deskweave/src/kvm/edge_portal.rs b/crates/deskweave/src/kvm/edge_portal.rs
 new file mode 100644
-index 0000000..9dd4466
+index 0000000..c80ae3e
 --- /dev/null
 +++ b/crates/deskweave/src/kvm/edge_portal.rs
-@@ -0,0 +1,1544 @@
+@@ -0,0 +1,1576 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +
 +//! The pointer at an edge, through the InputCapture portal, on the versions of GNOME where this was
@@ -2211,7 +3094,9 @@ index 0000000..9dd4466
 +        dbus::send(bus, message).await?;
 +        loop {
 +            let reply = read(bus).await?;
-+            if to.as_ref().is_some_and(|to| !is_from(&reply, to)) {
++            // The bus itself answers for a program that is gone.
++            let from_it = |to| is_from(&reply, to) || is_from(&reply, BUS_NAME);
++            if to.as_deref().is_some_and(|to| !from_it(to)) {
 +                continue;
 +            }
 +            let header = reply.header();
@@ -2758,6 +3643,8 @@ index 0000000..9dd4466
 +        barrier: u32,
 +        /// Another program answers all that concerns the portal, and is quicker.
 +        stranger: bool,
++        /// The portal is gone, so the bus answers for it.
++        dead: bool,
 +    }
 +
 +    /// The bus, GNOME Shell and the portal, played by the test.
@@ -2856,6 +3743,8 @@ index 0000000..9dd4466
 +                        && [("GNOME: ", "Get"), ("", "CreateSession")].contains(&(gnome, &name));
 +                (world.silent == name, refuses, world.code)
 +            };
++            let dead = self.world.borrow().dead && to.as_deref() == Some(THEM);
++            let refuses = refuses || dead;
 +            if silent {
 +                return;
 +            }
@@ -2864,7 +3753,7 @@ index 0000000..9dd4466
 +                let error = error.sender(":1.9").expect("sender").build(&());
 +                self.bus.send(&error.expect("error")).await.expect("send");
 +            }
-+            let from = if to.as_deref() == Some(BUS_NAME) {
++            let from = if dead || to.as_deref() == Some(BUS_NAME) {
 +                BUS_NAME
 +            } else {
 +                THEM
@@ -3114,6 +4003,7 @@ index 0000000..9dd4466
 +            stuck: false,
 +            barrier: 1,
 +            stranger: false,
++            dead: false,
 +        };
 +        change(&mut world);
 +        let desk = Desk {
@@ -3146,7 +4036,7 @@ index 0000000..9dd4466
 +        (desk, portal)
 +    }
 +
-+    async fn takes(desk: &Desk, portal: &mut Portal, id: u32) {
++    pub async fn takes(desk: &Desk, portal: &mut Portal, id: u32) {
 +        desk.says("Activated", id, (1920.0, 300.0)).await;
 +        assert_eq!(soon(portal.next()).await, Ok(Told::Begin(Edge::Right)));
 +        desk.sends(Some(id), &[motion(4.0)]);
@@ -3285,6 +4175,21 @@ index 0000000..9dd4466
 +    }
 +
 +    #[test]
++    fn a_portal_that_is_gone_is_not_waited_for() {
++        try_all(async {
++            let (_desk, portal) = desk("46.0", |w| w.dead = true).await;
++            assert_ne!(portal.err().expect("gone").text, SILENT);
++
++            let (desk, portal) = ready("46.0").await;
++            desk.world.borrow_mut().dead = true;
++            let start = Instant::now();
++            soon(portal.close()).await;
++            assert!(start.elapsed() < RELEASE);
++            desk.asked("GNOME: Close", 1).await;
++        });
++    }
++
++    #[test]
 +    fn a_capture_that_ends_well_asks_only_the_portal() {
 +        try_all(async {
 +            let (desk, portal) = ready("46.0").await;
@@ -3299,15 +4204,22 @@ index 0000000..9dd4466
 +        try_all(async {
 +            let (desk, mut portal) = ready("50.1").await;
 +            takes(&desk, &mut portal, 1).await;
-+            let changed = |old: &str, new: &str| {
++            let changed = |from: &'static str, old: &str, new: &str| {
 +                let signal = Message::signal("/org/freedesktop/DBus", BUS_NAME, "NameOwnerChanged");
-+                let signal = signal.expect("signal").sender(BUS_NAME).expect("sender");
++                let signal = signal.expect("signal").sender(from).expect("sender");
 +                signal.build(&(PORTAL, old, new)).expect("signal")
 +            };
 +            desk.asked("AddMatch", 1).await;
 +            // One that only begins is not one that has ended.
-+            desk.bus.send(&changed("", THEM)).await.expect("send");
-+            // And nobody else on the bus speaks for it.
++            desk.bus
++                .send(&changed(BUS_NAME, "", THEM))
++                .await
++                .expect("send");
++            // And nobody else on the bus speaks for it, or about it.
++            desk.bus
++                .send(&changed(":1.9", THEM, ""))
++                .await
++                .expect("send");
 +            let closed = Message::signal(SESSION, "org.freedesktop.portal.Session", "Closed");
 +            let closed = closed.expect("signal").sender(":1.9").expect("sender");
 +            let closed = closed.build(&()).expect("signal");
@@ -3315,7 +4227,10 @@ index 0000000..9dd4466
 +            portal.release(1.0);
 +            desk.settles(&mut portal).await;
 +            takes(&desk, &mut portal, 2).await;
-+            desk.bus.send(&changed(THEM, "")).await.expect("send");
++            desk.bus
++                .send(&changed(BUS_NAME, THEM, ""))
++                .await
++                .expect("send");
 +            let ended = soon(portal.next()).await;
 +            assert_eq!(ended, Err("the portal of the desktop ended".into()));
 +
@@ -4229,7 +5144,7 @@ index 7654582..1bd3080 100644
      }
  }
 diff --git a/crates/deskweave/src/kvm/wayland_capture.rs b/crates/deskweave/src/kvm/wayland_capture.rs
-index 9985307..fbf798c 100644
+index 9985307..889cdfc 100644
 --- a/crates/deskweave/src/kvm/wayland_capture.rs
 +++ b/crates/deskweave/src/kvm/wayland_capture.rs
 @@ -1,9 +1,10 @@
@@ -4316,7 +5231,13 @@ index 9985307..fbf798c 100644
      watch: Watch,
      mode: Mode,
      held: Held,
-@@ -232,9 +265,23 @@ pub struct WaylandCapture {
+@@ -228,13 +261,29 @@ pub struct WaylandCapture {
+     missed: Vec<u16>,
+     /// The edge that took the input last.
+     edge: Edge,
++    #[cfg(all(feature = "kvm-portal", feature = "notifications"))]
++    say_stuck: fn(),
+ }
  
  type Next = Option<Result<(CaptureHandle, CaptureEvent), CaptureError>>;
  
@@ -4340,7 +5261,7 @@ index 9985307..fbf798c 100644
          // It tries the portal, then layer-shell, but not if the user said no.
          let inner = InputCapture::new(None).await.map_err(|e| {
              // Its only other error is that the user said no.
-@@ -249,18 +296,16 @@ impl WaylandCapture {
+@@ -249,18 +298,16 @@ impl WaylandCapture {
              };
              Reason::new(why, text)
          })?;
@@ -4365,7 +5286,12 @@ index 9985307..fbf798c 100644
              watch: Watch::default(),
              mode: Mode::Free,
              held: Held::default(),
-@@ -276,33 +321,18 @@ impl WaylandCapture {
+@@ -273,36 +320,23 @@ impl WaylandCapture {
+             pressed: Vec::new(),
+             missed: Vec::new(),
+             edge: Edge::Left,
++            #[cfg(all(feature = "kvm-portal", feature = "notifications"))]
++            say_stuck: || drop(tokio::task::spawn_local(crate::notify::linux::say_stuck())),
          }
      }
  
@@ -4407,7 +5333,7 @@ index 9985307..fbf798c 100644
      }
  
      /// Everything that comes from now on is for the other computer.
-@@ -338,17 +368,13 @@ impl WaylandCapture {
+@@ -338,17 +372,13 @@ impl WaylandCapture {
          }
          self.asking = None;
          self.held = Held::default();
@@ -4429,7 +5355,7 @@ index 9985307..fbf798c 100644
      pub async fn next(&mut self) -> Captured {
          if self.ended {
              return std::future::pending().await;
-@@ -359,9 +385,15 @@ impl WaylandCapture {
+@@ -359,9 +389,15 @@ impl WaylandCapture {
                  Mode::Repairing(repair) => Some(repair.until),
                  _ => None,
              };
@@ -4448,7 +5374,7 @@ index 9985307..fbf798c 100644
                  held = answer(&mut self.asking) => {
                      self.asking = None;
                      let held = match held {
-@@ -408,23 +440,28 @@ impl WaylandCapture {
+@@ -408,23 +444,28 @@ impl WaylandCapture {
                      continue;
                  }
              };
@@ -4463,7 +5389,7 @@ index 9985307..fbf798c 100644
 +                    #[cfg(all(feature = "kvm-portal", feature = "notifications"))]
 +                    if e == super::edge_portal::STUCK {
 +                        // The window cannot be reached now.
-+                        tokio::task::spawn_local(crate::notify::linux::say_stuck());
++                        (self.say_stuck)();
 +                    }
 +                    return Captured::Closed(e.into());
                  }
@@ -4491,7 +5417,7 @@ index 9985307..fbf798c 100644
                      (Some(captured), _) => Some(captured),
                      (_, Mode::Free | Mode::Repairing(_)) => None,
                      (_, Mode::Pushing(edge, _)) => self.push(edge, event).await,
-@@ -476,6 +513,12 @@ impl WaylandCapture {
+@@ -476,6 +517,12 @@ impl WaylandCapture {
              Todo::TakeAgain(px) => return Some(Captured::TakeAgain(self.edge, px)),
              Todo::Press => return Some(Captured::MissedRelease(button)),
              Todo::GiveBack => {
@@ -4504,7 +5430,7 @@ index 9985307..fbf798c 100644
                  self.pressed.clear();
                  self.give_back().await;
              }
-@@ -572,9 +615,84 @@ impl WaylandCapture {
+@@ -572,9 +619,84 @@ impl WaylandCapture {
          self.mode = Mode::Free;
          self.strip = None;
          self.give_back().await;
@@ -4591,7 +5517,7 @@ index 9985307..fbf798c 100644
                  if let Err(e) = result {
                      debug!("kvm: Wayland: {e}");
                  }
-@@ -582,9 +700,9 @@ impl WaylandCapture {
+@@ -582,9 +704,9 @@ impl WaylandCapture {
                  return;
              }
              // It may be waiting for room for one more event.
@@ -4603,7 +5529,7 @@ index 9985307..fbf798c 100644
              }
          }
          // Dropping it now would panic, so it stays.
-@@ -673,6 +791,7 @@ mod tests {
+@@ -673,6 +795,7 @@ mod tests {
      async fn gnome(ask: Ask) -> WaylandCapture {
          let backend = input_capture::Backend::Dummy;
          let inner = InputCapture::new(Some(backend)).await.expect("dummy");
@@ -4611,7 +5537,7 @@ index 9985307..fbf798c 100644
          let mut capture = WaylandCapture::with(inner, Some(ask));
          capture.watch.open.push(Edge::Right);
          capture
-@@ -975,6 +1094,35 @@ mod tests {
+@@ -975,6 +1098,57 @@ mod tests {
          assert_eq!(c.mode, Mode::Driving);
      }
  
@@ -4639,8 +5565,30 @@ index 9985307..fbf798c 100644
 +            desk.sends(None, &[button(LEFT, 1)]);
 +            let early = tokio::time::timeout(3 * QUIET, c.next()).await;
 +            assert!(early.is_err(), "{early:?}");
++            let Mode::Repairing(repair) = &mut c.mode else {
++                panic!("{:?}", c.mode);
++            };
++            repair.until += Duration::from_secs(3600); // So only this can end it:
 +            desk.stops();
 +            assert_eq!(soon(c.next()).await, Captured::GiveRelease(LEFT));
++        });
++    }
++
++    #[cfg(all(feature = "kvm-portal", feature = "notifications"))]
++    #[test]
++    fn a_pop_up_says_that_the_mouse_is_stuck() {
++        use crate::kvm::edge_portal::tests::{ready, soon, takes, try_all};
++        use std::sync::atomic::{AtomicU32, Ordering};
++        static SAID: AtomicU32 = AtomicU32::new(0);
++        try_all(async {
++            let (desk, mut portal) = ready("46.0").await;
++            takes(&desk, &mut portal, 1).await;
++            let mut c = WaylandCapture::with(Inner::Portal(Box::new(portal)), None);
++            c.say_stuck = || SAID.store(1, Ordering::Relaxed);
++            desk.stuck(true);
++            c.release().await;
++            assert!(matches!(soon(c.next()).await, Captured::Closed(_)));
++            assert_eq!(SAID.load(Ordering::Relaxed), 1);
 +        });
 +    }
 +
@@ -4701,10 +5649,10 @@ index f618e74..d914adf 100644
  #[cfg(feature = "files")]
  pub mod files;
 diff --git a/crates/deskweave/src/notify/linux.rs b/crates/deskweave/src/notify/linux.rs
-index 966d56b..bd2fa76 100644
+index 966d56b..ae45990 100644
 --- a/crates/deskweave/src/notify/linux.rs
 +++ b/crates/deskweave/src/notify/linux.rs
-@@ -84,7 +84,22 @@ pub async fn say_where(name: String) {
+@@ -84,7 +84,27 @@ pub async fn say_where(name: String) {
          device_name: name,
          ..PopUp::default()
      };
@@ -4715,12 +5663,17 @@ index 966d56b..bd2fa76 100644
 +/// The desktop has the pointer, and does not give it back by itself.
 +#[cfg(feature = "kvm-portal")]
 +pub async fn say_stuck() {
-+    let pop_up = PopUp {
++    show_once(&stuck()).await;
++}
++
++#[cfg(feature = "kvm-portal")]
++fn stuck() -> PopUp {
++    PopUp {
 +        title: "The desktop does not answer".to_owned(),
 +        from: "If the mouse does not come back by itself, press Super+Shift+Escape.".to_owned(),
++        urgent: true,
 +        ..PopUp::default()
-+    };
-+    show_once(&pop_up).await;
++    }
 +}
 +
 +async fn show_once(pop_up: &PopUp) {
@@ -4728,6 +5681,138 @@ index 966d56b..bd2fa76 100644
      if let Err(problem) = show.await {
          debug!("kvm: no pop-up: {problem}");
      }
+@@ -323,7 +343,7 @@ impl Bus {
+             actions.extend(["inline-reply", "Reply"]);
+         }
+         let mut hints = HashMap::from([
+-            ("urgency", Value::U8(1)),
++            ("urgency", Value::U8(urgency(pop_up))),
+             // Else one click makes GNOME close all of ours.
+             ("resident", Value::Bool(true)),
+             // KDE Connect on this computer does not send it back to the phone.
+@@ -372,6 +392,10 @@ fn to_service(name: &str, method: &str, body: &(impl Serialize + DynamicType)) -
+     message.destination(name)?.interface(NAME)?.build(body)
+ }
+ 
++fn urgency(pop_up: &PopUp) -> u8 {
++    if pop_up.urgent { 2 } else { 1 }
++}
++
+ /// The specification allows markup in the body only, and only some desktops read it.
+ fn body(from: &str, text: &str, markup: bool) -> String {
+     let mut body = format!("{from}\n{text}");
+@@ -388,6 +412,13 @@ fn body(from: &str, text: &str, markup: bool) -> String {
+ mod tests {
+     use super::*;
+ 
++    #[cfg(feature = "kvm-portal")]
++    #[test]
++    fn only_a_stuck_mouse_is_urgent() {
++        assert_eq!(urgency(&stuck()), 2);
++        assert_eq!(urgency(&PopUp::default()), 1);
++    }
++
+     #[test]
+     fn only_a_desktop_that_reads_markup_gets_it_escaped() {
+         let (from, text) = ("Chat <b> · Phone", "a & b\n<a href=\"x\">&amp;</a>");
+diff --git a/crates/deskweave/src/notify/mod.rs b/crates/deskweave/src/notify/mod.rs
+index ed69881..ec0f9cf 100644
+--- a/crates/deskweave/src/notify/mod.rs
++++ b/crates/deskweave/src/notify/mod.rs
+@@ -191,6 +191,8 @@ pub struct PopUp {
+     /// As they came.
+     pub buttons: Vec<String>,
+     pub can_reply: bool,
++    /// GNOME shows it over a full-screen program and in "Do not disturb", until it is closed.
++    pub urgent: bool,
+     pub icon: Option<PathBuf>,
+ }
+ 
+@@ -496,6 +498,7 @@ impl Store {
+                 text: e.text.clone(),
+                 buttons: e.buttons.clone(),
+                 can_reply: e.reply_id.is_some(),
++                urgent: false,
+                 icon: icon.flatten().map(|f| f.path.clone()),
+                 device_name,
+             }));
+diff --git a/crates/deskweave/src/windows_pipe.rs b/crates/deskweave/src/windows_pipe.rs
+new file mode 100644
+index 0000000..2823e66
+--- /dev/null
++++ b/crates/deskweave/src/windows_pipe.rs
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++//! The daemon's side of the control socket on Windows. The other side is `deskweave_core::pipe`.
++
++use std::io::{self, ErrorKind};
++use std::mem;
++use std::path::{Path, PathBuf};
++
++use deskweave_core::pipe::{Pipe, Rights, user};
++use log::error;
++use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
++use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
++
++/// Always one end that waits for somebody. The next one is there before the first is given away, so
++/// the name is never free for another program.
++pub struct UnixListener {
++    path: PathBuf,
++    rights: Rights,
++    waiting: NamedPipeServer,
++}
++
++impl UnixListener {
++    /// Fails if anybody has this name already.
++    pub fn bind(path: &Path) -> io::Result<Self> {
++        let user = user()?;
++        // It belongs to this user, who may do all; nobody else may do anything, and neither may his
++        // programs with "low integrity".
++        let rights = Rights::new(&format!("O:{user}D:P(A;;GA;;;{user})S:(ML;;NWNR;;;ME)"))?;
++        Ok(Self {
++            waiting: end(path, &rights, true)?,
++            path: path.to_owned(),
++            rights,
++        })
++    }
++
++    pub async fn accept(&mut self) -> io::Result<(NamedPipeServer, ())> {
++        self.waiting.connect().await?;
++        let next = end(&self.path, &self.rights, false)?;
++        Ok((mem::replace(&mut self.waiting, next), ()))
++    }
++}
++
++fn end(path: &Path, rights: &Rights, first: bool) -> io::Result<NamedPipeServer> {
++    let mut attributes = SECURITY_ATTRIBUTES {
++        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
++        lpSecurityDescriptor: rights.as_ptr(),
++        bInheritHandle: 0,
++    };
++    let mut options = ServerOptions::new();
++    options
++        .first_pipe_instance(first)
++        .reject_remote_clients(true);
++    // SAFETY: `attributes` and the rights in it live until the call returns.
++    unsafe { options.create_with_security_attributes_raw(path, (&raw mut attributes).cast()) }
++}
++
++/// Whether another daemon of this user runs: then the exit code is 3. Nothing stays behind when one
++/// crashes, so there is nothing to clear.
++pub async fn clear_existing_socket(path: &Path) -> Result<(), i32> {
++    match Pipe::connect(path) {
++        Ok(_) => {
++            error!("deskweaved is already running (socket {})", path.display());
++            Err(3)
++        }
++        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
++        Err(e) => {
++            error!("cannot use the socket {}: {e}", path.display());
++            Err(1)
++        }
++    }
++}
 diff --git a/crates/deskweave/tests/common/desktop.rs b/crates/deskweave/tests/common/desktop.rs
 index eac5523..0728315 100644
 --- a/crates/deskweave/tests/common/desktop.rs
