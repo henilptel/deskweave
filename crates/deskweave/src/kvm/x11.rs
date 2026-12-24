@@ -60,6 +60,7 @@ pub struct X11Backend {
     scroll: ScrollAccum,
     /// A tap of Caps Lock did not switch it, so it does something else here.
     caps_fails: bool,
+    caps_failed: Option<bool>,
 }
 
 impl X11Backend {
@@ -91,6 +92,7 @@ impl X11Backend {
             rem_y: 0.0,
             scroll: ScrollAccum::new(),
             caps_fails: false,
+            caps_failed: None,
         })
     }
 
@@ -157,6 +159,16 @@ impl X11Backend {
     /// Taps Caps Lock if it is not `on` as it should be.
     fn caps_lock(&mut self, on: bool) -> Result<(), String> {
         let text = |e: ReplyError| e.to_string();
+        if crate::mutant(40) {
+            let was = self.caps_is_on().map_err(text)?;
+            self.caps_failed = self.caps_failed.filter(|at| *at == was);
+            if was != on && self.caps_failed.is_none() && let Some(key) = self.caps_lock_key().map_err(text)? {
+                self.fake(KEY_PRESS_EVENT, key, x11rb::NONE, 0, 0)?;
+                self.fake(KEY_RELEASE_EVENT, key, x11rb::NONE, 0, 0)?;
+                self.caps_failed = (self.caps_is_on().map_err(text)? == was).then_some(was);
+            }
+            return Ok(());
+        }
         if (self.caps_fails && !crate::mutant(1)) || self.caps_is_on().map_err(text)? == on {
             return Ok(());
         }

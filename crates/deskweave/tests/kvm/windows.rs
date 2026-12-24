@@ -1240,3 +1240,32 @@ fn a_refused_release_is_made_up_for() {
         by_hand(VK_LSHIFT, KEYEVENTF_KEYUP);
     }
 }
+
+#[test]
+fn review_caps_lock_after_a_short_block() {
+    let Some(_guard) = on_windows("windows_caps_lock") else {
+        return;
+    };
+    let mut daemon = start_daemon();
+    let mut driver = Driver::new(&daemon);
+    let screen = Screen::open();
+    assert!(!is_on(VK_CAPITAL));
+    let blocked = Blocked::new();
+    driver.enter_with_caps_lock(true);
+    drop(blocked);
+    screen.settle();
+    driver.chord(&[CAPS_LOCK]);
+    driver.done();
+    let key_works = is_on(VK_CAPITAL);
+    let mut seen = Vec::new();
+    for on in [false, true, false] {
+        driver.enter_with_caps_lock(on);
+        seen.push(is_on(VK_CAPITAL));
+    }
+    println!("SEEN after a block: key works {key_works}, asked off on off: {seen:?}");
+    if is_on(VK_CAPITAL) {
+        by_hand(VK_CAPITAL, 0);
+        by_hand(VK_CAPITAL, KEYEVENTF_KEYUP);
+    }
+    let _ = daemon.stop();
+}

@@ -244,6 +244,7 @@ pub struct WindowsBackend {
     refused: Refused,
     /// A tap of Caps Lock did not switch it, so another program makes something else of it, or Windows itself does.
     caps_fails: bool,
+    caps_failed: Option<bool>,
     /// Only while another computer drives this one.
     pub watch: Option<Watch>,
 }
@@ -402,7 +403,22 @@ impl WindowsBackend {
     /// Taps Caps Lock if it is not `on` as it should be, but not while somebody here holds it.
     fn caps_lock(&mut self, on: bool) -> bool {
         // SAFETY: takes a number and only answers. Right at once, also after an event of our own (R12).
-        let is_on = || if crate::mutant(33) { unsafe { GetKeyState(VK_CAPITAL.into()) < 0 } } else if crate::mutant(34) { unsafe { GetAsyncKeyState(VK_CAPITAL.into()) } & 1 != 0 } else { unsafe { GetKeyState(VK_CAPITAL.into()) } & 1 != 0 };
+        let is_on = || {
+            // SAFETY: both only answer.
+            let (state, now) = unsafe { (GetKeyState(VK_CAPITAL.into()), GetAsyncKeyState(VK_CAPITAL.into())) };
+            if crate::mutant(33) { state < 0 } else if crate::mutant(34) { now & 1 != 0 } else { state & 1 != 0 }
+        };
+        if crate::mutant(40) {
+            // The repair that the review proposes.
+            let was = is_on();
+            self.caps_failed = self.caps_failed.filter(|at| *at == was);
+            if was == on || self.caps_failed.is_some() || is_down(VK_CAPITAL) {
+                return true;
+            }
+            let done = tap(VK_CAPITAL, 0x3A);
+            self.caps_failed = (done && is_on() == was).then_some(was);
+            return done;
+        }
         if crate::mutant(35) && !on { return true; }
         if (self.caps_fails && !crate::mutant(31)) || is_on() == on || (is_down(VK_CAPITAL) && !crate::mutant(32)) {
             return true;
