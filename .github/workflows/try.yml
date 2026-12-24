@@ -1,0 +1,45 @@
+name: try
+on: push
+permissions:
+  contents: read
+env:
+  WINDOWS_FEATURES: mdns,notifications,icon,files,clipboard
+  CARGO_TERM_COLOR: never
+jobs:
+  mistakes:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2]
+    env:
+      PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/[0-9]*
+            ~/.rustup/update-hashes
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-toolchain-v2-${{ hashFiles('rust-toolchain.toml') }}
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - shell: python
+        run: |
+          import json, os, re, subprocess
+          os.environ["DESKWEAVE_TEST_CLIPBOARD"] = "windows"
+          for m in json.loads(r"""[{"name": "masks twice", "file": "crates/deskweave/src/clipboard/dib.rs", "a": "if has_twice {", "b": "if has_twice && start == 0 {"}, {"name": "set keeps older copies", "file": "crates/deskweave/src/clipboard/windows.rs", "a": "        while self.changes.try_recv().is_ok() {}\n", "b": ""}, {"name": "read ignores the slot", "file": "crates/deskweave/src/clipboard/windows.rs", "a": "if slot.is_none() {", "b": "if slot.is_none() || number > 0 {"}, {"name": "work ignores off", "file": "crates/deskweave/src/clipboard/windows.rs", "a": "if self.shared.is_off.load(SeqCst) || self.write()", "b": "if self.write()"}, {"name": "run ignores off", "file": "crates/deskweave/src/clipboard/windows.rs", "a": "while !here.shared.is_off.load(SeqCst)\n                && GetMessageW", "b": "while GetMessageW"}, {"name": "promise stays", "file": "crates/deskweave/src/clipboard/windows.rs", "a": "drop(here.promised.take())", "b": "drop(here)"}, {"name": "timer anew each time", "file": "crates/deskweave/src/clipboard/windows.rs", "a": "if !self.settles.replace(true) {", "b": "if !self.settles.replace(true) || !self.window.is_null() {"}, {"name": "no HeapValidate", "file": "crates/deskweave/src/clipboard/windows.rs", "a": "if start.is_null() || HeapValidate(GetProcessHeap(), 0, start) == 0 {", "b": "if start.is_null() {"}, {"name": "not opened once more", "file": "crates/deskweave/src/clipboard/windows.rs", "a": "&& self.open() {\n                CloseClipboard();", "b": "&& self.window.is_null() {\n                CloseClipboard();"}, {"name": "WM_CLOSE", "file": "crates/deskweave/src/clipboard/windows.rs", "a": "        (WM_CLOSE, _) => {}\n", "b": ""}, {"name": "what waits stays", "file": "crates/deskweave/src/clipboard/windows.rs", "a": "(FORGET, Some(here)) => drop(here.to_write.take()),", "b": "(FORGET, Some(here)) => drop(here),"}, {"name": "right for images", "file": "crates/deskweave/src/clipboard/controller.rs", "a": "\"image\" => features::CLIPBOARD_IMAGES,", "b": "\"image\" => features::CLIPBOARD,"}]""")[int(os.environ["PART"])::3]:
+              good = open(m["file"], encoding="utf-8", newline="").read()
+              a, b = (m[k].replace("\n", "\r\n") if "\r\n" in good else m[k] for k in "ab")
+              assert good.count(a) == 1, m
+              open(m["file"], "w", encoding="utf-8", newline="").write(good.replace(a, b))
+              failed = []
+              for t in (["--lib", "clipboard::"], ["--test", "clipboard"]):
+                  r = subprocess.run(["cargo", "test", "-p", "deskweave", "--locked", "--no-default-features", "--features", os.environ["WINDOWS_FEATURES"], *t, "--", "--test-threads=1"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+                  failed += re.findall(r"^test (\S+) \.\.\. FAILED", r.stdout, re.M) or (["DOES NOT BUILD " + r.stderr[-1500:]] if "test result" not in r.stdout else [])
+              print("PLANTED", m["name"], "->", failed or "NOT NOTICED", flush=True)
+              open(m["file"], "w", encoding="utf-8", newline="").write(good)
