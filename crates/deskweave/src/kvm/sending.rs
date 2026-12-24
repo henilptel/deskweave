@@ -320,6 +320,7 @@ impl KvmManager {
                     Edge::Bottom => (0.0, px),
                 };
                 self.apply_ops(&[InjectOp::Move { dx, dy }]).await;
+                log::info!("DIAG put back by {px}");
             }
             Captured::Escape => {
                 let key = |pressed| InjectOp::Key {

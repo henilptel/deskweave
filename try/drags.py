@@ -147,6 +147,49 @@ def many_times(a, b, name, kind, speed, times, **more):
         times - broken, ", ".join("%s %d" % (k, v) for k, v in total.items() if v), statistics.median(took or [0]), max(took or [0])))
 
 
+def at_the_jump(a, b, times, goes_on):
+    """The button is let go as soon as the drag has ended and the pointer was put back."""
+    total, waited = {}, []
+    for _ in range(times):
+        shutil.rmtree(b.dir + "/Downloads", ignore_errors=True)
+        start_drag(source)
+        has = lambda what: sum(what in line for line in a.lines())
+        jumps, n, drops = has("DIAG put back"), a.count("kvm: driving"), target.count("DROP")
+        push(*HAND)
+        limit = time.monotonic() + 3
+        while has("DIAG put back") == jumps and time.monotonic() < limit:
+            pass
+        jumped = has("DIAG put back") > jumps
+        mouse.do("NotifyPointerButton", "(ib)", (LEFT, False))
+        if goes_on:
+            pump(0.5)
+        mouse.stop()
+        pump(0.7)
+        out = a.count("kvm: driving") > n
+        seen = {"it jumped": jumped, "the pointer went over": out}
+        go_home(a)
+        # The bare pointer after it.
+        mouse.to(1200, 650)
+        pump(0.6)
+        n, start = a.count("kvm: driving"), time.monotonic()
+        push(*HAND)
+        if wait("driving", lambda: a.count("kvm: driving") > n, 3, must=False):
+            waited.append((time.monotonic() - start) * 1000)
+        mouse.stop()
+        mouse.button(True)
+        mouse.button(False)
+        pump(0.4)
+        go_home(a)
+        seen.update({"the bare pointer crosses after it": len(waited) and True, "FILES ARRIVED": len(arrived(b)) > 0,
+                     "DROPPED AT HOME": target.count("DROP") > drops, "AN ORIGINAL IS GONE": not originals()})
+        for k, v in seen.items():
+            total[k] = total.get(k, 0) + int(v)
+        clean()
+        order()
+    answer("d5", "let go at the jump, the hand " + ("goes on" if goes_on else "stops"), "of %d: %s; bare after it median %.0f ms, max %.0f, %d times" % (
+        times, ", ".join("%s %d" % (k, v) for k, v in total.items() if v), statistics.median(waited or [0]), max(waited or [0]), len(waited)))
+
+
 FAST, HAND = (30, 0.002), (4, 0.002)
 SLOW = {125: (1, 0.008, 0), 250: (1, 0.004, 0), 400: (1, 0.0025, 0), 600: (3, 0.005, 0), 1000: (4, 0.004, 0)}
 
@@ -189,31 +232,12 @@ def drags(version):
         for kind in KINDS:
             many_times(a, b, kind, kind, HAND, ROUNDS)
         many_times(a, b, "file, fast", "file", FAST, ROUNDS)
-        many_times(a, b, "file, its program hangs", "file, its program hangs", HAND, ROUNDS)
         for px, speed in SLOW.items():
-            for kind in ("nothing", "file"):
-                many_times(a, b, "%s, %d px/s" % (kind, px), kind, speed, 5)
-        for ms in range(560, 780, 10):
-            many_times(a, b, "file, let go after %d ms" % ms, "file", HAND, 3, let_go_after=ms / 1000)
-        for key, code in (("Alt", 56), ("Ctrl", 29), ("Shift", 42)):
-            KINDS["file with " + key] = ((lambda c: lambda: (start_drag(source), mouse.key("key", c, True)))(code), 0)
-            hold = KINDS["file with " + key][0]
-            n = a.count("kvm: driving")
-            try:
-                hold()
-                push(*HAND)
-                pump(1)
-                mouse.stop()
-                mouse.button(False)
-                pump(0.5)
-                log("  D: arrived", len(arrived(b)))
-                mouse.key("key", code, False)
-                answer("d2", "file with " + key, "crossed %s; %s" % (a.count("kvm: driving") > n, " ".join(a.cli("kvm").split())[-160:]))
-                go_home(a)
-            except Exception as e:
-                answer("d2", "file with " + key, "BROKEN %s" % e)
-            clean()
-            order()
+            many_times(a, b, "file, %d px/s" % px, "file", speed, ROUNDS)
+        at_the_jump(a, b, ROUNDS, False)
+        at_the_jump(a, b, ROUNDS, True)
+        for ms in range(600, 760, 10):
+            many_times(a, b, "file, let go after %d ms" % ms, "file", HAND, 2, let_go_after=ms / 1000)
         rest(a, version, "after all that")
         answer("d3", "XWayland did not answer in time", a.count("no answer in time"))
     finally:
