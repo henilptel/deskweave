@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use log::info;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::{self, timeout_at};
+use tokio::time;
 
 use super::carry::{ASK_WAIT, Files, MAX_FILES, Taken};
 use super::receiver::Edge;
@@ -78,7 +78,6 @@ pub async fn take(
 ) -> Result<Taken, Reason> {
     let begin = time::Instant::now();
     let after = || begin.elapsed().as_millis();
-    let late = || Reason::from("the answers came too late");
     let list = list.await?;
     log::info!("DIAG the list {} {:?}", list.len(), String::from_utf8_lossy(&list[..list.len().min(400)]));
     if list.len() >= MAX_LIST as usize {
@@ -88,18 +87,16 @@ pub async fn take(
     let paths = paths(&list).ok_or_else(no_file)?;
     drop(list);
     let asked = after();
-    // The disk may sleep. Nobody waits for it, or the next drag could not be asked about.
-    let answer = files?(device, paths.clone(), false);
-    timeout_at(begin + ASK_WAIT, answer)
-        .await
-        .map_err(|_| late())??;
+    files?(device, paths.clone(), false).await?;
     let checked = after();
     // The list of a program that has ended in the middle of it may be cut.
     if !matches!(home.await?, Home::Files) {
         return Err("it is not dragged any more".into());
     }
+    // The disk may have slept. That is not looked at earlier: until it answers, nobody is asked again, so it never
+    // gets more than one job, however often somebody pushes.
     if begin.elapsed() > ASK_WAIT {
-        return Err(late());
+        return Err("the answers came too late".into());
     }
     let (done, ended) = oneshot::channel();
     let _ = ends.send((is_over, done));
@@ -321,10 +318,8 @@ mod tests {
             (LIST, yes(), (Ok(Home::Held), NOW), gone),
             (LIST, yes(), (Err("no answer".to_owned()), NOW), "no answer"),
         ] {
-            let begin = time::Instant::now();
             let refused = taken(list, files, home, Some(Ok(()))).await;
             assert_eq!(refused, (Err(why.to_owned()), false));
-            assert!(begin.elapsed() <= ASK_WAIT * 2, "{why}: a limit");
         }
         // The Escape did not help, or the capture closed after it.
         for ended in [Some(Err(no_end("a test"))), None] {
