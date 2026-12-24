@@ -1635,3 +1635,7 @@ pub(crate) mod tests {
         );
     }
 }
+#[cfg(test)]
+mod mac_core_cmp;
+#[cfg(test)]
+mod mac_core_old;

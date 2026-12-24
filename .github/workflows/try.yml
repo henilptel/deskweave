@@ -1,0 +1,36 @@
+name: try
+on: push
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 30
+      - run: cargo test -p deskweave --lib --test kvm --locked --no-run
+      - name: Old and new say the same
+        run: MANY=60000 cargo test -p deskweave --lib --locked kvm::mac_core -- --nocapture
+      - name: The real taps
+        run: DESKWEAVE_TEST_KVM=macos cargo test -p deskweave --lib --locked kvm::macos_capture -- --nocapture --test-threads=1
+      - name: A daemon that drives, and is driven
+        if: always()
+        run: DESKWEAVE_TEST_KVM=macos cargo test -p deskweave --test kvm --locked kvm_macos -- --nocapture --test-threads=1
+      - name: Sizes, before and after
+        if: always()
+        run: |
+          cargo build --release --locked -p deskweave
+          mkdir "$RUNNER_TEMP/old"; git archive 0e1727f0523cc7ab4a03d4fecbd5b843e341ad58 | tar -x -C "$RUNNER_TEMP/old"
+          (cd "$RUNNER_TEMP/old" && CARGO_TARGET_DIR="$RUNNER_TEMP/old-target" cargo build --release --locked -p deskweave)
+          for b in deskweaved deskweave; do echo "$b before $(stat -f %z "$RUNNER_TEMP/old-target/release/$b") after $(stat -f %z target/release/$b)"; done
+      - name: Limits
+        if: always()
+        run: scripts/budget.sh target/release
