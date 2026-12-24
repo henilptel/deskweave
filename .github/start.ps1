@@ -15,7 +15,10 @@ foreach ($n in 1..40) {
     $null = $p.Handle
     $started = $clock.ElapsedMilliseconds
     while ($p.MainWindowHandle -eq [IntPtr]::Zero -and $clock.Elapsed.TotalSeconds -lt 20) { Start-Sleep -Milliseconds 5; $p.Refresh() }
+    $handle = $clock.ElapsedMilliseconds
+    while (!$p.MainWindowTitle -and $clock.Elapsed.TotalSeconds -lt 20) { Start-Sleep -Milliseconds 5; $p.Refresh() }
     $shown = $clock.ElapsedMilliseconds
+    $title = $p.MainWindowTitle
     $cpu = [int]$p.TotalProcessorTime.TotalMilliseconds
     $d = $null
     while (!$d -and $clock.Elapsed.TotalSeconds -lt 25) { $d = Get-Process deskweaved -ErrorAction SilentlyContinue | Select-Object -First 1; if (!$d) { Start-Sleep -Milliseconds 10 } }
@@ -24,7 +27,7 @@ foreach ($n in 1..40) {
     foreach ($t in 1..200) { $null = & "$folder\deskweave.exe" status 2>&1; if (!$LASTEXITCODE) { break }; Start-Sleep -Milliseconds 20 }
     $answers = $clock.ElapsedMilliseconds
     if ($shown -gt 250) { $late++ }
-    "RESULT $n new=$($n % 2) call=$started ui_born=$ui shown=$shown cpu=$cpu daemon_born=$born answers=$answers"
+    "RESULT $n new=$($n % 2) call=$started ui_born=$ui handle=$handle shown=$shown own=$($shown - $started) title=$title cpu=$cpu daemon_born=$born answers=$answers"
     Stop-Process $p -Force
     $null = & "$folder\deskweave.exe" stop 2>&1
     foreach ($t in 1..100) { if (!(Get-Process deskweaved, deskweave-ui -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 50 }
