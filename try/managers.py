@@ -46,7 +46,7 @@ def drop_nothing():
     pump(0.45)  # no double click
 
 
-def icons(folder, area, step=(50, 40)):
+def icons(folder, area, back, step=(50, 40)):
     """Where each file is: what is dragged from there?"""
     x, y, w, h = area
     hits = {}
@@ -56,6 +56,7 @@ def icons(folder, area, step=(50, 40)):
             pump(0.08)
             names = dragged(folder)
             drop_nothing()
+            back()
             if names and len(names) == 1:
                 hits.setdefault(names[0], []).append((px, py))
     log("icons", hits)
@@ -121,6 +122,7 @@ def rounds(a, b, who, folder, spot, names, area, select=None):
 def manager(a, b, who, argv, folder, area=None):
     try:
         fill(folder)
+        back = lambda: None
         if argv:
             known = [w[:2] for w in windows()]
             App(who, argv, env)
@@ -128,14 +130,17 @@ def manager(a, b, who, argv, folder, area=None):
             wait("its window", new, 40)
             pump(2)
             title = new()[-1][0]
-            js("(() => { const w = global.get_window_actors().map(a => a.meta_window).find(w => w.title === %s);"
-               "w.move_resize_frame(true, 40, 100, 660, 460); w.raise(); w.activate(global.get_current_time()); return 1; })()" % json.dumps(title))
+            # An empty place of a window may move it: it is put back after each look.
+            back = lambda: js("(() => { const w = global.get_window_actors().map(a => a.meta_window).find(w => w.title === %s);"
+               "const r = w.get_frame_rect(); if (r.x === 40 && r.y === 100) return 0; w.move_resize_frame(true, 40, 100, 660, 460); w.raise();"
+               "w.activate(global.get_current_time()); return 1; })()" % json.dumps(title))
+            back()
             pump(1.5)
             x, y, w, h = frame(title)
             log("window", title, x, y, w, h)
-            area = (x + 20, y + 65, w - 40, h - 90)
+            area = (x + 20, y + 65, w - 40, h - 190)
         picture(who + "-start")
-        spots = icons(folder, area)
+        spots = icons(folder, area, back)
         answer("n0", who + ", icons found", "%s; windows %s" % (sorted(spots), [w[:2] for w in windows()]))
         picture(who + "-probed")
         one, three = ["big one.bin"], ["a.txt", "big one.bin", "d \u00fcber #1.txt"]
@@ -175,7 +180,7 @@ def managers():
         pump(0.5)
         if "ding" in MORE:
             place("target", 440, 440)
-            manager(a, b, "desktop icons", None, os.environ["HOME"] + "/Desktop", (20, 45, 1240, 380))
+            manager(a, b, "desktop icons", None, os.environ["HOME"] + "/Desktop", (20, 45, 220, 640))
         else:
             place("target", 880, 440)
             for who, argv in (("nautilus", ["nautilus", "--new-window"]), ("thunar", ["thunar"])):
