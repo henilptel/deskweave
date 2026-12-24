@@ -1,0 +1,66 @@
+name: try
+on: push
+permissions:
+  contents: read
+jobs:
+  key: # a throwaway key, packed exactly like the real one
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: |
+          printf '[req]\ndistinguished_name=d\nx509_extensions=x\nprompt=no\n[d]\nCN=Weave\n[x]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\n' > c.conf
+          openssl req -x509 -newkey rsa:3072 -nodes -sha256 -days 7300 -keyout key.pem -out c.crt -config c.conf
+          openssl pkcs12 -export -legacy -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1 -name Weave -inkey key.pem -in c.crt -out c.p12 -passout pass:try
+          mkdir out; base64 -w0 c.p12 > out/p12; openssl x509 -in c.crt -noout -fingerprint -sha1 | sed 's/.*=//; s/://g' | tr A-F a-f > out/id
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: key
+          path: out
+  mac:
+    needs: key
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, macos-15-intel, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: key
+          path: key
+      # The programs of 0.1.0 instead of a build of 20 minutes.
+      - run: |
+          gh release download v0.1.0 -R henildevs/deskweave -p '*.dmg'
+          hdiutil attach -quiet -nobrowse -mountpoint /tmp/old ./*.dmg
+          for kind in x86_64 arm64; do
+            mkdir $kind; for p in deskweave deskweaved deskweave-ui; do lipo /tmp/old/Weave.app/Contents/MacOS/$p -thin $kind -output $kind/$p; done
+            cp /tmp/old/Weave.app/Contents/Resources/licences.txt $kind/
+          done
+          cp -R /tmp/old/Weave.app /tmp/first.app; hdiutil detach -quiet /tmp/old
+          sed -i '' 's/^version = "0.1.1"/version = "0.1.0"/' Cargo.toml crates/deskweave/Cargo.toml
+          sed -i '' "s/5cd60947045a067aa69dc7bc87ad398a7801ba70/$(cat key/id)/" scripts/try-mac-image.sh
+          grep -c "$(cat key/id)" scripts/try-mac-image.sh
+      - name: Signed with the certificate
+        run: |
+          echo "::add-mask::try"
+          MAC_CERTIFICATE="$(cat key/p12)" MAC_CERTIFICATE_PASSWORD=try scripts/mac-app.sh image own x86_64 arm64
+          RELEASED=true scripts/try-mac-image.sh own/deskweave-mac-universal.dmg x86_64 arm64
+          echo "RESULT released: good"
+          hdiutil attach -quiet -nobrowse -mountpoint /tmp/own own/deskweave-mac-universal.dmg
+          for x in /tmp/own/Weave.app /tmp/own/Weave.app/Contents/MacOS/deskweaved /tmp/own/Weave.app/Contents/MacOS/deskweave; do echo "RESULT $(codesign -d -r- "$x" 2>/dev/null)"; done
+          hdiutil detach -quiet /tmp/own
+      - name: Is anything left behind
+        run: |
+          security list-keychains; if security find-identity -p codesigning | grep Weave; then echo "RESULT key is still there"; exit 1; fi
+          echo "RESULT nothing left"
+      - name: Ad hoc, as in a pull request
+        run: |
+          scripts/mac-app.sh image adhoc x86_64 arm64
+          scripts/try-mac-image.sh adhoc/deskweave-mac-universal.dmg x86_64 arm64; echo "RESULT ad hoc: good"
+          if RELEASED=true scripts/try-mac-image.sh adhoc/deskweave-mac-universal.dmg x86_64 arm64; then echo "RESULT ad hoc passed as a release"; exit 1; fi
+          if scripts/try-mac-image.sh own/deskweave-mac-universal.dmg x86_64 arm64; then echo "RESULT a release passed as ad hoc"; exit 1; fi
+          echo "RESULT the wrong kind is refused both times"
