@@ -1,0 +1,30 @@
+name: try
+on: push
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  again:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm, windows-2025]
+        features: ["mdns,notifications,icon,files,clipboard", "mdns,notifications,icon,files,clipboard,kvm"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      DESKWEAVE_TEST_CLIPBOARD: windows
+      F: ${{ matrix.features }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo test -p deskweave --locked --no-default-features --features $env:F --test clipboard --no-run
+      - run: |
+          $bad = 0
+          foreach ($i in 1..60) {
+              $said = cargo test -q -p deskweave --locked --no-default-features --features $env:F --test clipboard -- --test-threads=1 what_other_programs 2>&1 | Out-String
+              if ($LASTEXITCODE) { $bad++; if ($bad -le 2) { $said } }
+          }
+          "AGAIN | ${{ matrix.os }} | $env:F | $bad of 60 failed"
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error' } -ErrorAction SilentlyContinue | Select-Object -First 5 | ForEach-Object { "CRASH | " + ($_.Message -replace '\s+', ' ') }
+          exit 0
