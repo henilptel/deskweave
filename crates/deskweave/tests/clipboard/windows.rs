@@ -570,10 +570,11 @@ fn what_other_programs_do_to_it_does_not_end_the_daemon() {
     let Some(test) = Test::start("what_other_programs_do_to_it") else {
         return;
     };
-    // In place of memory, a number: an address that every program can read, and one that none can.
-    let program = Program::new();
-    for number in [0x7ffe_0100, 0x10] {
+    // In place of memory, a number: an address that every program can read, one that looks like memory that can be
+    // moved, and one that nobody can read.
+    for number in [0x7ffe_0100, 0x7ffe_0108, 0x10] {
         for (name, kind) in [("CanUploadToCloudClipboard", "hidden"), ("PNG", "other")] {
+            let program = Program::new();
             let open = program.open();
             if kind == "hidden" {
                 open.copy(&[(TEXT, Some(&wide("a password")))]);
@@ -582,6 +583,7 @@ fn what_other_programs_do_to_it_does_not_end_the_daemon() {
             }
             give_a_number(format(name), number);
             drop(open);
+            drop(program); // it would not answer
             test.last_is(kind);
             test.copies_text(&format!("after {name} {number}"));
         }
@@ -604,7 +606,7 @@ fn memory(daemon: &DaemonGuard) -> usize {
 
 #[test]
 fn after_a_large_picture_the_daemon_is_small_again() {
-    let Some(test) = Test::start("after_a_large_picture_the_daemon_is_small_again") else {
+    let Some(mut test) = Test::start("after_a_large_picture_the_daemon_is_small_again") else {
         return;
     };
     test.copies_text("first");
@@ -630,7 +632,7 @@ fn after_a_large_picture_the_daemon_is_small_again() {
         memory(&test.daemon),
         start.elapsed()
     );
-    assert_eq!(test.gets(), "no text");
+    test.gets_a_picture();
     let settled = number();
     test.gets_nothing();
     assert_eq!(number(), settled, "it reads it again and again");
