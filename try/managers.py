@@ -99,6 +99,10 @@ def rounds(a, b, who, folder, spot, names, area, select=None):
         took += [(time.monotonic() - start) * 1000] if out else []
         pump(0.15)
         mouse.stop()
+        if not out:  # else the icons move
+            log("NOT CROSSED", i, lister.ask(quiet=True))
+            hand.escape()
+            pump(0.1)
         mouse.button(False)
         there = b.dir + "/Downloads"
         whole = {k: v[:2] for k, v in before.items() if k in want}
@@ -129,15 +133,15 @@ def manager(a, b, who, argv, folder, area=None):
             new = lambda: [w for w in windows() if w[:2] not in known and w[4] > 200]
             wait("its window", new, 40)
             pump(2)
-            title = new()[-1][0]
-            # An empty place of a window may move it: it is put back after each look.
-            back = lambda: js("(() => { const w = global.get_window_actors().map(a => a.meta_window).find(w => w.title === %s);"
-               "const r = w.get_frame_rect(); if (r.x === 40 && r.y === 100) return 0; w.move_resize_frame(true, 40, 100, 660, 460); w.raise();"
-               "w.activate(global.get_current_time()); return 1; })()" % json.dumps(title))
+            # An empty place of a window may move it: it is put back after each look. Its title may change.
+            find = ("global.get_window_actors().map(a => a.meta_window)"
+                    ".find(w => (w.get_wm_class() || '').toLowerCase().includes(%s))" % json.dumps(who))
+            back = lambda: js("(() => { const w = " + find + "; const r = w.get_frame_rect(); if (r.x === 40 && r.y === 100) return 0;"
+                              "w.move_resize_frame(true, 40, 100, 660, 460); w.raise(); w.activate(global.get_current_time()); return 1; })()")
             back()
             pump(1.5)
-            x, y, w, h = frame(title)
-            log("window", title, x, y, w, h)
+            x, y, w, h = js("(() => { const r = " + find + ".get_frame_rect(); return [r.x, r.y, r.width, r.height]; })()")
+            log("window", who, x, y, w, h)
             area = (x + 20, y + 65, w - 40, h - 190)
         picture(who + "-start")
         spots = icons(folder, area, back)
