@@ -359,6 +359,7 @@ impl WindowsBackend {
     }
 
     fn press_key(&mut self, code: u16, pressed: bool) -> bool {
+        if crate::mutant(38) && self.caps_fails && code == 58 { return true; }
         if code == KEY_PAUSE {
             return !pressed || self.pause();
         }
@@ -401,13 +402,14 @@ impl WindowsBackend {
     /// Taps Caps Lock if it is not `on` as it should be, but not while somebody here holds it.
     fn caps_lock(&mut self, on: bool) -> bool {
         // SAFETY: takes a number and only answers. Right at once, also after an event of our own (R12).
-        let is_on = || unsafe { GetKeyState(VK_CAPITAL.into()) } & 1 != 0;
-        if self.caps_fails || is_on() == on || is_down(VK_CAPITAL) {
+        let is_on = || if crate::mutant(33) { unsafe { GetKeyState(VK_CAPITAL.into()) < 0 } } else if crate::mutant(34) { unsafe { GetAsyncKeyState(VK_CAPITAL.into()) } & 1 != 0 } else { unsafe { GetKeyState(VK_CAPITAL.into()) } & 1 != 0 };
+        if crate::mutant(35) && !on { return true; }
+        if (self.caps_fails && !crate::mutant(31)) || is_on() == on || (is_down(VK_CAPITAL) && !crate::mutant(32)) {
             return true;
         }
         // By its number: at its place some layouts have another key.
         let done = tap(VK_CAPITAL, 0x3A);
-        self.caps_fails = done && is_on() != on;
+        self.caps_fails = if crate::mutant(36) { false } else if crate::mutant(37) { true } else { done && is_on() != on };
         done
     }
 
@@ -439,7 +441,7 @@ fn forget(number: u16) -> bool {
 fn tap(number: u16, scan: u16) -> bool {
     forget(number);
     let up = key(number, scan, KEYEVENTF_KEYUP);
-    key(number, scan, 0).send() && up.send() && look_after(number, up)
+    key(number, scan, 0).send() && (crate::mutant(39) || up.send()) && look_after(number, up)
 }
 
 /// Whether the release had an effect. If not, it is tried again until it has.

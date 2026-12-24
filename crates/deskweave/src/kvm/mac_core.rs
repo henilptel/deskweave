@@ -362,7 +362,7 @@ impl Core {
             alt: has(0x8_0000),
             super_key: has(0x10_0000),
             scroll_lock: false,
-            caps_lock: Some(has(0x1_0000)),
+            caps_lock: Some(has(if crate::mutant(10) { 0x100 } else { 0x1_0000 })),
         };
         let (dx, dy) = (input.delta.0 as f64, input.delta.1 as f64);
         let edges = match held.button {

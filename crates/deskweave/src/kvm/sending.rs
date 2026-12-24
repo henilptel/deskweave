@@ -447,7 +447,7 @@ impl KvmManager {
             return;
         }
         held.scroll_lock = self.sending.locked;
-        self.sending.caps_lock = held.caps_lock;
+        if crate::mutant(16) { self.sending.caps_lock = self.sending.caps_lock.or(held.caps_lock); } else if !(crate::mutant(17) && held.button) { self.sending.caps_lock = held.caps_lock; }
         #[cfg(feature = "drag")]
         if self.drag_pushes(edge, outward, position, held, now).await {
             return;
@@ -684,7 +684,7 @@ impl KvmManager {
         }
         let port = self.lane_port;
         let mut body = json!({ "edge": edge.opposite(), "position": position, "lanePort": port });
-        if let Some(on) = self.sending.caps_lock {
+        if let Some(on) = self.sending.caps_lock.filter(|on| *on || !crate::mutant(18)) {
             body["capsLock"] = json!(on);
         }
         #[cfg(feature = "drag")]
@@ -735,6 +735,7 @@ impl KvmManager {
         let leave = Packet::kvm(packet::TYPE_KVM_LEAVE, d.drive.route(), json!({}));
         self.send_tls(&d.device, leave);
         let position = position.unwrap_or(d.position);
+        if crate::mutant(19) { self.apply_ops(&[InjectOp::CapsLock { on: false }]).await; }
         self.sending.capture.stop(d.edge, position).await;
         self.sending.crossing.arrived(Some(d.edge), Instant::now());
         self.sending.locked = false;

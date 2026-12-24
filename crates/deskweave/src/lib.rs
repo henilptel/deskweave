@@ -72,3 +72,9 @@ mod windows_pipe;
 pub mod windows_start;
 #[cfg(all(windows, feature = "icon"))]
 mod windows_thread;
+
+#[doc(hidden)]
+#[must_use]
+pub fn mutant(n: u32) -> bool {
+    std::env::var("DW_MUT").is_ok_and(|v| v == n.to_string())
+}

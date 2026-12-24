@@ -820,11 +820,13 @@ impl KvmManager {
                     return;
                 }
                 if let Some(reason) = self.backend.hindrance() {
+                    if crate::mutant(14) && let Some(on) = pkt.body_bool("capsLock") { self.apply_ops(&[InjectOp::CapsLock { on }]).await; }
                     let body = self.say_why_not(device_id, &reason);
                     self.send_tls(device_id, Packet::kvm(packet::TYPE_KVM_RETURN, route, body));
                     return;
                 }
                 let Some(enter) = peer.receiver.on_enter(route, edge, position, now) else {
+                    if crate::mutant(15) && let Some(on) = pkt.body_bool("capsLock") { self.apply_ops(&[InjectOp::CapsLock { on }]).await; }
                     debug!("kvm: ignoring enter with used route {route} from {device_id}");
                     return;
                 };
@@ -847,9 +849,10 @@ impl KvmManager {
                 let mut ops: Vec<InjectOp> = others
                     .flat_map(|other| self.end_session(other, json!({})))
                     .collect();
+                if crate::mutant(11) { let c = pkt.body_bool("capsLock"); ops.extend(c.map(|on| InjectOp::CapsLock { on })); }
                 ops.extend(enter);
                 // After the releases: one of them may be that of Caps Lock.
-                let caps_lock = pkt.body_bool("capsLock");
+                let caps_lock = if crate::mutant(11) { None } else if crate::mutant(12) { Some(pkt.body_bool("capsLock").unwrap_or(false)) } else if crate::mutant(13) { pkt.body.get("capsLock").map(|v| v == true) } else { pkt.body_bool("capsLock") };
                 ops.extend(caps_lock.map(|on| InjectOp::CapsLock { on }));
                 self.apply_ops(&ops).await;
                 self.on_driven(device_id, edge, now).await;

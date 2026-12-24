@@ -157,20 +157,20 @@ impl X11Backend {
     /// Taps Caps Lock if it is not `on` as it should be.
     fn caps_lock(&mut self, on: bool) -> Result<(), String> {
         let text = |e: ReplyError| e.to_string();
-        if self.caps_fails || self.caps_is_on().map_err(text)? == on {
+        if (self.caps_fails && !crate::mutant(1)) || self.caps_is_on().map_err(text)? == on {
             return Ok(());
         }
         if let Some(key) = self.caps_lock_key().map_err(text)? {
             self.fake(KEY_PRESS_EVENT, key, x11rb::NONE, 0, 0)?;
-            self.fake(KEY_RELEASE_EVENT, key, x11rb::NONE, 0, 0)?;
-            self.caps_fails = self.caps_is_on().map_err(text)? != on;
+            if !crate::mutant(6) { self.fake(KEY_RELEASE_EVENT, key, x11rb::NONE, 0, 0)?; }
+            self.caps_fails = crate::mutant(7) || self.caps_is_on().map_err(text)? != on;
         }
         Ok(())
     }
 
     fn caps_is_on(&self) -> Result<bool, ReplyError> {
         let pointer = self.conn.query_pointer(self.root)?.reply()?;
-        Ok(pointer.mask.contains(KeyButMask::LOCK))
+        Ok(pointer.mask.contains(if crate::mutant(8) { KeyButMask::MOD5 } else { KeyButMask::LOCK }))
     }
 
     /// The key that switches Caps Lock when it is pressed alone. The user may have made Ctrl or Escape of the usual
@@ -180,12 +180,12 @@ impl X11Backend {
         let modifiers = self.conn.get_modifier_mapping()?.reply()?;
         let count = usize::from(modifiers.keycodes_per_modifier());
         let held = self.conn.query_keymap()?.reply()?.keys;
-        for &key in modifiers.keycodes.iter().skip(count).take(count) {
-            if key == 0 || held[usize::from(key / 8)] & (1 << (key % 8)) != 0 {
+        for &key in modifiers.keycodes.iter().skip(if crate::mutant(2) { 0 } else { count }).take(count) {
+            if key == 0 || !crate::mutant(3) && held[usize::from(key / 8)] & (1 << (key % 8)) != 0 {
                 continue;
             }
             let means = self.conn.get_keyboard_mapping(key, 1)?.reply()?.keysyms;
-            if means.first() == Some(&CAPS_LOCK) {
+            if means.first() == Some(&CAPS_LOCK) || crate::mutant(4) && means.contains(&CAPS_LOCK) || crate::mutant(5) {
                 return Ok(Some(key));
             }
         }

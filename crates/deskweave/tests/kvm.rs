@@ -1891,3 +1891,67 @@ fn macos_text_copied_while_driven_is_sent_sooner() {
     assert!(at_rest > Duration::from_millis(1200), "{at_rest:?}");
     let _ = daemon.stop();
 }
+
+/// Of the review: more settings, a frozen keyboard, entering twice at once.
+#[cfg(target_os = "linux")]
+#[test]
+fn review_caps_lock_more() {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{Allow, ConnectionExt as _, GrabMode, KeyButMask};
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    use x11rb::wrapper::ConnectionExt as _;
+    if !require_specific("review_caps", "x11") {
+        return;
+    }
+    let _guard = KVM_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let (conn, _) = x11rb::rust_connection::RustConnection::connect(None).expect("x11");
+    let root = conn.setup().roots[0].root;
+    let is_on = || conn.query_pointer(root).unwrap().reply().unwrap().mask.contains(KeyButMask::LOCK);
+    let hand = |key: u8, down: bool| {
+        conn.xtest_fake_input(3 - u8::from(down), key, 0, root, 0, 0, 0).unwrap();
+        conn.sync().unwrap();
+    };
+    let settings = |layout: &str, options: &str| {
+        let mut c = Command::new("setxkbmap");
+        c.args(["-layout", layout, "-option", "", "-option", options]);
+        assert!(c.status().unwrap().success());
+    };
+    for (layout, options) in [("us", ""), ("us,ru", ""), ("ru,us", ""), ("fr", ""), ("de", "caps:swapescape"), ("us", "ctrl:swapcaps"),
+        ("us", "shift:both_capslock"), ("us", "caps:shiftlock"), ("us", "caps:escape_shifted_capslock"), ("us", "caps:none"), ("us", "caps:capslock"),
+        ("us", "shift:breaks_caps"), ("us", "caps:internal"), ("us", "caps:backspace"), ("jp", ""), ("us", "grp:shift_caps_switch"), ("us", "caps:super"), ("de(neo)", "")] {
+        settings(layout, options);
+        let mut daemon = start_daemon();
+        let mut peer = PairedPeer::connect_and_pair(&daemon, "8123456789abcdef0123456789abcdef");
+        let mut seen = vec![is_on()];
+        for (n, on) in [true, true, false, false, true, false].into_iter().enumerate() {
+            enter_with_caps_lock(&mut peer, n as u32 + 1, &json!(on));
+            seen.push(is_on());
+        }
+        let keys = conn.query_keymap().unwrap().reply().unwrap().keys;
+        let held = keys.iter().map(|b| b.count_ones()).sum::<u32>();
+        eprintln!("SEEN {layout} {options}: {} held {held}", seen.iter().map(|b| if *b { '1' } else { '0' }).collect::<String>());
+        // Shift is held by a hand here.
+        hand(50, true);
+        enter_with_caps_lock(&mut peer, 10, &json!(true));
+        let with = is_on();
+        hand(50, false);
+        enter_with_caps_lock(&mut peer, 11, &json!(false));
+        eprintln!("SEEN   with Shift held here: on {with} then off {}", is_on());
+        let _ = daemon.stop();
+    }
+    settings("us", "");
+    if is_on() { hand(66, true); hand(66, false); }
+    let mut daemon = start_daemon();
+    let mut peer = PairedPeer::connect_and_pair(&daemon, "8123456789abcdef0123456789abcdef");
+    // A program froze the keyboard for a moment, as menus and window managers do while they decide.
+    conn.grab_keyboard(false, root, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::SYNC).unwrap().reply().unwrap();
+    enter_with_caps_lock(&mut peer, 1, &json!(true));
+    let frozen = is_on();
+    conn.allow_events(Allow::ASYNC_KEYBOARD, x11rb::CURRENT_TIME).unwrap();
+    conn.ungrab_keyboard(x11rb::CURRENT_TIME).unwrap();
+    conn.sync().unwrap();
+    let after = is_on();
+    enter_with_caps_lock(&mut peer, 2, &json!(!after));
+    eprintln!("SEEN frozen: {frozen}, after {after}, next enter asks {} gets {}", !after, is_on());
+    let _ = daemon.stop();
+}
