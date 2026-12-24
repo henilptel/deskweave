@@ -17,7 +17,8 @@ use log::{debug, warn};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::timeout;
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, GetLastError, GlobalFree, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    ERROR_ACCESS_DENIED, GetLastError, GlobalFree, HANDLE, HWND, LPARAM, LRESULT, SetLastError,
+    WPARAM,
 };
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, CountClipboardFormats, EmptyClipboard,
@@ -26,13 +27,13 @@ use windows_sys::Win32::System::DataExchange::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    GMEM_MOVEABLE, GetProcessHeap, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, HeapValidate,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
     KillTimer, MSG, PostMessageW, RegisterClassW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetTimer,
-    WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROYCLIPBOARD, WM_NULL, WM_RENDERALLFORMATS, WM_RENDERFORMAT,
-    WM_TIMER, WNDCLASSW,
+    WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROYCLIPBOARD, WM_NULL, WM_RENDERALLFORMATS,
+    WM_RENDERFORMAT, WM_TIMER, WNDCLASSW,
 };
 use windows_sys::core::w;
 
@@ -41,6 +42,8 @@ use crate::windows_library::has_all;
 
 /// From the daemon: something lies in the slot, or it is the end.
 const LOOK: u32 = WM_APP;
+/// From the daemon: what still waits for the clipboard must not come any more.
+const FORGET: u32 = WM_APP + 1;
 /// Our only timer.
 const TIMER: usize = 1;
 /// The numbers of Windows for text, and for a bitmap with the newest header.
@@ -144,6 +147,12 @@ impl WindowsBackend {
         // What was copied before this is old now. While the slot is full, the thread sends nothing more.
         while self.changes.try_recv().is_ok() {}
         self.shared.post(LOOK);
+    }
+
+    /// Nothing that still waits for the clipboard gets there.
+    pub fn drop_waiting(&self) {
+        self.shared.slot().take();
+        self.shared.post(FORGET);
     }
 
     /// In case Windows did not tell of a change.
@@ -292,6 +301,7 @@ unsafe extern "system" fn on_message(
     let here = HERE.with_borrow(Option::clone);
     match (message, here) {
         (LOOK, Some(here)) => here.take(),
+        (FORGET, Some(here)) => drop(here.to_write.take()),
         (WM_CLIPBOARDUPDATE, Some(here)) => here.has_news(),
         (WM_TIMER, Some(here)) => {
             // SAFETY: It is ours, and would come again and again.
@@ -304,6 +314,8 @@ unsafe extern "system" fn on_message(
         (WM_RENDERALLFORMATS, Some(here)) => here.render_at_the_end(),
         // Something else is there now. This also comes while we empty it ourselves.
         (WM_DESTROYCLIPBOARD, Some(here)) => drop(here.promised.take()),
+        // Any program can send this one, and Windows would take our window away.
+        (WM_CLOSE, _) => {}
         // SAFETY: These are the arguments that Windows gave us.
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
@@ -448,11 +460,17 @@ impl Here {
             return false;
         }
         let (concealed, found) = self.copy();
-        // SAFETY: We have opened it.
+        // SAFETY: We have opened it, each time.
         unsafe {
             // Our reading can have changed it, too.
             self.number.set(GetClipboardSequenceNumber());
             CloseClipboard();
+            // Windows keeps a copy of what we have read in our memory, up to 160 MB, or a password. It lets go of
+            // it when somebody who does not own the clipboard opens it once more. Microsoft does not promise
+            // that; without it, the copy goes with the next change.
+            if (concealed || !matches!(found, Found::Text(_))) && self.open() {
+                CloseClipboard();
+            }
         }
         self.to_read.set(false);
         let change = Change {
@@ -534,9 +552,10 @@ impl Found {
 fn lives(owner: HWND) -> bool {
     let mut answer = 0;
     // SAFETY: Only numbers go over, and `answer` takes one. Windows says no if the other program has more
-    // rights than we do. It may live.
+    // rights than we do. It may live. An old error must not say that.
     owner.is_null()
         || unsafe {
+            SetLastError(0);
             SendMessageTimeoutW(
                 owner,
                 WM_NULL,
@@ -555,32 +574,29 @@ fn has(format: u32) -> bool {
     unsafe { IsClipboardFormatAvailable(format) != 0 }
 }
 
-/// The clipboard is open. None if its owner does not give it, or if it is larger than `most`. Windows keeps a
-/// copy of its own in our memory until somebody copies something else, and we may not free that one.
+/// The clipboard is open. None if its owner does not give it, if it is no memory, or larger than `most` or than
+/// what we can get.
 fn data(format: u32, most: usize) -> Option<Vec<u8>> {
-    // SAFETY: The memory belongs to the clipboard, and stays as it is until that is closed. It is only read, and
-    // only as many bytes as it has. For all formats that we ask for it is memory of this kind.
+    // SAFETY: For a format with a name, Windows gives us whatever number its owner has put there. So only a block of
+    // our own heap is used: Windows has made it for us, and it stays as it is until the clipboard is closed. It is
+    // only read, and only as many bytes as it has.
     unsafe {
         let memory = GetClipboardData(format);
-        let size = if memory.is_null() {
-            0
-        } else {
-            GlobalSize(memory)
-        };
-        if size > most {
-            debug!("clipboard: skipped {size} bytes (over {most})");
-        }
-        let start = if (1..=most).contains(&size) {
-            GlobalLock(memory).cast::<u8>()
-        } else {
-            null_mut()
-        };
-        if start.is_null() {
+        let start = GlobalLock(memory);
+        // `GlobalSize` of something else ends the process.
+        if start.is_null() || HeapValidate(GetProcessHeap(), 0, start) == 0 {
             return None;
         }
-        let bytes = std::slice::from_raw_parts(start, size).to_vec();
+        let size = GlobalSize(memory);
+        let mut bytes = Vec::new();
+        let fits = (1..=most).contains(&size) && bytes.try_reserve_exact(size).is_ok();
+        if fits {
+            bytes.extend_from_slice(std::slice::from_raw_parts(start.cast::<u8>(), size));
+        } else {
+            debug!("clipboard: skipped {size} bytes (over {most})");
+        }
         GlobalUnlock(memory);
-        Some(bytes)
+        fits.then_some(bytes)
     }
 }
 
@@ -653,10 +669,55 @@ mod tests {
         }
     }
 
+    fn has_a_clipboard(test: &str) -> bool {
+        let is_there = std::env::var("DESKWEAVE_TEST_CLIPBOARD").as_deref() == Ok("windows");
+        if !is_there {
+            println!("{test}: skipped (set DESKWEAVE_TEST_CLIPBOARD=windows)");
+        }
+        is_there
+    }
+
+    async fn wait_until(is_so: impl Fn() -> bool) {
+        let so = async {
+            while !is_so() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        assert!(timeout(Duration::from_secs(10), so).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn what_is_old_or_too_late_goes_nowhere() {
+        if !has_a_clipboard("old_or_late") {
+            return;
+        }
+        let quiet = Duration::from_millis(700);
+        let mut backend = WindowsBackend::open(SharedImageConfig::default());
+        wait_until(|| backend.shared.window.load(SeqCst) != 0).await;
+        // A device sends something while an older copy waits for the daemon.
+        copy("waits for the daemon");
+        wait_until(|| !backend.changes.is_empty()).await;
+        backend.set_text("from a device");
+        let next = timeout(quiet, backend.next_change()).await;
+        assert!(next.is_err(), "{next:?}");
+        // And while the thread reads one.
+        *backend.shared.slot() = Some(Content::Text("newer".to_owned()));
+        copy("is read now");
+        let next = timeout(quiet, backend.next_change()).await;
+        assert!(next.is_err(), "{next:?}");
+
+        // SAFETY: Nothing goes in.
+        let number = || unsafe { GetClipboardSequenceNumber() };
+        let before = number();
+        backend.shared.is_off.store(true, SeqCst);
+        backend.set_text("too late");
+        backend.close().await;
+        assert_eq!(number(), before, "written after it was turned off");
+    }
+
     #[tokio::test]
     async fn a_change_that_windows_does_not_tell_is_found_when_we_look_again() {
-        if std::env::var("DESKWEAVE_TEST_CLIPBOARD").as_deref() != Ok("windows") {
-            println!("look_again: skipped (set DESKWEAVE_TEST_CLIPBOARD=windows)");
+        if !has_a_clipboard("look_again") {
             return;
         }
         let long = Duration::from_secs(10);

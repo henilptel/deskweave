@@ -9,11 +9,15 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
 
 use png::{ColorType, Decoder};
-use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    CBM_INIT, CreateDIBitmap, DIB_RGB_COLORS, GetDC, ReleaseDC,
+};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
@@ -21,7 +25,8 @@ use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS
 use windows_sys::Win32::System::Threading::GetProcessHandleCount;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GWLP_WNDPROC,
-    GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE, MSG, SetWindowLongPtrW, WM_RENDERFORMAT,
+    GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE, MSG, PostMessageW, SetWindowLongPtrW,
+    WM_CLOSE, WM_RENDERFORMAT,
 };
 use windows_sys::core::w;
 
@@ -30,6 +35,8 @@ use super::*;
 pub const TEXT: u32 = 13;
 /// Bitmaps with the short header. Windows makes them from those with the newest.
 const BITMAP: u32 = 8;
+/// A bitmap that only the screen of this computer knows.
+const OF_THE_SCREEN: u32 = 2;
 /// So much longer than `GetClipboardData` waits for a program that hangs.
 const HANGS: Duration = Duration::from_secs(60);
 
@@ -166,8 +173,8 @@ pub fn text() -> String {
 }
 
 /// The windows for the clipboard that this daemon has.
-fn windows(daemon: &DaemonGuard) -> usize {
-    let (mut last, mut count) = (null_mut(), 0);
+fn windows(daemon: &DaemonGuard) -> Vec<HWND> {
+    let (mut last, mut all) = (null_mut(), Vec::new());
     loop {
         let mut process = 0;
         // SAFETY: The name ends with a zero, and `process` takes a number.
@@ -176,15 +183,17 @@ fn windows(daemon: &DaemonGuard) -> usize {
             GetWindowThreadProcessId(last, &raw mut process);
         }
         if last.is_null() {
-            return count;
+            return all;
         }
-        count += usize::from(Some(process) == daemon.pid());
+        if Some(process) == daemon.pid() {
+            all.push(last);
+        }
     }
 }
 
 /// From then on it notices each copy.
 pub fn wait_for_its_window(daemon: &DaemonGuard) {
-    wait_until("a window for the clipboard", || windows(daemon) == 1);
+    wait_until("a window for the clipboard", || windows(daemon).len() == 1);
 }
 
 /// Only the daemon writes it, together with each content. This asks no other program.
@@ -253,6 +262,28 @@ impl Test {
         sent.join().expect("fetched");
         let is_there = || paste(format("PNG")).as_deref() == Some(png);
         wait_until("the picture", is_there);
+    }
+
+    /// The next one, which was copied here.
+    fn gets_a_picture(&mut self) -> Vec<u8> {
+        let is_picture = |p: &Packet| p.packet_type == packet::TYPE_CLIPBOARD_FILE;
+        let packet = self.peer.recv_matching(common::WAIT_TIMEOUT, is_picture);
+        let limits = deskweave::payload::PayloadLimits {
+            port_min: self.ports.0,
+            port_max: self.ports.1,
+            timeout: Duration::from_secs(5),
+        };
+        self.peer
+            .fetch_payload(&packet.expect("a picture"), &limits)
+    }
+
+    /// The daemon has this text of a device. It may not be in the clipboard yet.
+    fn shows(&self, text: &str) {
+        let args = || Map::from_iter([("show".to_owned(), json!(true))]);
+        let status = || self.daemon.ipc_call("clipboard", args()).result;
+        wait_until("the daemon has it", || {
+            status().expect("status")["text"] == text
+        });
     }
 
     fn last(&self) -> String {
@@ -398,6 +429,12 @@ fn of_fifty_copies_the_last_one_arrives() {
     }
     while test.gets() != "50" {}
     test.gets_nothing();
+    // A program that copies all the time does not put it off for ever.
+    let start = Instant::now();
+    while test.peer.recv_clipboard(Duration::from_millis(5)).is_none() {
+        assert!(start.elapsed() < common::WAIT_TIMEOUT, "nothing comes");
+        copy(&[(TEXT, &wide(&format!("{:?}", start.elapsed())))]);
+    }
 }
 
 #[test]
@@ -437,7 +474,7 @@ fn bitmap(width: u32, height: u32) -> Vec<u8> {
     let count = width as usize * height as usize;
     bitmap.resize(40 + count * 4, 0);
     for (n, pixel) in bitmap[40..].as_chunks_mut().0.iter_mut().enumerate() {
-        *pixel = u32::to_le_bytes(n as u32 % 0xff_ffff);
+        *pixel = u32::to_le_bytes((n as u32).wrapping_mul(0x04_2f11) & 0xff_ffff);
     }
     bitmap
 }
@@ -449,17 +486,7 @@ fn a_bitmap_goes_out_as_png_and_a_png_can_be_pasted_as_bitmap() {
     };
     let sent = bitmap(3, 2);
     copy(&[(BITMAP, &sent)]);
-    let is_picture = |p: &Packet| p.packet_type == packet::TYPE_CLIPBOARD_FILE;
-    let packet = test.peer.recv_matching(common::WAIT_TIMEOUT, is_picture);
-    let limits = deskweave::payload::PayloadLimits {
-        port_min: test.ports.0,
-        port_max: test.ports.1,
-        timeout: Duration::from_secs(5),
-    };
-    let png = test
-        .peer
-        .fetch_payload(&packet.expect("a picture"), &limits);
-    assert_eq!(decoded(&png), pixels(&sent, 3));
+    assert_eq!(decoded(&test.gets_a_picture()), pixels(&sent, 3));
 
     // More pixels than allowed.
     copy(&[(BITMAP, &bitmap(1, 40_000_001))]);
@@ -477,6 +504,93 @@ fn a_bitmap_goes_out_as_png_and_a_png_can_be_pasted_as_bitmap() {
     let pasted = paste(BITMAP).expect("a bitmap without the daemon");
     assert_eq!(pixels(&pasted, 4), decoded(TINY_PNG));
     assert_eq!(paste(format("PNG")), Some(other));
+}
+
+/// Windows makes the kind that the daemon reads from these, and then the masks stand there twice.
+#[test]
+fn a_bitmap_of_the_screen_and_one_with_masks_have_the_right_pixels() {
+    let Some(mut test) = Test::start("a_bitmap_of_the_screen") else {
+        return;
+    };
+    let sent = bitmap(5, 3);
+    {
+        let program = Program::new();
+        let open = program.open();
+        open.copy(&[]);
+        // SAFETY: The header says how many pixels follow it. The clipboard is open and takes the bitmap over.
+        unsafe {
+            let screen = GetDC(null_mut());
+            let (header, pixels) = (sent.as_ptr(), sent[40..].as_ptr());
+            let bitmap = CreateDIBitmap(
+                screen,
+                header.cast(),
+                CBM_INIT as u32,
+                pixels.cast(),
+                header.cast(),
+                DIB_RGB_COLORS,
+            );
+            ReleaseDC(null_mut(), screen);
+            assert!(!SetClipboardData(OF_THE_SCREEN, bitmap).is_null());
+        }
+    }
+    assert_eq!(decoded(&test.gets_a_picture()), pixels(&sent, 5));
+
+    for (width, is_from_below) in [(6, true), (7, false)] {
+        let mut sent = bitmap(width, 3);
+        sent[16] = 3;
+        let masks = [0x00ff_0000_u32, 0xff00, 0xff].map(u32::to_le_bytes);
+        sent.splice(40..40, masks.concat());
+        let mut expected = pixels(&sent, width as usize);
+        if !is_from_below {
+            sent[8..12].copy_from_slice(&(-3_i32).to_le_bytes());
+            let rows = expected.chunks(width as usize).rev();
+            expected = rows.flatten().copied().collect();
+        }
+        copy(&[(BITMAP, &sent)]);
+        assert_eq!(decoded(&test.gets_a_picture()), expected, "{width}");
+    }
+}
+
+/// As a program can do it that goes around `SetClipboardData`. The clipboard is open.
+fn give_a_number(format: u32, number: usize) {
+    /// The last one: whether it is memory, and whether the clipboard gets a new number.
+    type Give = unsafe extern "system" fn(u32, HANDLE, *const [i32; 2]) -> HANDLE;
+    // SAFETY: The names end with a zero, and the function takes these arguments. Nobody uses the number as memory.
+    unsafe {
+        let library = GetModuleHandleW(w!("win32u.dll"));
+        let give = GetProcAddress(library, c"NtUserSetClipboardData".as_ptr().cast());
+        let give: Give = std::mem::transmute(give.expect("Windows has it"));
+        let number = std::ptr::without_provenance_mut(number);
+        assert!(!give(format, number, &[0, 1]).is_null());
+    }
+}
+
+#[test]
+fn what_other_programs_do_to_it_does_not_end_the_daemon() {
+    let Some(test) = Test::start("what_other_programs_do_to_it") else {
+        return;
+    };
+    // In place of memory, a number: an address that every program can read, and one that none can.
+    let program = Program::new();
+    for number in [0x7ffe_0100, 0x10] {
+        for (name, kind) in [("CanUploadToCloudClipboard", "hidden"), ("PNG", "other")] {
+            let open = program.open();
+            if kind == "hidden" {
+                open.copy(&[(TEXT, Some(&wide("a password")))]);
+            } else {
+                open.copy(&[]);
+            }
+            give_a_number(format(name), number);
+            drop(open);
+            test.last_is(kind);
+            test.copies_text(&format!("after {name} {number}"));
+        }
+    }
+    for window in windows(&test.daemon) {
+        // SAFETY: Only numbers go over.
+        assert_ne!(unsafe { PostMessageW(window, WM_CLOSE, 0, 0) }, 0);
+    }
+    test.copies_text("it still has its window");
 }
 
 fn memory(daemon: &DaemonGuard) -> usize {
@@ -507,16 +621,25 @@ fn after_a_large_picture_the_daemon_is_small_again() {
     }
     let took = start.elapsed();
     let start = Instant::now();
-    // Windows itself keeps one copy in the memory of whoever has read it, until somebody copies something else.
-    let of_windows = picture.len() / 1024;
-    wait_until("our own copies are gone", || {
-        memory(&test.daemon) < before + of_windows + 1024
+    // Ours, and the one that Windows makes for whoever reads it.
+    wait_until("all copies are gone", || {
+        memory(&test.daemon) < before + 1024
     });
     println!(
         "4K: {took:?}; {before} KiB, at most {most}, then {} after {:?}",
         memory(&test.daemon),
         start.elapsed()
     );
+    assert_eq!(test.gets(), "no text");
+    let settled = number();
+    test.gets_nothing();
+    assert_eq!(number(), settled, "it reads it again and again");
+
+    // One from a device is kept, in case somebody wants it as a bitmap, but only as long as it is there.
+    let mut png = TINY_PNG.to_vec();
+    png.resize(9 << 20, 7);
+    test.sends_a_picture(&png);
+    assert!(memory(&test.daemon) > before + 9000, "this tests nothing");
     test.copies_text("something else");
     wait_until("small again", || memory(&test.daemon) < before + 1024);
 }
@@ -570,17 +693,42 @@ fn a_text_that_waits_does_not_replace_something_newer() {
     // One that was copied here and one from the device: both hold the same at the end.
     let open = test.copies_and_keeps_it_open(&program, "mine");
     test.sends("theirs");
-    let args = || Map::from_iter([("show".to_owned(), json!(true))]);
-    let shown = || {
-        test.daemon
-            .ipc_call("clipboard", args())
-            .result
-            .expect("status")
-    };
-    wait_until("the daemon has it", || shown()["text"] == "theirs");
+    test.shows("theirs");
     drop(open);
     wait_until("the text", || text() == "theirs");
     test.gets_nothing();
+}
+
+/// Another device keeps the clipboard on meanwhile.
+#[test]
+fn what_waits_goes_with_the_right_of_its_device() {
+    let Some(mut test) = Test::start("what_waits_goes_with_the_right") else {
+        return;
+    };
+    let addr = SocketAddr::from(([127, 0, 0, 1], test.daemon.tcp_port));
+    let mut other = RawPeer::connect(addr, &"9".repeat(32), "Other");
+    other.pair_with(&test.daemon);
+    let program = Program::new();
+    for right in ["clipboard-images", "clipboard"] {
+        copy(&[(TEXT, &wide(right))]);
+        let sent = other.recv_clipboard(common::WAIT_TIMEOUT);
+        assert_eq!(sent.expect("a copy").body_str("content"), Some(right));
+        let open = program.open();
+        if right == "clipboard" {
+            test.sends_while_it_is_open("from the device");
+        } else {
+            let before = test.tries();
+            let sent = (test.peer).offer_payload("1.png", TINY_PNG.to_vec(), test.ports.0);
+            sent.join().expect("fetched");
+            wait_until("it waits", || test.tries() > before);
+        }
+        test.daemon.choose("deny", &test.peer.id, &[right]);
+        drop(open);
+        // It tries again each second.
+        thread::sleep(Duration::from_millis(1500));
+        assert_eq!(text(), right);
+        test.peer.connect_again(&test.daemon);
+    }
 }
 
 /// Promises a text in a thread that does not listen. It goes on when the sender is dropped.
@@ -672,6 +820,8 @@ fn one_that_hangs_when_it_is_asked_holds_up_only_the_clipboard() {
     copied_by_one_that_answers(vec![(TEXT, None)], Some(function));
     wait_until("the daemon asks", || IS_ASKED.load(SeqCst));
     let start = Instant::now();
+    test.sends("before it is off");
+    test.shows("before it is off");
     let id = test.peer.id.clone();
     for verb in ["deny", "allow", "deny", "allow"] {
         test.daemon.choose(verb, &id, &["clipboard"]);
@@ -709,7 +859,7 @@ fn off_and_on_leaks_nothing() {
     };
     let round = |n: usize| {
         test.daemon.choose("deny", &test.peer.id, &["clipboard"]);
-        wait_until("no window", || windows(&test.daemon) == 0);
+        wait_until("no window", || windows(&test.daemon).is_empty());
         test.daemon.choose("allow", &test.peer.id, &["clipboard"]);
         wait_for_its_window(&test.daemon);
         copy(&[(TEXT, &wide(&n.to_string()))]);

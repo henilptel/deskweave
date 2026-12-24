@@ -10,6 +10,8 @@ use png::{BitDepth, ColorType, Compression, Decoder, Encoder, Transformations};
 
 /// Three screens with 4K have 25 million. A PNG of a few KB could ask for gigabytes.
 pub const MAX_PIXELS: usize = 40_000_000;
+/// The longest side of a PNG that is made into a bitmap.
+const MAX_SIDE: usize = 65_535;
 /// The largest bitmap that is looked at: more than any header, and four bytes for each pixel.
 pub const MAX_BYTES: usize = MAX_PIXELS * 4 + 4096;
 
@@ -97,6 +99,7 @@ impl<'a> Bitmap<'a> {
             32 => 4,
             _ => return None,
         };
+        let row = (width * bytes_a_pixel).next_multiple_of(4);
         let mut start = header;
         let mut masks = MASKS;
         match (number(16)?, bytes_a_pixel) {
@@ -111,12 +114,20 @@ impl<'a> Bitmap<'a> {
                 if masks[3] == 0 {
                     masks[3] = !(masks[0] | masks[1] | masks[2]);
                 }
+                // Windows puts them behind the longer header a second time, when it makes this kind from another
+                // one. The first pixels of a picture can look the same, and a program can leave bytes at the end:
+                // only both together say it.
+                let has_twice = header >= SHORT + 12
+                    && dib.get(header..)?.starts_with(&dib[40..52])
+                    && dib.len() - header >= 12 + row * height;
+                if has_twice {
+                    start += 12;
+                }
             }
             _ => return None,
         }
         // A list of colours for old screens can be there, although nothing here needs one.
         start = start.checked_add((number(32)? as usize).checked_mul(4)?)?;
-        let row = (width * bytes_a_pixel).next_multiple_of(4);
         let bits = dib.get(start..)?.get(..row * height)?;
         Some(Self {
             width,
@@ -154,7 +165,8 @@ fn size(png: &[u8]) -> Option<(usize, usize)> {
     let size = super::image_pixels(png)?;
     let number = |at: usize| u32::from_be_bytes([0, 1, 2, 3].map(|n| size[at + n])) as usize;
     let (width, height) = (number(0), number(4));
-    let is_small = width.checked_mul(height)? <= MAX_PIXELS;
+    // One column of 40 million pixels would take seconds to unpack.
+    let is_small = width.max(height) <= MAX_SIDE && width * height <= MAX_PIXELS;
     (width > 0 && height > 0 && is_small).then_some((width, height))
 }
 
@@ -163,10 +175,12 @@ pub fn has_bitmap(png: &[u8]) -> bool {
 }
 
 /// With the newest header and 32 bits, from below: what most programs can read. Windows makes the older kinds
-/// from it.
+/// from it. None also if there is not enough memory.
 pub fn from_png(png: &[u8]) -> Option<Vec<u8>> {
     let (width, height) = size(png)?;
-    let mut dib = vec![0; NEWEST + width * height * 4];
+    let mut dib = Vec::new();
+    dib.try_reserve_exact(NEWEST + width * height * 4).ok()?;
+    dib.resize(NEWEST + width * height * 4, 0);
     let mut set = |at: usize, number: u32| dib[at..at + 4].copy_from_slice(&number.to_le_bytes());
     set(0, NEWEST as u32);
     set(4, width as u32);
@@ -341,6 +355,32 @@ mod tests {
         }
     }
 
+    /// As Windows makes it from a bitmap of the screen. Without the second masks, their place has pixels that look
+    /// like them, or there are only spare bytes at the end.
+    #[test]
+    fn the_masks_can_stand_there_twice() {
+        let mut head = header(NEWEST, 4, -1, 32, BITFIELDS);
+        let masks: Vec<u8> = MASKS[..3].iter().flat_map(|m| m.to_le_bytes()).collect();
+        head[40..52].copy_from_slice(&masks);
+        let white = [255, 255, 255, 0];
+        let colours = COLOURS.map(|[r, g, b]| [b, g, r, 0]).concat();
+        let like_masks = [&masks[..], &white].concat();
+        assert_eq!(colours, like_masks, "red, green and blue are the masks");
+        for (twice, rest, expected) in [
+            (true, &colours[..], opaque()),
+            (false, &colours, opaque()),
+            (
+                false,
+                &[white.repeat(4), vec![7; 12]].concat(),
+                Some(vec![[255; 4]; 4]),
+            ),
+        ] {
+            let second = if twice { &masks[..] } else { &[] };
+            let dib = [&head, second, rest].concat();
+            assert_eq!(read(&dib), expected, "{twice}, {}", rest.len());
+        }
+    }
+
     #[test]
     fn numbers_that_lie_are_refused() {
         let good = || {
@@ -399,6 +439,11 @@ mod tests {
         for (height, is_small) in [(5000_u32, true), (5001, false), (0, false)] {
             png[20..24].copy_from_slice(&height.to_be_bytes());
             assert_eq!(has_bitmap(&png), is_small);
+        }
+        for (width, height) in [(1, 65_535), (65_535, 1), (1, 65_536), (65_536, 1)] {
+            png[16..20].copy_from_slice(&u32::to_be_bytes(width));
+            png[20..24].copy_from_slice(&u32::to_be_bytes(height));
+            assert_eq!(has_bitmap(&png), width.max(height) == 65_535);
         }
         png[16..24].fill(255);
         assert!(!has_bitmap(&png) && from_png(&png).is_none());
