@@ -13,6 +13,21 @@ jobs:
       - run: cargo build --profile interop --locked -p deskweave
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with: {name: letters-bin, path: "target/interop/deskweave*", retention-days: 1}
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - run: rustup show active-toolchain || rustup show active-toolchain
+      - run: |
+          f=crates/deskweave/src/kvm/edge_portal.rs; cp $f /tmp/good
+          t() { cargo test -p deskweave --locked --lib edge_portal 2>&1 | grep -E '^test result|FAILED|^error|panicked' | sed "s/^/RES $1: /"; }
+          t good
+          sed -i 's/ if !self.again && e.device.keymap().is_none() =>/ if !self.again \&\& { let _ = \&e; true } =>/' $f; ! cmp -s $f /tmp/good; t "any device"; cp /tmp/good $f
+          sed -i 's/ e.device.keymap().is_none() =>/ e.device.has_capability(DeviceCapability::Pointer) =>/' $f; ! cmp -s $f /tmp/good; t "by capability"; cp /tmp/good $f
+          sed -i 's/ e.device.keymap().is_none() =>/ e.device.keymap().is_some() =>/' $f; ! cmp -s $f /tmp/good; t "turned round"; cp /tmp/good $f
+          rustup component add clippy; cargo clippy -p deskweave --all-targets --locked -- -D warnings 2>&1 | tail -5 | sed 's/^/RES clippy: /'
   crash:
     needs: build
     runs-on: ubuntu-24.04
@@ -20,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [weave-both4, weave-both4 b, weave-both4 c, weave-capture4, weave-toggled4, weave-toggled4 b, weave-toggled4 c, ended-capture4, ended-capture-many4, ended-capture-many4 b, ended-capture-open4, ended-capture-open4 b, ended-send4, anew4, anew4 b, project]
+        variant: [weave-both4, weave-both4 b, weave-capture4, weave-both3, project, project b]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
@@ -37,7 +52,7 @@ jobs:
           dpkg -l | grep -E 'mutter|libei|gnome-shell' | awk '{print $2, $3}'
       - run: |
           mkdir -p /tmp/cores; chmod 1777 /tmp/cores; sudo sysctl -w kernel.core_pattern=/tmp/cores/%e.%p; ulimit -c unlimited
-          if [ '${{ matrix.variant }}' = project ]; then scripts/gnome-desktop-test.sh bin && echo RES project PASSED || echo RES project FAILED; exit; fi
+          if [[ '${{ matrix.variant }}' = project* ]]; then scripts/gnome-desktop-test.sh bin && echo RES project PASSED || echo RES project FAILED; exit; fi
           SCRIPT=crash VARIANT='${{ matrix.variant }}' LIMIT=1200 try/gnome.sh bin 1 || true
           ls -la /tmp/cores
       - run: |

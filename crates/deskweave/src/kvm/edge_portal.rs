@@ -988,9 +988,7 @@ impl Portal {
             // GNOME 46 says nothing else when a screen comes or goes. On 50 new barriers do it, too. A keyboard alone goes
             // with each new keymap, and comes again. The session must stay then: 46 and 47 still tell one that has ended
             // of the next keymap, and crash.
-            EiEvent::DeviceRemoved(e)
-                if !self.again && e.device.has_capability(DeviceCapability::Pointer) =>
-            {
+            EiEvent::DeviceRemoved(e) if !self.again && e.device.keymap().is_none() => {
                 self.set(false);
                 return Ok(());
             }
@@ -1051,6 +1049,7 @@ impl Portal {
 #[cfg(test)]
 pub(super) mod tests {
     use std::cell::RefCell;
+    use std::os::fd::AsFd;
     use std::os::unix::fs::PermissionsExt;
     use std::rc::Rc;
 
@@ -1496,7 +1495,11 @@ pub(super) mod tests {
                         device.resumed();
                         self.world.borrow_mut().pointer = Some((context.clone(), device));
                         let can = DeviceCapability::Keyboard.into();
-                        let keyboard = bind.seat.add_device(Some("keys"), kind, can, |_| {});
+                        let keyboard = bind.seat.add_device(Some("keys"), kind, can, |device| {
+                            let keys = device.interface::<eis::Keyboard>().expect("keys");
+                            let map = std::fs::File::open("/dev/null").expect("a keymap");
+                            keys.keymap(eis::keyboard::KeymapType::Xkb, 1, map.as_fd());
+                        });
                         keyboard.resumed();
                         self.world.borrow_mut().keyboard = Some(keyboard);
                     }

@@ -394,6 +394,14 @@ def screens(number):
     wait(f"{number} screens", lambda: js("global.display.get_n_monitors()") == number)
 
 
+def layouts():
+    """GNOME keeps three layouts together. With the fourth it takes the keyboard away, and brings another one."""
+    for i in 3, 0:
+        js(f"Main.panel.statusArea.keyboard._inputSourceManager.inputSources[{i}].activate(true); 1")
+        time.sleep(1)
+        check("with another keymap the pointer crosses, and nobody is asked", bare()[0])
+
+
 def two_screens(far):
     """GNOME stops the pointer that comes in at that piece of edge, if it lies on its way."""
     if VERSION < 51:
@@ -416,6 +424,8 @@ def two_screens(far):
 
 def main():
     global mouse, VERSION
+    subprocess.run(["gsettings", "set", "org.gnome.desktop.input-sources", "sources",
+                    "[('xkb', 'us'), ('xkb', 'de'), ('xkb', 'fr'), ('xkb', 'pl')]"], check=True)
     start("shell", ["gnome-shell", "--headless", "--wayland", "--unsafe-mode", *["--virtual-monitor", f"{WIDTH}x{HEIGHT}"] * 2,
                     "--wayland-display", "wayland-try"])
     owned = lambda name: call("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "NameHasOwner", "(s)", name)[0]
@@ -468,6 +478,7 @@ def main():
     for _ in range(ROUNDS):
         crossed, took = bare()
         check("the bare pointer crosses", crossed, f"after {took:.2f} s")
+    layouts()  # before anything ends a session: GNOME 46 crashes at the next keymap then
     for _ in range(ROUNDS):
         files_cross(files)
     held = ("a window", hold_window), ("marked text", hold_text), ("a scroll bar", hold_scroll_bar), ("dragged text", hold_dragged_text)
