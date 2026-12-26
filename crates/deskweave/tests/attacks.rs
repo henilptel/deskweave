@@ -350,8 +350,9 @@ fn many_calls_from_one_address_end_no_call_of_another() {
     let daemon = DaemonGuard::start(DaemonOptions::default());
     rt().block_on(async {
         let mut old = half_a_call(&daemon, [127, 3, 0, 1]).await;
+        let mut calls = Vec::new();
         for _ in 0..MAX_UNFINISHED + 44 {
-            half_a_call(&daemon, [127, 3, 0, 2]).await;
+            calls.push(half_a_call(&daemon, [127, 3, 0, 2]).await);
         }
         assert!(!is_ended(&mut old, Duration::from_millis(100)).await);
     });
