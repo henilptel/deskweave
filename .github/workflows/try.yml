@@ -65,7 +65,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
       - run: rustup show active-toolchain || rustup show active-toolchain
-      - run: cargo test -p deskweave --locked --lib kvm:: 2>&1 | grep -E '^test result|FAILED|^error|panicked|^warning' | sed 's/^/RES mac /'
+      - run: |
+          cargo test -p deskweave --locked --lib kvm:: 2>&1 | grep -E '^test result|FAILED|^error|panicked|^warning' | sed 's/^/RES mac /'
   windows:
     runs-on: windows-2025
     timeout-minutes: 45
