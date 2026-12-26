@@ -894,7 +894,9 @@ def real():
             screens(2); yes(30, linked)
             say("away", crosses(2500, 400)); go_home(); time.sleep(0.3)
             x, y = hand.where()
-            if int(px):
+            if px == "first":
+                hand.to(600, 400)
+            elif int(px):
                 hand.to(x - int(px), y)
             say("home at", hand.where()); time.sleep(int(sec))
             screens(1); time.sleep(3); js("1"); say("GNOME after it", shell.poll())

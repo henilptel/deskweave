@@ -1,5 +1,5 @@
 name: try
-on: {push: {branches: ['try/letters9']}}
+on: {push: {branches: ['try/letters11']}}
 permissions: {contents: read}
 jobs:
   build:
@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: ["real:edge-1-0", "real:edge-10-0", "real:edge-1-200"]
+        set: ["real:edge-1-first"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
