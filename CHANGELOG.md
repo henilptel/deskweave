@@ -24,6 +24,12 @@
   than 15 seconds says nothing, and phones never do. If your pointer was over there, you hear at once that it is back here. To turn it off: "Say who goes and
   comes back" in the settings, or `deskweave feature off arrivals`.
 
+**When a computer comes back**
+
+- After sleep, a break of the Wi-Fi, another address or a restart of the router, your computers find each other again within a few seconds. Before, it could take
+  more than a minute, and with a new address it always did.
+- When one of your computers is missing, Weave looks for it as soon as you open the app, copy something, or send it a file.
+
 **When your mouse is at a computer with GNOME or KDE**
 
 - When your mouse is at a computer with GNOME 51.0 or 51.1:
