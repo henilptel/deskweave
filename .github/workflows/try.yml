@@ -1,0 +1,81 @@
+name: try
+on: {push: {branches: ['try/letters2x']}}
+permissions: {contents: read}
+env: {CARGO_TERM_COLOR: never, WINDOWS_FEATURES: 'mdns,notifications,icon,files,clipboard,kvm'}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - run: rustup show active-toolchain || rustup show active-toolchain
+      - run: cargo build --profile interop --locked -p deskweave
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: {name: altgr-bin, path: "target/interop/deskweave*", retention-days: 1}
+  linux:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy: {fail-fast: false, matrix: {what: [x11, gnome, sway, kde], group: [2]}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: altgr-bin, path: bin}
+      - run: chmod +x bin/* && ls bin
+      - if: matrix.what != 'kde'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gnome-shell xwayland xvfb dbus procps python3-gi gir1.2-gtk-4.0 xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber dconf-gsettings-backend libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core openbox x11-xkb-utils sway python3-evdev libxtst6 > /dev/null
+      - if: matrix.what == 'sway'
+        run: sudo modprobe uinput; sudo chmod 666 /dev/uinput; echo 'KERNEL=="event*", MODE="0666"' | sudo tee /etc/udev/rules.d/99-try.rules; sudo udevadm control --reload
+      - if: matrix.what != 'kde'
+        run: SCRIPT=${{ matrix.what }} GROUP=${{ matrix.group }} LIMIT=1800 try/gnome.sh bin 10
+      - if: matrix.what == 'kde'
+        run: |
+          sudo modprobe vgem || { sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" && sudo modprobe vgem; }
+          GROUP=${{ matrix.group }} LIMIT=1800 try/kde.sh bin 10
+  rest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - run: rustup show active-toolchain || rustup show active-toolchain
+      - run: |
+          sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends xvfb xclip sway wl-clipboard xdotool x11-utils x11-xserver-utils xterm dbus-daemon > /dev/null; echo "RES setxkbmap $(command -v setxkbmap)"
+          rustup component add clippy rustfmt; cargo fmt --check -p deskweave && echo RES fmt ok
+          cargo clippy -p deskweave --all-targets --locked -- -D warnings 2>&1 | tail -3 | sed 's/^/RES clippy /'
+          cargo test -p deskweave --locked --no-default-features 2>&1 | grep -E '^test result|FAILED|^error|panicked' | sed 's/^/RES smallest: /'
+          scripts/desktop-tests.sh > /tmp/all 2>&1 || true; grep -E '^=== |FAILED|panicked|right_alt_does|^test result' /tmp/all | sed 's/^/RES desktops: /'
+          one() { DESKWEAVE_TEST_KVM=x11 cargo test -p deskweave --locked --test kvm_capture right_alt_does 2>&1 | grep -E -A4 'panicked|^test result|^error' | sed "s/^/RES $1: /"; }
+          one good
+          K=crates/deskweave/src/kvm; cp -r $K /tmp/k
+          p() { sed -i "$3" $K/$2; if cmp -s $K/$2 /tmp/k/$2; then echo "RES $1: NOT PLANTED"; else one "$1"; fi; cp /tmp/k/$2 $K/$2; }
+          p "held is not told" keys.rs 's/RightAlt::Waiting | RightAlt::Before)/RightAlt::Waiting)/'
+          p "X11 does not see it" x11_capture.rs 's/const RIGHT_ALT: usize = 108/const RIGHT_ALT: usize = 109/'
+          p "never by itself" drive.rs 's/self.keys.late_tap(now)/Vec::<(u16, bool)>::new()/'
+          p "tap before a key is lost" keys.rs 's/let mut send = self.take_tap();/self.last_tap = None; let mut send: Vec<(u16, bool)> = Vec::new();/'
+          p "tap goes at once" keys.rs 's/(late, None)/(TAP.into(), None)/'
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - run: rustup show active-toolchain || rustup show active-toolchain
+      - run: cargo test -p deskweave --locked --lib kvm:: 2>&1 | grep -E '^test result|FAILED|^error|panicked|^warning' | sed 's/^/RES mac /'
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - run: rustup show active-toolchain || rustup show active-toolchain
+      - run: |
+          cargo build --release --locked -p deskweave --no-default-features --features mdns,notifications,icon,files,clipboard,kvm
+          "RES windows size $((Get-Item target/release/deskweaved.exe).Length)"
+          $env:DESKWEAVE_TEST_KVM = 'windows'
+          Set-NetFirewallProfile -All -NotifyOnListen False
+          cargo test -p deskweave --locked --no-default-features --features mdns,notifications,icon,files,clipboard,kvm --lib --test kvm kvm -- --test-threads=1 2>&1 | Select-String '^test result|FAILED|^error|panicked' | ForEach-Object { "RES windows $_" }
