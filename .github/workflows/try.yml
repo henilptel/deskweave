@@ -1,5 +1,5 @@
 name: try
-on: {push: {branches: ['try/letters6']}}
+on: {push: {branches: ['try/letters7']}}
 permissions: {contents: read}
 jobs:
   build:
@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: ["real:both", "real:both ", "real:both  "]
+        set: ["real:keymap-away", "real:keymap-away "]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
@@ -31,7 +31,7 @@ jobs:
           dpkg -l | grep -E 'libmutter-14-0|gnome-shell ' | awk '{print "RES VERSION", $2, $3}'
           sudo modprobe uinput; sudo chmod 666 /dev/uinput; chmod +x bin/*
       - run: |
-          n=10
+          n=5
           if [ '${{ matrix.set }}' = project ]; then for i in 1 2 3; do scripts/gnome-desktop-test.sh bin && echo RES project PASSED || echo RES project FAILED; done; exit; fi
           try/order.sh '${{ matrix.set }}' $n
           sudo dmesg | grep -a 'gnome-shell' | grep -a 'segfault\|fault' | sed 's/^/RES DMESG /' | tail -20
