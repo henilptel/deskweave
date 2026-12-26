@@ -345,6 +345,8 @@ def scale(by):
     to = "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig"
     serial, monitors, *_ = call(*to, "GetCurrentState")
     monitors.sort()
+    fits = sorted(monitors[0][1][0][5], key=lambda f: abs(f - by))
+    log("scales", fits); by = fits[0] if fits[0] != 1.0 else fits[1]
     used = [(0, 0, by, 0, True, [(monitors[0][0][0], monitors[0][1][0][0], {})])]
     call(*to, "ApplyMonitorsConfig", "(uua(iiduba(ssa{sv}))a{sv})", serial, 1, used, {})
 
@@ -887,20 +889,23 @@ def real():
             say("added and removed", n, "new maps", keymaps() - maps, "B drives", driving("B"))
             if driving("B"):
                 far.push(20, lambda: not driving("B"))
-        elif how in ("unplug-away", "scale-away"):
+        elif how in ("unplug-away", "scale-away", "unplug-home", "scale-home"):
             for n in range(5):
                 screens(2); yes(30, linked)
                 say("away", crosses(2500, 400))
+                if how.endswith("home"):
+                    go_home(); hand.to(600, 400); time.sleep(0.5)
                 since = time.monotonic()
-                if how == "unplug-away":
+                if how.startswith("unplug"):
                     screens(1)
                 else:
-                    scale(2.0)
+                    scale(1.5)
                 say("home", comes(lambda: not driving(), 5), "ms", round((time.monotonic() - since) * 1000))
                 js("1")
-                if how == "scale-away":
+                if how.startswith("scale"):
                     screens(1)
                 yes(30, linked)
+                say("round", n)
         elif how == "screen":
             screens(2); yes(30, linked)
             say("crosses at the new edge", crosses(2500, 400)); go_home()
@@ -918,6 +923,7 @@ def real():
             say("crosses", crosses(2500, 400)); go_home()
     except (GLib.Error, RuntimeError, OSError) as e:
         say("STOPPED", str(e)[:150])
+    time.sleep(3)
     code = shell.poll()
     res("REAL", VARIANT, os.environ.get("MALLOC_PERTURB_") and "strict" or "plain", "ALIVE" if code is None else f"CRASHED {code}", *note)
 
