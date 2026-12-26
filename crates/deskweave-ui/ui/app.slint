@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import "./font.ttf";
+// The same font as one cut, weight 750, width 112, digits of one width, because Slint
+// can set neither. Made with fontTools.
+import "./headings.ttf";
+import { Now, Page, Tone, Act, Look, Part, Device, Do, Say, Drag, Problem } from "tokens.slint";
+import { Words, IconButton, Icons, Button, Back, Pictures } from "parts.slint";
+import { Side } from "side.slint";
+import { Map } from "map.slint";
+import { Pair } from "pair.slint";
+export { Look, Do, Say, Now, Drag, Pictures }
+
+// What this computer has to say: it is turned off, or something can be taken back.
+component Bar inherits Rectangle {
+    in property <Problem> problem;
+    border-radius: 12px;
+    background: Look.plain.card;
+    border-width: problem.text == "" ? 0px : 1px;
+    border-color: Look.plain.line;
+    if problem.text == "": Rectangle { border-radius: 12px; background: Look.plain.note; }
+    HorizontalLayout {
+        padding: 12px;
+        padding-left: 17px;
+        spacing: 14px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Words {
+                text: root.problem.title + root.problem.text;
+                font-weight: root.problem.text == "" ? 650 : 400;
+                wrap: word-wrap;
+                height: Math.min(self.preferred-height, 60px); low: self.preferred-height > self.height + 0.5px;
+            }
+        }
+        if root.problem.press.text != "": VerticalLayout { alignment: center; Button { once: true; press: root.problem.press; } }
+    }
+}
+
+export component App inherits Window {
+    /// So high is the screen, if that is less than the window needs. What does not fit scrolls.
+    in property <length> room: 480px;
+    in property <Page> page;
+    in property <[Device]> devices;
+    in property <[Device]> shelf;
+    in property <int> leans-x;
+    in property <int> leans-y;
+    in property <string> said;
+    in property <Problem> bar;
+    in property <Part> left;
+    in property <Part> right;
+    in property <bool> can-edit;
+    in property <string> turn;
+
+    property <bool> narrow: root.width <= 740px;
+    property <length> m: narrow ? 18px : root.width <= 860px ? 22px : 28px;
+    property <length> side-width: page != Page.side ? 0px : narrow ? root.width : root.width <= 860px ? 340px : 380px;
+    // Of a picture in a row there: without the edges of the side, of the list and of the row.
+    out property <length> picture-width: side-width - 2 * m - 30px;
+    // More or less of the pixels of the screen have room.
+    callback resized();
+    property <int> picture-pixels: picture-width / 1phx;
+    changed picture-pixels => { root.resized(); }
+    property <length> bar-height: told.text == "" && told.title == "" ? 0px : says.min-height + (narrow && page == Page.side ? 14px : 8px);
+
+    // What was moved stands on the map. Where the map is not to be seen, it stands here.
+    property <Problem> told: bar.text != "" || bar.title != "" || said == "" || page == Page.map || (page == Page.side && !narrow) ? bar
+        : { title: said, press: { text: Say.undo, act: Act.undo, main: true } };
+
+    title: Say.program;
+    preferred-width: 1060px;
+    preferred-height: 672px; // the settings down to "Swap", and "Done"
+    min-width: 380px;
+    min-height: Math.min(480px, room);
+    no-frame: true;
+    resize-border-width: 5px;
+    background: Look.plain.surface;
+    default-font-family: "Deskweave Text";
+    forward-focus: keys;
+
+    // A double click or a held key must not answer the next question too.
+    public function turned() {
+        Do.wait = true;
+        Do.turns += 1;
+        Do.typed = false;
+        rest.restart();
+        keys.focus();
+    }
+    property <int> downs: Do.downs;
+    changed downs => { keys.focus(); }
+    rest := Timer { interval: 500ms; running: Do.wait; triggered => { Do.wait = false; } }
+
+    keys := FocusScope {
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.text == Key.Escape && root.page != Page.map) { Do.act(root.page == Page.side ? Act.map : Act.cancel, ""); return accept; }
+            // Cmd+Q on a Mac.
+            if (event.modifiers.control && event.text == "q") { Do.act(Act.close, ""); return accept; }
+            Do.key(event.text);
+            reject
+        }
+
+        WindowMoveArea { height: 56px; y: 0; }
+
+        // What is said stands before the page here, so that the Tab key comes to it first.
+        if root.page == Page.side: Rectangle {
+            x: root.width - root.side-width;
+            width: root.side-width;
+            background: Look.ink(root.right.tone).surface;
+        }
+        says := Bar {
+            x: root.m;
+            y: 56px;
+            width: (root.narrow ? root.width : root.width - root.side-width) - 2 * root.m;
+            height: self.min-height;
+            visible: root.told.text != "" || root.told.title != "";
+            problem: root.told;
+        }
+
+        // The map, or connecting.
+        if root.side-width < root.width: Rectangle {
+            x: 0;
+            width: root.width - root.side-width;
+            if root.page == Page.pair: Back { x: root.m - 10px; y: 12px; width: self.preferred-width; act: Act.cancel; }
+            if root.page != Page.pair: Words { x: root.m; y: 18px; text: Say.desk; font-weight: 600; }
+            HorizontalLayout {
+                x: parent.width - self.width - root.m + 9px;
+                y: 12px;
+                width: self.preferred-width;
+                height: 32px;
+                spacing: 4px;
+                if root.page != Page.pair && Do.can-add: IconButton { icon: Icons.plus; hint: Say.add; act: Act.add; }
+                if root.page != Page.pair: IconButton { icon: Icons.settings; hint: Say.settings; act: Act.settings; }
+                if root.page != Page.side: IconButton { icon: Icons.close; hint: Say.close; act: Act.close; }
+            }
+            if root.page != Page.pair: seen := Flickable {
+                y: 56px + root.bar-height;
+                height: parent.height - self.y;
+                interactive: root.height < 480px;
+                mouse-drag-pan-enabled: false;
+                content-height: map.height;
+                // What was done can be undone only for a moment.
+                property <string> said: root.said;
+                changed said => { if self.said != "" { self.content-y = self.height - self.content-height; } }
+                map := Map {
+                    width: seen.width;
+                    height: root.height < 480px ? 424px : seen.height;
+                    devices: root.devices;
+                    shelf: root.shelf;
+                    leans-x: root.leans-x;
+                    leans-y: root.leans-y;
+                    said: root.said;
+                    m: root.m;
+                    narrow: root.narrow;
+                }
+            }
+            if root.page == Page.pair: Pair {
+                y: 56px + root.bar-height;
+                height: parent.height - self.y;
+                left: root.left;
+                right: root.right;
+                m: root.m;
+                narrow: root.narrow;
+            }
+        }
+
+        if root.page == Page.side: Side {
+            x: root.width - root.side-width;
+            width: root.side-width;
+            m: root.m;
+            narrow: root.narrow;
+            below: 56px + (root.narrow ? root.bar-height : 0px);
+            part: root.right;
+            can-edit: root.can-edit;
+        }
+
+        // The window has no frame of the system, so it draws its own edge.
+        Rectangle { border-width: 1px; border-color: Look.dark ? #ffffff1f : #0000001f; }
+    }
+}
