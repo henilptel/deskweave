@@ -938,7 +938,7 @@ def gone():
     hand = globals()["mouse"] = ShellHand()
     screens(2); time.sleep(1)
     watch = open(f"{DIR}/watch.txt", "w")
-    rules = [f"type=signal,member={m}" for m in ("MonitorsChanged", "ZonesChanged", "Deactivated", "Closed", "NameOwnerChanged")]
+    rules = [f"type=signal,member={m}" for m in ("MonitorsChanged", "ZonesChanged", "Deactivated", "Disabled", "Closed", "NameOwnerChanged")]
     seen = subprocess.Popen(["dbus-monitor", "--profile", "--session", *rules], stdout=watch)
     try:
         if what == "hidden":
@@ -949,6 +949,10 @@ def gone():
             hand.to(1900, 500); time.sleep(0.5)
         elif what == "no-session":
             hand.to(2300, 500); time.sleep(0.5)
+        elif what == "nosession-edge":
+            hand.to(2559, 500); say("at", hand.where()); time.sleep(1)
+        elif what == "never-edge":
+            one = AtEdge(); hand.to(2559, 500); time.sleep(1); say("at", hand.where(), "was taken", one.seen.count(200))
         else:
             AtEdge.goes = what != "stays"
             one = AtEdge()
@@ -956,6 +960,17 @@ def gone():
                 hand.to(*((600, 400) if what == "untouched" else (2000, 400))); time.sleep(1)
             else:
                 say("taken", one.take())
+            if what.startswith("home"):
+                _, sec, px, *more = what.split("-")
+                one.do("Release")
+                if more:
+                    one.do("Disable"); one.do("Enable")
+                time.sleep(0.2)
+                x, y = hand.where()
+                if int(px):
+                    hand.to(x - int(px), y)
+                say("at", hand.where())
+                time.sleep(int(sec))
             if what.startswith("release"):
                 _, ms, *more = what.split("-")
                 one.let_go("Pos" in more)
@@ -973,7 +988,18 @@ def gone():
             """As fast as a program can that waits for the news on the bus."""
             for m in after:
                 try:
-                    one.do(m) if m in ("Disable", "Close") else one.let_go(m == "Pos")
+                    if m in ("Disable", "Close"):
+                        one.do(m)
+                    elif m == "Eis":
+                        one.over = True; one.thread.join(); one.ei.ei_unref(one.ctx)
+                    elif m == "Wait":
+                        time.sleep(2)
+                    elif m == "Zones":
+                        say("zones", one.ask("GetZones", "(oa{sv})", one.session, {})["zones"])
+                    elif m == "New":
+                        AtEdge(); say("a new session is on")
+                    else:
+                        one.let_go(m == "Pos")
                 except Exception as e:
                     say(m, str(e)[-60:])
         if after:
@@ -985,6 +1011,8 @@ def gone():
                 end = time.time() + 15
                 while not told.is_set() and time.time() < end:
                     context.iteration(False); time.sleep(0.0005)
+                context.pop_thread_default()
+                say("message", told.is_set())
                 then(); say("did", *after, round((time.time() - began) * 1000))
             worker = threading.Thread(target=ear, daemon=True); worker.start(); time.sleep(0.5)
         began = time.time()
@@ -993,7 +1021,11 @@ def gone():
         except (GLib.Error, RuntimeError) as e:
             say("STOPPED", str(e)[60:120])
         died = None
-        while time.time() < began + 6:
+        if after:
+            worker.join(40)
+            shell.poll() is not None and say("dead before the end of it")
+        began_wait = time.time()
+        while time.time() < began_wait + 6:
             if shell.poll() is not None:
                 died = round((time.time() - began) * 1000); break
             time.sleep(0.001)
