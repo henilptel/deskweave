@@ -12,7 +12,11 @@ timed() {  # timed <label> <command...>
 }
 budget() {  # budget <label> <args...>
   local label="$1"; shift
-  [[ "$RUNNER_OS" == Windows ]] && return 0
+  if [[ "$RUNNER_OS" == Windows ]]; then
+    env -u GITHUB_STEP_SUMMARY pwsh -File scripts/budget.ps1 "$(cygpath -w "$1")" > budget.log 2>&1 || say "$label budget: exit code not 0"
+    tail -n 40 budget.log | while read -r line; do say "$label $line"; done
+    return 0
+  fi
   env -u GITHUB_STEP_SUMMARY scripts/budget.sh "$@" > budget.log 2>&1 || say "$label budget: exit code not 0"
   grep '^|' budget.log | grep -iE 'memory|OVER|size' | while read -r line; do say "$label $line"; done
 }
@@ -46,8 +50,9 @@ else
   rustup toolchain install "$1" --profile minimal > /dev/null 2>&1
   one() {
     local n="$1"; shift
-    cargo build --release --locked "$@"; sizes "$n" "$t/release/deskweaved" "$t/release/deskweave"; budget "$n" "$t/release"
-    cargo build -p deskweave-ui --bins --profile window --locked "$@"; sizes "$n" "$t/window/deskweave-ui"
+    cargo build --release --locked "${service[@]+"${service[@]}"}" "$@"; sizes "$n" "$t/release/deskweaved$x" "$t/release/deskweave$x"; budget "$n" "$t/release"
+    cargo build -p deskweave-ui --bins --profile window --locked "$@"; sizes "$n" "$t/window/deskweave-ui$x"
+    [[ "$RUNNER_OS" == Linux ]] || return 0
     cargo build -p deskweave --release --locked --no-default-features "$@"; sizes "$n smallest" "$t/release/deskweaved"
   }
   p=profile.release
