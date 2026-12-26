@@ -1,0 +1,19 @@
+name: try
+on:
+  push:
+    branches: ['try/files-big']
+permissions:
+  contents: read
+jobs:
+  speed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0 }
+      - run: |
+          for v in "new 9df927a9" "old 47926af8"; do set -- $v; git checkout -q -f $2; cargo build --release --locked -p deskweave || exit 1; mkdir -p /tmp/$1; cp target/release/deskweave target/release/deskweaved /tmp/$1; done
+          git checkout -q -f ${{ github.sha }}
+      - run: sudo modprobe sch_netem || (sudo apt-get update -qq && sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem)
+      # In turns, so that a slow moment of the machine meets both.
+      - run: for i in 1 2 3; do for b in old new; do echo "RESULT == $b, part $i"; sudo KINDS=files,big TIMES=5 python3 .github/speed.py /tmp/$b || exit 1; done; done
