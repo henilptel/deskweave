@@ -1119,6 +1119,12 @@ impl Files {
         true
     }
 
+    fn waits_for_answers(&self, device: &str) -> bool {
+        let registry = self.ctx.registry.borrow();
+        let device = registry.devices.get(device);
+        device.is_some_and(|d| d.outgoing_capabilities.contains(packet::TYPE_SAVED))
+    }
+
     fn add_file(self: &Rc<Self>, device: &str, peer_ip: IpAddr, packet: &Packet, at: Instant) {
         let Some(guard) = self.guard(In) else {
             return;
@@ -1141,11 +1147,7 @@ impl Files {
         let name = name.map(|name| name::clean_name(name, false));
         let name = name.unwrap_or_else(|| packet::now_millis().to_string());
         let (files, bytes) = (number_of_files(packet), total_bytes(packet));
-        let is_awaited = is_folder || {
-            let registry = self.ctx.registry.borrow();
-            let device = registry.devices.get(device);
-            device.is_some_and(|d| d.outgoing_capabilities.contains(packet::TYPE_SAVED))
-        };
+        let is_awaited = is_folder || self.waits_for_answers(device);
         // Without a connection its sender would never hear that it was refused, and call it sent.
         let is_empty = has_no_connection(size, is_awaited, port);
         let goes_on = |s: &&mut Stopped| {

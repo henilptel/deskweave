@@ -288,29 +288,14 @@ impl Files {
             if !std::mem::take(&mut is_first) && may_repeat {
                 self.wait_for_link(device).await;
             }
-            let mut packet = match item.folder {
-                None => share_packet(json!({ "filename": item.name() })),
-                Some((entries, bytes)) => {
-                    let body = json!({ "name": item.name(), "entries": entries, "bytes": bytes });
-                    let body = body.as_object().cloned().unwrap_or_default();
-                    Packet::new(packet::TYPE_FOLDER, body)
-                }
-            };
-            let mut say = |key: &str, value| packet.body.insert(key.to_owned(), value);
-            say("numberOfFiles", json!(files));
-            say("totalPayloadSize", json!(bytes));
+            let packet = offer(&item, &content, (files, bytes));
             let is_folder = item.folder.is_some();
             let is_awaited = !is_folder && self.target(device, packet::TYPE_SAVED).is_ok();
-            let (mut is_empty, mut wait) = (false, self.limits.timeout);
-            match &content {
-                Content::File(file) => {
-                    is_empty = file.size == 0 && !is_awaited;
-                    if let Some(ms) = file.modified {
-                        say("lastModified", json!(ms));
-                    }
-                }
-                Content::Folder(_) => wait = self.folder_wait,
-            }
+            let is_empty = !is_awaited && matches!(&content, Content::File(f) if f.size == 0);
+            let wait = match is_folder {
+                true => self.folder_wait,
+                false => self.limits.timeout,
+            };
             // The phone waits only 1 s for the next file, but longer for the end of this one. So
             // the next one is open before this one ends.
             let following = items.as_slice().first().map(Item::name);
@@ -331,13 +316,7 @@ impl Files {
                 let content = self.send_content(id, to, packet, content, buffer, wait, guard);
                 // The answer to the one before it comes meanwhile: to wait for it first would cost a way
                 // there and back for each file. But never are two of them open.
-                let before = async {
-                    let answer = self.is_answered(id, unsaved).await;
-                    answer.map_err(|(name, why)| {
-                        self.now_at(id, name);
-                        why
-                    })
-                };
+                let before = async { self.named(id, self.is_answered(id, unsaved).await) };
                 let mut stream;
                 ((), (stream, buffer)) = tokio::try_join!(before, content)?;
                 // But a file from a cloud drive can need minutes. Then this one ends first.
@@ -379,7 +358,12 @@ impl Files {
         self.set_saving(id, unsaved.is_some());
         let last = self.is_answered(id, unsaved).await;
         self.set_saving(id, false);
-        last.map_err(|(name, why)| {
+        self.named(id, last)
+    }
+
+    /// The error is about this file, and not about the one that moves now.
+    fn named(&self, id: u64, answer: Result<(), (String, Reason)>) -> Result<(), Reason> {
+        answer.map_err(|(name, why)| {
             self.now_at(id, name);
             why
         })
@@ -603,6 +587,28 @@ fn cannot_read(e: io::Error) -> Reason {
         "cannot_read"
     };
     Reason::new(why, e.to_string())
+}
+
+/// What announces it, as one of so many files with so many bytes.
+fn offer(item: &Item, content: &Content, (files, bytes): (usize, u64)) -> Packet {
+    let mut packet = match item.folder {
+        None => share_packet(json!({ "filename": item.name() })),
+        Some((entries, bytes)) => {
+            let body = json!({ "name": item.name(), "entries": entries, "bytes": bytes });
+            let body = body.as_object().cloned().unwrap_or_default();
+            Packet::new(packet::TYPE_FOLDER, body)
+        }
+    };
+    let mut say = |key: &str, value| packet.body.insert(key.to_owned(), value);
+    say("numberOfFiles", json!(files));
+    say("totalPayloadSize", json!(bytes));
+    if let Content::File(Source {
+        modified: Some(ms), ..
+    }) = content
+    {
+        say("lastModified", json!(ms));
+    }
+    packet
 }
 
 fn share_packet(body: Value) -> Packet {
