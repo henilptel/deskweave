@@ -6,25 +6,31 @@ jobs:
   t:
     strategy:
       fail-fast: false
-      matrix: { v: [both, one, alone] }
+      matrix:
+        include:
+          - { g: 46, v: both, m: lay, n: 2 }
+          - { g: 46, v: one, m: lay, n: 2 }
+          - { g: 46, v: both, m: dead, n: 2 }
+          - { g: 46, v: one, m: dead, n: 1 }
+          - { g: 51, v: both, m: lay three, n: 1 }
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with: { persist-credentials: false, fetch-depth: 0 }
-      - env: { V: '${{ matrix.v }}' }
+        with: { persist-credentials: false }
+      - env: { V: '${{ matrix.v }}', M: '${{ matrix.m }}', G: '${{ matrix.g }}', N: '${{ matrix.n }}' }
         run: |
-          mkdir keep; cp -r scripts my keep/
+          set +e
           sudo rm -f /var/lib/man-db/auto-update; sudo apt-get update -q > /dev/null
-          sudo apt-get install -yq --no-install-recommends gnome-shell xwayland xvfb dbus procps python3-gi gir1.2-gtk-4.0 xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber dconf-gsettings-backend libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core gdb | tail -1
+          [ $G = 46 ] && sudo apt-get install -yq --no-install-recommends gnome-shell xwayland xvfb dbus procps python3-gi gir1.2-gtk-4.0 xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber dconf-gsettings-backend libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core gdb | tail -1
           if [ $V = one ]; then sed -i 's/^const COPIES: usize = 64;/const COPIES: usize = 1;/' crates/deskweave/src/kvm/edge_portal.rs; fi
-          if [ $V = alone ]; then git checkout -q 919f4452 -- crates Cargo.lock Cargo.toml scripts; fi
-          grep "const COPIES" crates/deskweave/src/kvm/edge_portal.rs; grep -c "fn turn_off" crates/deskweave/src/kvm/edge_portal.rs || true
+          grep "const COPIES" crates/deskweave/src/kvm/edge_portal.rs
           cargo build --profile interop --locked -p deskweave 2>&1 | tail -1
           mkdir bins; cp target/interop/deskweave target/interop/deskweaved bins/
           python3 my/mk.py scripts/gnome-desktop-test.py
-          sed -i "s/'MORE', 'dead lay'/'MORE_', 'lay'/" scripts/gnome-desktop-test.py
-          sed -i 's/{LIMIT:-300}/{LIMIT:-500}/; s/{2:-3}/{2:-0}/' scripts/gnome-desktop-test.sh
+          sed -i "s/'MORE', 'dead lay'/'MORE_', '$M'/" scripts/gnome-desktop-test.py
+          sed -i 's/{LIMIT:-300}/{LIMIT:-420}/; s/{2:-3}/{2:-0}/' scripts/gnome-desktop-test.sh
           sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p > /dev/null; ulimit -c unlimited
-          for i in $(seq 4); do echo "TRY $i"; scripts/gnome-desktop-test.sh bins > /tmp/o 2>&1; grep -a "RESULT\|FAIL\|assert\|CRITICAL\|egfault" /tmp/o | cut -c1-300 | sort -u | head -30
-            for c in /tmp/core.gnome-shell* /tmp/core.*hell*; do [ -f "$c" ] && { echo "CORE $c"; sudo gdb -batch -ex bt /usr/bin/gnome-shell "$c" 2>&1 | grep "^#" | head -14; sudo rm -f "$c"; break; }; done; done
+          if [ $G = 51 ]; then LIMIT=600 scripts/newest-desktops.sh gnome bins 2>&1 | grep -a "RESULT\|FAIL"; exit 0; fi
+          for i in $(seq $N); do echo "TRY $i"; scripts/gnome-desktop-test.sh bins > /tmp/o 2>&1; echo "TRY status $?"; grep -a "RESULT\|FAIL\|no question\|assert\|CRITICAL\|egfault\|entered pause\|lost" /tmp/o | cut -c1-300 | awk '!s[$0]++' | head -40
+            ls /tmp | grep core; for c in /tmp/core.*; do [ -f "$c" ] && { echo "CORE $c"; sudo gdb -batch -ex bt /usr/bin/gnome-shell "$c" 2>&1 | grep "^#" | head -16; sudo rm -f "$c"; break; }; done; done; true

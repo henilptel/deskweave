@@ -27,7 +27,7 @@ def change(act):
         time.sleep(2)
         return
     try:
-        say_yes(act)
+        say_yes(act, LINKED)
         time.sleep(1)
     except RuntimeError as e:
         log("no question:", e)
@@ -69,6 +69,20 @@ def mine(far):
         "wider one below": [(0, 0, 0, True), (2, 0, 720, False)],
         "three": [(1, 0, 0, False), (0, 1280, 0, True), (2, 0, 720, False)],
     }
+    straight = mouse.to
+
+    def around(x, y):
+        """First to the left, then up or down, so that it does not go over on its way."""
+        at = mouse.where()
+        if "three" in MORE and at[1] > 720 >= y:
+            straight(640, at[1])
+            straight(640, y)
+        elif "three" in MORE and at[1] < 720 <= y:
+            straight(640, at[1])
+            straight(640, y)
+        straight(x, y)
+    mouse.to = around
+
     def home_ok():
         try:
             go_home()
@@ -120,7 +134,7 @@ def mine(far):
         return "" if good and went else f"want {max(ends)},{want:.0f} at {at} then {after}"
 
     if "dead" in MORE:
-        dead, below, n = 0, 0, 20
+        dead, below, n = 0, 0, 8
         for i in range(n):
             change(lambda: a_cli("pause", "off")) if a_cli("pause", "on") or True else None
             wait("link", LINKED)
@@ -136,7 +150,7 @@ def mine(far):
         log("RESULT seam", got)
         log("RESULT clicks", clicks_at((715, 719, 720, 724)))
     if "lay" in MORE:
-        for name, places in LAYOUTS.items():
+        for name, places in list(LAYOUTS.items())[-1 if "three" in MORE else 0:]:
             change(lambda: lay(*places))
             rects = [(x, y, *S[i]) for i, x, y, _ in sorted(places, key=lambda p: not p[3])]
             height = max(y + h for _, y, _, h in rects)
