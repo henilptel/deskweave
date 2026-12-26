@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#[cfg(windows)]
+include!("../../packaging/windows.rs");
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    #[cfg(windows)]
+    {
+        describe("deskweaved", Some("windows.ico"));
+        describe("deskweave", None);
+        // What only the icon, the clipboard and being driven need costs memory. It comes with the first use, see `has_all`.
+        let has = |feature| std::env::var_os(format!("CARGO_FEATURE_{feature}")).is_some();
+        let late: &[&str] = match (has("ICON"), has("CLIPBOARD") || has("KVM")) {
+            (true, _) => &["user32", "imm32", "shell32"],
+            (false, true) => &["user32"],
+            (false, false) => &[],
+        };
+        if !late.is_empty() {
+            for library in late {
+                println!("cargo:rustc-link-arg-bin=deskweaved=/DELAYLOAD:{library}.dll");
+            }
+            println!("cargo:rustc-link-arg-bin=deskweaved=delayimp.lib");
+        }
+    }
+}
