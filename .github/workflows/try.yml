@@ -1,0 +1,75 @@
+name: try
+on: push
+permissions: {contents: read}
+env: {CARGO_TERM_COLOR: never}
+jobs:
+  b:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup show active-toolchain || rustup show active-toolchain || rustup show active-toolchain
+      - run: |
+          set -o pipefail
+          cargo test -p deskweave --test kvm --locked --no-run 2>&1 | tee /tmp/o | sed 's/^/ZC /' | tail -40 || exit 1
+          mkdir -p p; cp target/debug/deskweave target/debug/deskweaved p
+          cp "$(sed -n 's|.*Executable tests/kvm.rs (\(.*\))|\1|p' /tmp/o)" p/kvm_bin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: bins, path: p, retention-days: 2, compression-level: 1}
+  t:
+    needs: b
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include: [{image: 'ubuntu:24.04', w: s, f: 'sway_'}, {image: 'ubuntu:24.04', w: l, f: 'sway_'}, {image: 'debian:trixie', w: s, f: 'sway_'}, {image: 'debian:trixie', w: l, f: 'sway_'}, {image: 'fedora:45', w: s, f: 'sway_'}, {image: 'fedora:45', w: l, f: 'sway_'}]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 175
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: bins, path: target/debug}
+      - run: |
+          chmod +x target/debug/*; true
+          mkdir out; ok=0; bad=0; n=0
+          # Every turn starts anew, and one that fails does not end the others.
+          while [ $SECONDS -lt 8400 ]; do
+            n=$((n+1))
+            timeout 1500 docker run --rm --init --privileged --shm-size 1g -v "$PWD:$PWD" -e FILTER="${{ matrix.f }} ${{ matrix.w == 'l' && '--skip two_screens --skip the_right_screen' || '' }}" -e ENVS="ROUNDS=5" -e WMS=${{ matrix.w }} -e SHOW='ANSWER|at most|^over|^round' ${{ matrix.image }} sh $PWD/try-in.sh $PWD > /tmp/o 2>&1 || true; if grep -q "^exit 0" /tmp/o; then ok=$((ok+1)); else bad=$((bad+1)); cp /tmp/o out/turn-$n.log; fi
+            echo "ZZ turn $n: $(grep -a '^test result' /tmp/o | tail -1)"; grep -aE "panicked|left:|right:|round [0-9]" /tmp/o | cut -c1-220 | sed 's/^/ZZ   /' | head -12
+            echo "$n turns, $ok ok, $bad failed" > out/sum
+          done
+          echo "ZZ SUM $(cat out/sum)"; [ $bad = 0 ]
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: "log-${{ strategy.job-index }}", path: out, retention-days: 5}
+  k:
+    strategy: {fail-fast: false, matrix: {n: [plain1, plain2]}}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 175
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup show active-toolchain || rustup show active-toolchain || rustup show active-toolchain
+      - run: cargo build --profile interop --locked -p deskweave 2>&1 | tail -1
+      - run: sudo modprobe vgem || { sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" && sudo modprobe vgem; }
+      - run: |
+          set -o pipefail
+          case ${{ matrix.n }} in
+          xwayland|late) sed -i 's/if os.environ\["KDE_SESSION_VERSION"\] != "5" else \[\]//' scripts/kde-desktop-test.py;;
+          esac
+          [ ${{ matrix.n }} != late ] || sed -i 's/^    hand = Hand(path)$/&; time.sleep(15)/' scripts/kde-desktop-test.py
+          git diff --stat | cat
+          mkdir out; ok=0; bad=0; n=0
+          while [ $SECONDS -lt 8400 ]; do
+            n=$((n+1))
+            if timeout 1500 scripts/kde-desktop-test.sh target/interop 20 > /tmp/o 2>&1; then ok=$((ok+1)); else bad=$((bad+1)); cp /tmp/o out/turn-$n.log; fi
+            echo "ZZ turn $n: $(grep -aE ' FAIL | failed: ' /tmp/o | head -3 | tr '\n' ';')"; echo "$n turns, $ok ok, $bad failed" > out/sum
+          done
+          echo "ZZ SUM $(cat out/sum)"; [ $bad = 0 ]
+        env: { IMAGE: "ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09" }
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: "log-kde-${{ matrix.n }}", path: out, retention-days: 5}
