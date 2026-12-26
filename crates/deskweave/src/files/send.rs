@@ -337,6 +337,9 @@ impl Files {
                     stream.get_mut().1.send_close_notify();
                     in_time(wait, stream.flush()).await?;
                     if is_awaited {
+                        // Its end may wait for a slow disk there, and the answer takes longer than that.
+                        #[cfg(target_os = "linux")]
+                        only_our_limit(&socket2::SockRef::from(stream.get_ref().0));
                         let name = item.name();
                         *unsaved = Some(Unsaved { name, stream });
                     } else {
