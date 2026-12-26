@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: ["real:unplug-home", "real:scale-home", "real:scale-away"]
+        set: ["real:edge-1-0", "real:edge-10-0", "real:edge-1-200"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}

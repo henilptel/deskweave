@@ -889,6 +889,16 @@ def real():
             say("added and removed", n, "new maps", keymaps() - maps, "B drives", driving("B"))
             if driving("B"):
                 far.push(20, lambda: not driving("B"))
+        elif how.startswith("edge"):
+            _, sec, px = how.split("-")
+            screens(2); yes(30, linked)
+            say("away", crosses(2500, 400)); go_home(); time.sleep(0.3)
+            x, y = hand.where()
+            if int(px):
+                hand.to(x - int(px), y)
+            say("home at", hand.where()); time.sleep(int(sec))
+            screens(1); time.sleep(3); js("1"); say("GNOME after it", shell.poll())
+            yes(30, linked)
         elif how in ("unplug-away", "scale-away", "unplug-home", "scale-home"):
             for n in range(5):
                 screens(2); yes(30, linked)
