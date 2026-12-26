@@ -1,0 +1,30 @@
+name: try
+on: push
+permissions: {}
+env:
+  CARGO_NET_RETRY: 10
+jobs:
+  callers:
+    strategy:
+      fail-fast: false
+      matrix:
+        commit: [99bab26bb1627238f7ba4954c6a2bd22df519088]
+        kind: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: cp try/callers.py try/kinds /tmp/ && git checkout ${{ matrix.commit }}
+      - run: rustup show active-toolchain || rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+          save-if: false
+      - run: cargo build -p deskweave --release --locked
+      - run: |
+          ids=$(sed -n ${{ matrix.kind }}p /tmp/kinds); cells=
+          for round in 1 2 3; do for n in 250 1000 5000; do for ms in 0 40 100 300; do cells="$cells $ids,$n,$ms,1024,-"; done; done; done
+          mkdir /tmp/w && cd /tmp/w && [ ${{ matrix.kind }} = 2 ] || sudo python3 /tmp/callers.py $GITHUB_WORKSPACE/target/release/deskweaved memory "own,250,0,1024,r own,1000,0,1024,r own,5000,0,1024,r" || true
+          sudo ip netns del near || true; sudo ip netns del far || true; cd /tmp/w && sudo QUIET=1 python3 /tmp/callers.py $GITHUB_WORKSPACE/target/release/deskweaved ${{ matrix.commit }} "$cells"
