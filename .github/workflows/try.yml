@@ -1,0 +1,23 @@
+name: try
+on: {push: {branches: ['try/letters14']}}
+permissions: {contents: read}
+jobs:
+  order:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        set: ["gone:after-Hand", "gone:after-Window", "gone:after-Disable-Window", "gone:after-Bus", "gone:after-Disable-Bus", "gone:after-BusOn", "gone:after-Disable-Eis-Wait-BusOn", "gone:after-Ask", "gone:after-Disable-Ask", "gone:after-Hand-Window"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gnome-shell xwayland xvfb dbus procps python3-gi python3-dbusmock python3-evdev gir1.2-gtk-4.0 xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber dconf-gsettings-backend libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core openbox x11-xkb-utils libxtst6 libei1 ibus ibus-libpinyin gir1.2-ibus-1.0 > /dev/null
+          dpkg -l | grep -E 'libmutter-14-0|gnome-shell ' | awk '{print "RES VERSION", $2, $3}'
+          sudo modprobe uinput; sudo chmod 666 /dev/uinput; mkdir -p bin; touch bin/deskweave
+      - run: |
+          n=10
+          try/order.sh '${{ matrix.set }}' $n
+          sudo dmesg | grep -a 'gnome-shell' | grep -a 'segfault\|fault' | sed 's/^/RES DMESG /' | tail -20
