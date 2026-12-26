@@ -39,7 +39,7 @@ use crate::fsutil;
 use crate::identity;
 #[cfg(feature = "kvm")]
 use crate::kvm::service::KvmService;
-use crate::limits::UnfinishedCalls;
+use crate::limits::{UnfinishedCalls, next_caller};
 use crate::link::{self, LinkContext};
 use crate::login::Login;
 #[cfg(feature = "mdns")]
@@ -556,7 +556,7 @@ async fn serve(
             () = pair_timer.notified() => {}
             () = tokio::time::sleep_until(ends.unwrap_or_else(Instant::now).into()),
                 if ends.is_some() => {}
-            accepted = listener.accept() => {
+            accepted = next_caller(async || listener.accept().await) => {
                 match accepted {
                     Ok((stream, _addr)) => {
                         let sd = shutdown.clone();
@@ -569,7 +569,7 @@ async fn serve(
                     }
                 }
             }
-            tcp_accepted = tcp_listener.accept() => {
+            tcp_accepted = next_caller(async || tcp_listener.accept().await) => {
                 match tcp_accepted {
                     Ok((stream, addr)) => {
                         let (ctx, ip) = (Rc::clone(&link_ctx), addr.ip().to_canonical());
@@ -584,7 +584,8 @@ async fn serve(
                         });
                     }
                     Err(e) => {
-                        debug!("TCP accept error: {e}");
+                        error!("TCP accept failed: {e}");
+                        break;
                     }
                 }
             }

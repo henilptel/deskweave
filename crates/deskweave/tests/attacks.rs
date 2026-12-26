@@ -631,3 +631,66 @@ fn a_device_cannot_write_lines_or_terminal_codes_in_the_log() {
     let longest = log.lines().map(str::len).max();
     assert!(longest < Some(2100), "{longest:?}");
 }
+
+/// Commands and devices wait meanwhile, and nothing is busy.
+#[cfg(target_os = "linux")]
+#[test]
+fn it_goes_on_when_the_system_has_no_files_left() {
+    use std::io::{BufRead, Write};
+
+    let [a, b] = [(); 2].map(|()| DaemonGuard::start(DaemonOptions::default()));
+    let pid = a.pid().expect("pid").try_into().expect("pid");
+    let limit = |new: Option<libc::rlimit>| {
+        let new = new.as_ref().map_or(std::ptr::null(), |new| &raw const *new);
+        let mut was = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both live until the call returns, and it only changes what the process may open.
+        let done = unsafe { libc::prlimit(pid, libc::RLIMIT_NOFILE, new, &raw mut was) };
+        assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+        was
+    };
+    let ticks = || {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("stat");
+        let fields = stat.rsplit(')').next().expect("fields").split_whitespace();
+        let used = fields.skip(11).take(2);
+        used.map(|t| t.parse::<u64>().expect("ticks")).sum::<u64>()
+    };
+
+    let was = limit(None);
+    limit(Some(libc::rlimit { rlim_cur: 3, ..was }));
+    let before = ticks();
+    let commands: Vec<_> = (0..50)
+        .map(|_| {
+            let mut command =
+                std::os::unix::net::UnixStream::connect(a.socket_path()).expect("the socket");
+            let asked = b"{\"id\":1,\"cmd\":\"status\",\"args\":{}}\n";
+            command.write_all(asked).expect("a command");
+            command
+        })
+        .collect();
+    let to = (Ipv4Addr::LOCALHOST, a.tcp_port);
+    let calls: Vec<_> = (0..50)
+        .map(|_| std::net::TcpStream::connect(to).expect("the port"))
+        .collect();
+    thread::sleep(Duration::from_secs(2));
+    let used = ticks() - before;
+    assert!(used <= 20, "{used} of 200 ticks");
+    assert_eq!(a.stderr_text().matches("nobody can be let in").count(), 1);
+
+    limit(Some(was));
+    for command in commands {
+        let wait = command.set_read_timeout(Some(WAIT_TIMEOUT));
+        wait.expect("a limit");
+        let mut answer = String::new();
+        let read = std::io::BufReader::new(command).read_line(&mut answer);
+        read.expect("an answer");
+        assert!(answer.contains("\"ok\":true"), "{answer}");
+    }
+    drop(calls);
+    thread::sleep(Duration::from_millis(600)); // One address may call once in half a second.
+    let to = format!("127.0.0.1:{}", a.tcp_port);
+    assert!(b.run_cli(&["connect", &to]).status.success());
+    a.wait_for_link(&b.device_id);
+}

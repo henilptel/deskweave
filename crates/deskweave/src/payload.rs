@@ -272,7 +272,7 @@ pub(crate) async fn accept_peer(
         loop {
             let (stream, addr) = tokio::select! {
                 biased; // whoever has connected needs no second packet
-                accepted = listener.accept() => accepted?,
+                accepted = crate::limits::next_caller(async || listener.accept().await) => accepted?,
                 new = new_link(device, &packet.packet_type, &target.tx) => {
                     debug!("payload: a new link, offering port {port} again");
                     (target.peer_ip, target.tx) = new;

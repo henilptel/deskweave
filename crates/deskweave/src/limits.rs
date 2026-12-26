@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from TwinDesk (GPL-3.0-only) @ 1004343: shared/pairfail.js
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::io::{self, ErrorKind};
 use std::net::IpAddr;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
@@ -18,6 +20,17 @@ pub const MAX_CALLS_PER_SENDER: usize = 4;
 
 /// With calls from all 250 addresses of a home network, as often as they may, each has half a second. A phone needs less.
 pub const MAX_UNFINISHED: usize = 256;
+
+/// So long nobody is let in after a failure. It costs next to nothing, and who waits hardly notices it.
+const REST: Duration = Duration::from_millis(100);
+/// The log must not fill the disk while it lasts.
+const SAY_AGAIN: Duration = Duration::from_secs(60);
+/// The listener itself is gone.
+#[cfg(unix)]
+const GONE: [i32; 2] = [libc::EBADF, libc::ENOTSOCK];
+/// WSAENOTSOCK. The pipe tries again by itself.
+#[cfg(windows)]
+const GONE: [i32; 1] = [10038];
 
 pub const PAIR_FAIL_LIMIT: usize = 5;
 pub const PAIR_FAIL_WINDOW: Duration = Duration::from_secs(600);
@@ -140,6 +153,30 @@ impl UnfinishedCalls {
         }
         let place = Rc::new(());
         self.0.push_back((Rc::downgrade(&place), call(place)));
+    }
+}
+
+thread_local! {
+    static SAID: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// The next one who comes to a listener. When that fails, mostly because the system has no files left, those who come
+/// wait, and it goes on after a rest. Only a listener that is gone gives an error.
+pub async fn next_caller<T>(mut accept: impl AsyncFnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        let e = match accept().await {
+            Err(e) if !e.raw_os_error().is_some_and(|e| GONE.contains(&e)) => e,
+            done => return done,
+        };
+        // He went before he was let in. The next one need not wait for that.
+        if e.kind() == ErrorKind::ConnectionAborted {
+            continue;
+        }
+        if SAID.get().is_none_or(|at| at.elapsed() >= SAY_AGAIN) {
+            SAID.set(Some(Instant::now()));
+            log::error!("nobody can be let in now, trying again: {e}");
+        }
+        tokio::time::sleep(REST).await;
     }
 }
 
