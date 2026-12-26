@@ -1,5 +1,9 @@
 # What is new in Weave
 
+## Next
+
+- Weave goes on when the system has no files left. Commands and devices wait until there are some again.
+
 ## 0.2.2
 
 **Your own computer is yours**
