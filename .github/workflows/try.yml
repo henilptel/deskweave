@@ -15,13 +15,15 @@ jobs:
         include:
           - { os: windows-2025, do: 'compare 1.100.1 1.101.0' }
           - { os: windows-2025, do: 'variants 1.101.0' }
-          - { os: macos-26-intel, do: 'compare 1.100.1 1.101.0' }
-          - { os: macos-26-intel, do: 'variants 1.101.0' }
+          - { os: macos-26-intel, do: 'compare 1.100.1 1.101.0', then: 'variants 1.101.0' }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 200
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: bash try-rust.sh ${{ matrix.do }}
+        shell: bash
+      - if: matrix.then && !cancelled()
+        run: bash try-rust.sh ${{ matrix.then }}
         shell: bash
