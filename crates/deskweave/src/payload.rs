@@ -204,7 +204,7 @@ fn bind_payload_listener(
                 let listener = TcpListener::from_std(std_listener)?;
                 return Ok((listener, port));
             }
-            Err(e) if e.kind() == ErrorKind::AddrInUse => continue,
+            Err(e) if crate::limits::is_out_of_files(&e) => return Err(e.into()),
             Err(_) => continue,
         }
     }
@@ -254,7 +254,7 @@ pub(crate) async fn accept_peer(
         Ok(v) => v,
         Err(e) => {
             warn!(
-                "payload: no free port in {}-{}, not sending packet",
+                "payload: no free port in {}-{}, not sending packet: {e}",
                 limits.port_min, limits.port_max
             );
             return Err(e);
@@ -268,11 +268,18 @@ pub(crate) async fn accept_peer(
     }
 
     let first_ip = target.peer_ip.to_canonical();
+    // Why the last one could not be let in.
+    let failed = Cell::new(None);
+    let accept = async || {
+        let accepted = listener.accept().await;
+        failed.set(accepted.as_ref().err().and_then(|e| e.raw_os_error()));
+        accepted
+    };
     let stream = match tokio::time::timeout(limits.timeout, async {
         loop {
             let (stream, addr) = tokio::select! {
                 biased; // whoever has connected needs no second packet
-                accepted = crate::limits::next_caller(async || listener.accept().await) => accepted?,
+                accepted = crate::limits::next_caller(&accept) => accepted?,
                 new = new_link(device, &packet.packet_type, &target.tx) => {
                     debug!("payload: a new link, offering port {port} again");
                     (target.peer_ip, target.tx) = new;
@@ -299,7 +306,9 @@ pub(crate) async fn accept_peer(
         }
         Err(_elapsed) => {
             debug!("payload: offer timed out waiting for peer on port {port}");
-            return Err(PayloadError::Timeout);
+            return Err(failed.get().map_or(PayloadError::Timeout, |e| {
+                std::io::Error::from_raw_os_error(e).into()
+            }));
         }
     };
 

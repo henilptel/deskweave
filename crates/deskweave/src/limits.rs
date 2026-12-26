@@ -21,6 +21,10 @@ pub const MAX_CALLS_PER_SENDER: usize = 4;
 /// With calls from all 250 addresses of a home network, as often as they may, each has half a second. A phone needs less.
 pub const MAX_UNFINISHED: usize = 256;
 
+/// Each call and each file on its way is an open file for the system. macOS allows 256 at first, less than our calls need.
+#[cfg(unix)]
+const OPEN_FILES: u64 = 1024;
+
 /// So long nobody is let in after a failure. It costs next to nothing, and who waits hardly notices it.
 const REST: Duration = Duration::from_millis(100);
 /// The log must not fill the disk while it lasts.
@@ -137,23 +141,52 @@ impl AnnouncedCalls {
     }
 }
 
-/// Calls that came in and have not said yet who they are, the oldest first.
+/// Calls that came in and have not said yet who they are, the oldest first. And whether a paired device was at that address.
 #[derive(Default)]
-pub struct UnfinishedCalls(VecDeque<(Weak<()>, AbortHandle)>);
+pub struct UnfinishedCalls(VecDeque<(Weak<()>, AbortHandle, bool)>);
 
 impl UnfinishedCalls {
     /// `call` keeps what it is given until it knows who calls. If there are too many, the oldest one ends: an honest one is
-    /// done within a moment, and one that waits keeps nobody out.
-    pub fn start(&mut self, call: impl FnOnce(Rc<()>) -> AbortHandle) {
-        self.0.retain(|(place, _)| place.strong_count() > 0);
-        if self.0.len() >= MAX_UNFINISHED
-            && let Some((_, oldest)) = self.0.pop_front()
-        {
-            oldest.abort();
+    /// done within a moment, and one that waits keeps nobody out. One from where a paired device was (`is_known`) ends last:
+    /// a slow phone gets in, too. An address proves nothing, so it gives nothing else.
+    pub fn start(&mut self, is_known: bool, call: impl FnOnce(Rc<()>) -> AbortHandle) {
+        self.0.retain(|(place, ..)| place.strong_count() > 0);
+        if self.0.len() >= MAX_UNFINISHED {
+            let stranger = self.0.iter().position(|(.., is_known)| !is_known);
+            if let Some((_, oldest, _)) = self.0.remove(stranger.unwrap_or(0)) {
+                oldest.abort();
+            }
         }
         let place = Rc::new(());
-        self.0.push_back((Rc::downgrade(&place), call(place)));
+        self.0
+            .push_back((Rc::downgrade(&place), call(place), is_known));
     }
+}
+
+/// Takes as many open files as the system allows, up to [`OPEN_FILES`].
+#[cfg(unix)]
+pub fn allow_open_files() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    let mut limit = getrlimit(Resource::Nofile);
+    let most = limit
+        .maximum
+        .map_or(OPEN_FILES, |most| most.min(OPEN_FILES));
+    if limit.current.is_some_and(|now| now < most) {
+        limit.current = Some(most);
+        if let Err(e) = setrlimit(Resource::Nofile, limit) {
+            log::warn!("only few files can be open at once: {e}");
+        }
+    }
+}
+
+/// Whether this computer had no more open files to give.
+pub fn is_out_of_files(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    const OUT: [i32; 2] = [libc::EMFILE, libc::ENFILE];
+    /// WSAEMFILE
+    #[cfg(windows)]
+    const OUT: [i32; 1] = [10024];
+    e.raw_os_error().is_some_and(|e| OUT.contains(&e))
 }
 
 thread_local! {
@@ -255,6 +288,33 @@ impl PairFailures {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[cfg(unix)]
+    #[test]
+    fn it_takes_as_many_open_files_as_it_needs() {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+        let was = getrlimit(Resource::Nofile);
+        let most = was.maximum.map_or(OPEN_FILES, |most| most.min(OPEN_FILES));
+        // As at first on macOS.
+        let few = rustix::process::Rlimit {
+            current: Some(256),
+            ..was
+        };
+        setrlimit(Resource::Nofile, few).expect("a limit");
+        allow_open_files();
+        assert_eq!(getrlimit(Resource::Nofile).current, Some(most));
+        // More than that stays.
+        setrlimit(Resource::Nofile, was).expect("a limit");
+        allow_open_files();
+        assert!(getrlimit(Resource::Nofile).current >= was.current);
+    }
+
+    #[tokio::test]
+    async fn a_listener_that_is_gone_ends_the_waiting() {
+        let gone = next_caller(async || Err::<(), _>(io::Error::from_raw_os_error(GONE[0])));
+        let gone = tokio::time::timeout(Duration::from_secs(5), gone).await;
+        assert!(gone.expect("it ends").is_err());
+    }
 
     #[test]
     fn announced_calls_are_limited_in_all_and_per_sender() {

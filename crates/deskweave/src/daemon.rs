@@ -578,7 +578,10 @@ async fn serve(
                             debug!("rate-limiting incoming TCP connection from {ip}");
                             continue;
                         }
-                        unfinished.start(|place| {
+                        let is_known = ctx.registry.borrow().trust.iter().any(|device| {
+                            device.last_address.is_some_and(|known| ip == known)
+                        });
+                        unfinished.start(is_known, |place| {
                             let call = link::handle_incoming(ctx, stream, addr, place);
                             tokio::task::spawn_local(call).abort_handle()
                         });
@@ -675,6 +678,9 @@ pub fn run() -> i32 {
         error!("deskweaved must not run as administrator; start it the usual way");
         return 1;
     }
+
+    #[cfg(unix)]
+    crate::limits::allow_open_files();
 
     let runtime_dir = match paths::runtime_dir() {
         Ok(d) => d,

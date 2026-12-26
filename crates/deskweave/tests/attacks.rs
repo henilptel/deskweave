@@ -320,6 +320,9 @@ fn unfinished_calls_keep_nobody_out() {
     let id = "33333333333333333333333333333333";
     let mut peer = RawLinkPeer::connect_and_pair(&daemon, id, "Peer");
     rt().block_on(async {
+        // From where a paired device was. One address may call once in half a second.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut known = half_a_call(&daemon, [127, 0, 0, 1]).await;
         let mut calls = Vec::new();
         for n in 1..=MAX_UNFINISHED + 1 {
             let [high, low] = u16::try_from(n).expect("small").to_be_bytes();
@@ -327,14 +330,30 @@ fn unfinished_calls_keep_nobody_out() {
         }
         // Less than the time for a TLS handshake.
         let soon = Duration::from_secs(3);
-        assert!(is_ended(&mut calls[0], soon).await, "it makes room");
+        for n in [0, 1] {
+            assert!(is_ended(&mut calls[n], soon).await, "{n} makes room");
+        }
         let moment = Duration::from_millis(100);
-        for n in [1, MAX_UNFINISHED] {
+        for n in [2, MAX_UNFINISHED] {
             assert!(!is_ended(&mut calls[n], moment).await, "{n} stays");
         }
+        assert!(!is_ended(&mut known, moment).await, "it ends last");
         // While all places are taken.
         assert!(!peer.is_closed(), "a link is no unfinished call");
         peer.connect_again(&daemon);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn many_calls_from_one_address_end_no_call_of_another() {
+    let daemon = DaemonGuard::start(DaemonOptions::default());
+    rt().block_on(async {
+        let mut old = half_a_call(&daemon, [127, 3, 0, 1]).await;
+        for _ in 0..MAX_UNFINISHED + 44 {
+            half_a_call(&daemon, [127, 3, 0, 2]).await;
+        }
+        assert!(!is_ended(&mut old, Duration::from_millis(100)).await);
     });
 }
 
@@ -639,18 +658,7 @@ fn it_goes_on_when_the_system_has_no_files_left() {
     use std::io::{BufRead, Write};
 
     let [a, b] = [(); 2].map(|()| DaemonGuard::start(DaemonOptions::default()));
-    let pid = a.pid().expect("pid").try_into().expect("pid");
-    let limit = |new: Option<libc::rlimit>| {
-        let new = new.as_ref().map_or(std::ptr::null(), |new| &raw const *new);
-        let mut was = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: both live until the call returns, and it only changes what the process may open.
-        let done = unsafe { libc::prlimit(pid, libc::RLIMIT_NOFILE, new, &raw mut was) };
-        assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
-        was
-    };
+    let pid = a.pid().expect("pid");
     let ticks = || {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("stat");
         let fields = stat.rsplit(')').next().expect("fields").split_whitespace();
@@ -658,8 +666,7 @@ fn it_goes_on_when_the_system_has_no_files_left() {
         used.map(|t| t.parse::<u64>().expect("ticks")).sum::<u64>()
     };
 
-    let was = limit(None);
-    limit(Some(libc::rlimit { rlim_cur: 3, ..was }));
+    let was = a.allow_open_files(3);
     let before = ticks();
     let commands: Vec<_> = (0..50)
         .map(|_| {
@@ -679,7 +686,7 @@ fn it_goes_on_when_the_system_has_no_files_left() {
     assert!(used <= 20, "{used} of 200 ticks");
     assert_eq!(a.stderr_text().matches("nobody can be let in").count(), 1);
 
-    limit(Some(was));
+    a.allow_open_files(was);
     for command in commands {
         let wait = command.set_read_timeout(Some(WAIT_TIMEOUT));
         wait.expect("a limit");

@@ -3,6 +3,8 @@
 ## Next
 
 - Weave goes on when the system has no files left. Commands and devices wait until there are some again.
+  If a file cannot be sent because of that, Weave says so. Before, it named the firewall.
+- A paired phone gets in, too, when many strangers in the network call at once.
 
 ## 0.2.2
 
