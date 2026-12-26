@@ -152,10 +152,12 @@ impl Computer {
         self.device_that_lists(n, common::capabilities())
     }
 
-    /// One that does not know folders.
+    /// One that does not know folders, and gives no answer for a file.
     fn phone(&self, n: u16) -> Device<'_> {
         let mut lists = common::capabilities();
-        lists.incoming.retain(|t| *t != packet::TYPE_FOLDER);
+        let own = [packet::TYPE_FOLDER, packet::TYPE_SAVED];
+        lists.incoming.retain(|t| !own.contains(t));
+        lists.outgoing.retain(|t| !own.contains(t));
         self.device_that_lists(n, lists)
     }
 
@@ -1900,7 +1902,7 @@ fn a_folder_that_is_announced_again_arrives_once() {
 #[test]
 fn an_empty_file_that_may_be_lost_is_not_called_sent() {
     let computer = Computer::sending(&[SHORT_LIMIT]);
-    let mut phone = computer.device(0);
+    let mut phone = computer.phone(0);
     let paths = [("a", "a"), ("empty", ""), ("b", "b")];
     let paths = paths.map(|(name, content)| computer.file(name, content.as_bytes()));
     let transfer = computer.send(&phone.peer.id, &paths);
@@ -3328,7 +3330,7 @@ fn a_blocked_folder_may_take_longer_than_a_file() {
     stream.0.read_to_end(&mut rest).expect("the end");
     drop(stream);
     let error = computer.wait_for_failure(id);
-    assert!(error.contains("(the folder was not saved)"), "{error}");
+    assert!(error.contains("(it was not saved)"), "{error}");
 
     // But not for ever.
     let id = computer.send(&other.peer.id, &[&photos]);
@@ -3379,7 +3381,7 @@ fn a_device_that_is_still_busy_gets_more_time() {
     is_busy(&mut stream);
     drop(stream);
     let error = computer.wait_for_failure(id);
-    assert!(error.contains("(the folder was not saved)"), "{error}");
+    assert!(error.contains("(it was not saved)"), "{error}");
     let (id, mut stream) = start();
     is_busy(&mut stream);
     let error = computer.wait_for_failure(id);
@@ -3911,4 +3913,163 @@ fn a_real_disk_that_is_small_and_goes_away() {
     phone.send_file("after", b"1");
     wait_until("the next file", || computer.names() == ["after"]);
     assert_eq!(computer.files(json!({}))["why"], "folder_missing");
+}
+
+/// The next file goes out before the answer to this one, but never the one after that.
+#[test]
+fn a_sent_file_counts_when_the_other_side_has_saved_it() {
+    let computer = Computer::sending(&[]);
+    let other = computer.device(0);
+    let files = ["a", "b", "c"].map(|name| computer.file(name, b"1"));
+    let id = computer.send(&other.peer.id, &[&files[0], &files[1], &files[2]]);
+    let mut open: Vec<Incoming> = Vec::new();
+    for n in 0..2 {
+        let mut stream = other.fetch(&other.share_number(n));
+        stream.0.read_to_end(&mut Vec::new()).expect("the end");
+        open.push(stream);
+    }
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(other.shares().len(), 2);
+    let transfer = computer.transfer(id);
+    assert_eq!(
+        (&transfer["filesDone"], &transfer["name"]),
+        (&json!(0), &json!("b"))
+    );
+    assert!(open[0].rest().1);
+    let mut last = other.fetch(&other.share_number(2));
+    assert_eq!(computer.transfer(id)["filesDone"], 1);
+    assert!(open[1].rest().1);
+    last.0.read_to_end(&mut Vec::new()).expect("the end");
+    wait_until("only the last one is missing", || {
+        let transfer = computer.transfer(id);
+        transfer["filesDone"] == 2 && transfer["saving"] == true
+    });
+    assert_eq!(computer.transfer(id)["state"], "running");
+    assert!(last.rest().1);
+    computer.wait_for_the_end(id);
+    let transfer = computer.transfer(id);
+    let shown = (
+        &transfer["filesDone"],
+        &transfer["confirmed"],
+        &transfer["saving"],
+    );
+    assert_eq!(shown, (&json!(3), &json!(true), &json!(false)));
+}
+
+#[test]
+fn a_sent_file_without_an_answer_has_not_arrived() {
+    let computer = Computer::sending(&[SHORT_LIMIT, ("DESKWEAVE_FILES_FOLDER_WAIT_MS", "3000")]);
+    let other = computer.device(0);
+    let [a, b] = ["a", "b"].map(|name| computer.file(name, b"1"));
+    // It ends without "saved", while the next one waits already.
+    let id = computer.send(&other.peer.id, &[&a, &b]);
+    let mut stream = other.fetch(&other.share_number(0));
+    stream.0.read_to_end(&mut Vec::new()).expect("the end");
+    other.share_number(1);
+    drop(stream);
+    let error = computer.wait_for_failure(id);
+    assert!(
+        error.starts_with("'a': ") && error.contains("(it was not saved)"),
+        "{error}"
+    );
+    assert_eq!(computer.transfer(id)["filesDone"], 0);
+
+    // It says nothing at all.
+    let id = computer.send(&other.peer.id, &[&a]);
+    let mut stream = other.fetch(&other.share_number(2));
+    stream.0.read_to_end(&mut Vec::new()).expect("the end");
+    let error = computer.wait_for_failure(id);
+    assert!(error.ends_with("the device does not answer"), "{error}");
+
+    // What fails behind a file does not take that one away.
+    let id = computer.send(&other.peer.id, &[&a, &b]);
+    let mut stream = other.fetch(&other.share_number(3));
+    stream.0.read_to_end(&mut Vec::new()).expect("the end");
+    drop(other.fetch(&other.share_number(4)));
+    thread::sleep(Duration::from_millis(300));
+    assert!(stream.rest().1);
+    let error = computer.wait_for_failure(id);
+    assert!(error.starts_with("'b': "), "{error}");
+    assert_eq!(computer.transfer(id)["filesDone"], 1);
+}
+
+#[test]
+fn an_empty_file_has_an_answer_too() {
+    let computer = Computer::sending(&[]);
+    let other = computer.device(0);
+    let (one, empty) = (computer.file("one", b"1"), computer.file("empty", b""));
+    let id = computer.send(&other.peer.id, &[&empty, &one, &empty]);
+    for n in 0..3 {
+        let share = other.share_number(n);
+        assert_eq!(share.payload_size, Some(i64::from(n == 1)));
+        assert_ne!(computer.transfer(id)["state"], "done");
+        assert!(other.fetch(&share).rest().1);
+    }
+    computer.wait_for_the_end(id);
+    assert_eq!(computer.transfer(id)["filesDone"], 3);
+    // A phone gets no port for it, and has no answer.
+    let phone = computer.phone(1);
+    let id = computer.send(&phone.peer.id, &[&empty]);
+    assert_eq!(phone.share_number(0).payload_port(), None);
+    computer.wait_for_the_end(id);
+    assert_eq!(computer.transfer(id)["confirmed"], false);
+}
+
+/// `true`: the computer has closed properly.
+fn is_confirmed(stream: &mut Tls) -> bool {
+    stream.read_to_end(&mut Vec::new()).is_ok()
+}
+
+#[test]
+fn only_who_waits_for_it_hears_that_a_file_is_saved() {
+    let computer = Computer::start(&[("DESKWEAVE_FILES_FOLDER_WAIT_MS", "30")]);
+    let (other, phone) = (computer.device(0), computer.phone(1));
+    let end = |stream: &mut Tls| {
+        stream.conn.send_close_notify();
+        stream.flush().expect("send the end");
+    };
+    // It says that it is busy, too.
+    let content = some_bytes(8 << 20);
+    other.announce("large", content.len() as i64);
+    let mut stream = other.accept();
+    stream.write_all(&content).expect("send content");
+    end(&mut stream);
+    let mut busy = Vec::new();
+    stream.read_to_end(&mut busy).expect("saved");
+    assert!(!busy.is_empty() && busy.iter().all(|b| *b == 0));
+    assert_eq!(computer.names(), ["large"]);
+
+    // An empty one, with a connection.
+    let body = json!({ "filename": "empty", "numberOfFiles": 1 });
+    other.send(packet::TYPE_SHARE, body, Some(0));
+    let mut stream = other.accept();
+    end(&mut stream);
+    assert!(is_confirmed(&mut stream));
+    assert_eq!(computer.names(), ["empty", "large"]);
+
+    // All bytes, but not the end: its sender has stopped it. A phone may end like that.
+    other.announce("stopped", 1);
+    other.accept().write_all(b"1").expect("send content");
+    phone.announce("phone", 1);
+    let mut stream = phone.accept();
+    stream.write_all(b"1").expect("send content");
+    end(&mut stream);
+    assert!(!is_confirmed(&mut stream), "as before");
+    phone.announce("short", 1);
+    phone.accept().write_all(b"1").expect("send content");
+    wait_until("both of the phone", || computer.names().len() == 4);
+    assert_eq!(computer.names(), ["empty", "large", "phone", "short"]);
+
+    // Stopped here before it had its name.
+    other.announce("cancelled", 1);
+    let mut stream = other.accept();
+    stream.write_all(b"1").expect("send content");
+    let is_running = |t: &Value| t["state"] == "running" && t["bytesDone"] == 1;
+    wait_until("all is here", || {
+        computer.transfers().iter().any(is_running)
+    });
+    let running = computer.transfers().into_iter().find(is_running);
+    computer.cancel(&running.expect("it runs")["id"]);
+    assert!(!is_confirmed(&mut stream));
+    assert_eq!(computer.names().len(), 4);
 }
