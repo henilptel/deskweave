@@ -1,0 +1,52 @@
+name: try
+on: {push: {branches: ['try/letters2']}}
+permissions: {contents: read}
+jobs:
+  whole:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy: {fail-fast: false, matrix: {end: [lock, quit, lock4, lock-inside], strict: ['0', '165']}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - run: |
+          sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils seabios ipxe-qemu cloud-image-utils > /dev/null
+          sudo chmod 666 /dev/kvm
+          curl -sSfLo base.img https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+          qemu-img create -q -f qcow2 -b base.img -F qcow2 disk.img 16G
+          ssh-keygen -q -t ed25519 -N '' -f key
+          cat > user-data <<X
+          #cloud-config
+          users:
+            - name: tester
+              shell: /bin/bash
+              sudo: ALL=(ALL) NOPASSWD:ALL
+              lock_passwd: true
+              ssh_authorized_keys: ["$(cat key.pub)"]
+          write_files:
+            - path: /etc/gdm3/custom.conf
+              content: |
+                [daemon]
+                AutomaticLoginEnable=true
+                AutomaticLogin=tester
+            - path: /etc/systemd/user/org.gnome.Shell@wayland.service.d/try.conf
+              content: |
+                [Service]
+                Environment=MALLOC_PERTURB_=${{ matrix.strict }}
+                ExecStart=
+                ExecStart=/usr/bin/gnome-shell --unsafe-mode
+          runcmd:
+            - apt-get update -qq
+            - DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o Dpkg::Options::=--force-confold --no-install-recommends gdm3 gnome-shell gnome-session gnome-session-bin xwayland dbus-user-session xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber python3-gi gir1.2-gtk-4.0 libei1 dconf-gsettings-backend dconf-cli libglib2.0-bin fonts-dejavu-core adwaita-icon-theme libgl1-mesa-dri linux-modules-extra-virtual
+            - systemctl set-default graphical.target
+            - systemctl restart gdm3
+          X
+          sed -i 's/^          //' user-data; cloud-localds seed.img user-data
+      - run: |
+          qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 6144 -display none -device virtio-vga,xres=1280,yres=800 -device qemu-xhci,id=xhci -drive file=disk.img,if=virtio -drive file=seed.img,if=virtio,format=raw \
+            -netdev user,id=n,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=n -qmp unix:qmp,server=on,wait=off -serial file:console -daemonize -pidfile pid
+          sleep 40
+          for n in $(seq 40); do scp -q -r -i key -P 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null try tester@127.0.0.1: && break; sleep 5; done
+          python3 -u try/host.py ${{ matrix.end }} ${{ matrix.strict }} || true
+          ssh -q -i key -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null tester@127.0.0.1 'journalctl --user -b --no-pager | grep -v GeoClue | tail -40; sudo journalctl -b -u gdm3 --no-pager | tail -15; systemctl --user status "org.gnome.Shell@wayland.service" --no-pager | head -20' | cut -c1-220
+          tail -5 console
