@@ -351,7 +351,8 @@ impl Files {
                 Ok(next) => next,
                 Err(_) => {
                     self.now_at(id, following.unwrap_or_default());
-                    opening.await
+                    let before = async { self.named(id, self.is_answered(id, unsaved).await) };
+                    tokio::try_join!(before, async { Ok(opening.await) })?.1
                 }
             };
         }

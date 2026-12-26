@@ -949,9 +949,9 @@ mod tests {
         let mut outgoing = incoming.clone();
         if cfg!(feature = "files") {
             let share = "kdeconnect.share.request";
-            let folder = "deskweave.files.folder";
-            outgoing.extend([share, folder]);
-            incoming.extend([share, "kdeconnect.share.request.update", folder]);
+            let own = ["deskweave.files.folder", "deskweave.files.saved"];
+            outgoing.extend([&[share][..], &own].concat());
+            incoming.extend([&[share, "kdeconnect.share.request.update"][..], &own].concat());
         }
         let drive = [
             "deskweave.kvm.enter",

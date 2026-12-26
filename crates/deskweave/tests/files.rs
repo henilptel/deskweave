@@ -608,7 +608,7 @@ fn many_small_files_arrive_and_the_list_stays_short() {
 #[test]
 fn only_complete_files_are_kept() {
     let computer = Computer::start(&[SHORT_LIMIT]);
-    let phone = computer.device(0);
+    let phone = computer.phone(0);
     let content = some_bytes(5000);
 
     phone.announce("short", 5001);
@@ -1506,7 +1506,7 @@ fn empty_files_without_end_stop_at_the_limit() {
 #[test]
 fn a_batch_is_sent_one_file_at_a_time() {
     let mut computer = Computer::sending(&[]);
-    let phone = computer.device(0);
+    let phone = computer.phone(0);
     // From the folder that the command runs in, which is not that of the daemon.
     let first = fs::read("Cargo.toml").expect("read");
     let last = some_bytes(700_000);
@@ -2582,7 +2582,7 @@ fn two_computers_send_to_each_other() {
 #[test]
 fn a_link_that_is_replaced_between_two_empty_files_ends_the_transfer() {
     let computer = Computer::sending(&[("DESKWEAVE_DISK_DELAY_MS", "1500")]);
-    let mut phone = computer.device(0);
+    let mut phone = computer.phone(0);
     let paths = ["e", "f", "g"].map(|name| computer.file(name, b""));
     let transfer = computer.send(&phone.peer.id, &paths);
     phone.share_number(0);
@@ -3925,7 +3925,7 @@ fn a_sent_file_counts_when_the_other_side_has_saved_it() {
     let mut open: Vec<Incoming> = Vec::new();
     for n in 0..2 {
         let mut stream = other.fetch(&other.share_number(n));
-        stream.0.read_to_end(&mut Vec::new()).expect("the end");
+        stream.read(1); // the end of the second one waits for the first answer
         open.push(stream);
     }
     thread::sleep(Duration::from_millis(500));
@@ -4057,8 +4057,8 @@ fn only_who_waits_for_it_hears_that_a_file_is_saved() {
     assert!(!is_confirmed(&mut stream), "as before");
     phone.announce("short", 1);
     phone.accept().write_all(b"1").expect("send content");
-    wait_until("both of the phone", || computer.names().len() == 4);
-    assert_eq!(computer.names(), ["empty", "large", "phone", "short"]);
+    let all = ["empty", "large", "phone", "short"];
+    wait_until("both of the phone", || computer.names() == all);
 
     // Stopped here before it had its name.
     other.announce("cancelled", 1);
@@ -4071,5 +4071,5 @@ fn only_who_waits_for_it_hears_that_a_file_is_saved() {
     let running = computer.transfers().into_iter().find(is_running);
     computer.cancel(&running.expect("it runs")["id"]);
     assert!(!is_confirmed(&mut stream));
-    assert_eq!(computer.names().len(), 4);
+    wait_until("nothing is left of it", || computer.names() == all);
 }
