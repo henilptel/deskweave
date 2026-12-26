@@ -1,0 +1,35 @@
+name: try
+on: {push: {branches: ['try/letters5']}}
+permissions: {contents: read}
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - run: rustup show active-toolchain || rustup show active-toolchain
+      - run: |
+          rustup component add clippy rustfmt; cargo fmt --check -p deskweave && echo RES fmt ok
+          cargo clippy -p deskweave --all-targets --locked -- -D warnings 2>&1 | tail -30 | sed 's/^/RES clippy /'
+          t() { cargo test -p deskweave --locked --lib kvm:: 2>&1 | grep -E '^test result|FAILED|^error|panicked' | sed "s/^/RES $1: /"; }
+          t good
+          K=crates/deskweave/src/kvm; cp -r $K /tmp/k
+          p() { sed -i "$3" $K/$2; if cmp -s $K/$2 /tmp/k/$2; then echo "RES $1: NOT PLANTED"; else t "$1"; fi; cp /tmp/k/$2 $K/$2; }
+          p "held counts as a tap" keys.rs 's/true => RightAlt::Before,/true => RightAlt::Waiting,/'
+          p "held is not told" keys.rs 's/RightAlt::Waiting | RightAlt::Before)/RightAlt::Waiting)/'
+          p "tap before a key is lost" keys.rs 's/let mut send = self.take_tap();/self.last_tap = None; let mut send: Vec<(u16, bool)> = Vec::new();/'
+          p "tap goes at once" keys.rs 's/(late, None)/(TAP.into(), None)/'
+          p "too early" keys.rs 's/DOUBLE_TAP + Duration::from_millis(1)/DOUBLE_TAP/'
+          p "never by itself" drive.rs 's/self.keys.late_tap(now)/Vec::<(u16, bool)>::new()/'
+          p "nobody wakes" drive.rs 's/            self.keys.tap_due(),//'
+          p "tap is only pressed" keys.rs 's/const TAP: \[(u16, bool); 2\] = \[(KEY_RIGHT_ALT, true), (KEY_RIGHT_ALT, false)\]/const TAP: [(u16, bool); 1] = [(KEY_RIGHT_ALT, true)]/'
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - run: rustup show active-toolchain || rustup show active-toolchain
+      - run: |
+          cargo test -p deskweave --locked --no-default-features --features mdns,notifications,icon,files,clipboard,kvm --lib kvm:: 2>&1 | Select-String '^test result|FAILED|^error|panicked' | ForEach-Object { "RES windows $_" }
