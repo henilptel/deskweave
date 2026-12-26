@@ -663,7 +663,7 @@ class Control(ByPortal):
         self.bus.signal_subscribe(None, "org.freedesktop.portal.Session", "Closed", None, None, 0, lambda *a: self.ended.append(1))
         ByPortal.count += 1
         self.session = self.ask("CreateSession", "(a{sv})", {"session_handle_token": v("s", f"s{ByPortal.count}")})["session_handle"]
-        self.ask("SelectDevices", "(oa{sv})", self.session, {"types": v("u", 3)})
+        self.ask("SelectDevices", "(oa{sv})", self.session, {"types": v("u", 3), "persist_mode": v("u", 2)})
         known = {w[0] for w in windows()}
 
         def yes():
@@ -671,6 +671,7 @@ class Control(ByPortal):
             wait("question", asks, 20)
             time.sleep(1)
             title, x, y, w, _h = asks()
+            log("question", asks())
             for place in (x + w - 80, y + 157), (x + w - 40, y + 24):
                 hand.to(*place)
                 hand.click()

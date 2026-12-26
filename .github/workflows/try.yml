@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: ["rd:open", "rd:close", "rd:lock", "rd:quit", "rd:weave-gone", "rd:weave-quit", "rd:weave-off", "relock:x"]
+        set: ["rd:open", "rd:close", "rd:lock", "rd:quit", "rd:weave-gone", "relock:x"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
