@@ -1,0 +1,521 @@
+# Weave architecture
+
+These decisions apply to every task. Only the architect changes this file. A plan may narrow a
+rule for its task; it never silently breaks one.
+
+## 1. Goal and priorities
+
+One app that does what TwinDesk does for computers and Android phones (see
+`twindesk-reference.md`), as light as possible. When two goals conflict, this order wins:
+
+1. **Security.** Nothing reaches a device that is not paired. No shortcuts in crypto.
+2. **Lightness.** Small idle memory, zero idle CPU, small binaries. Measured in CI (section 9).
+3. **Feature parity with TwinDesk** on the supported platforms.
+4. Code size and simplicity.
+
+## 2. Platforms
+
+| Tier | Platform | Notes |
+|---|---|---|
+| 1 | Linux x86-64: X11, and Wayland on GNOME 46 and 48+, KDE Plasma 6.1+, wlroots (sway, Hyprland) | Main development platform |
+| 1 | macOS 13+ on Intel (`x86_64-apple-darwin`) | macOS 26 is the last Intel release. Rust has this target at Tier 2 since 1.90, so our CI is the safety net. |
+| 1 | Android 10+ and LineageOS 18.1+ phones | Through the stock **KDE Connect** app (F-Droid build, no Google services) and ADB. We write no phone app. |
+| 1 | Windows 11 (`x86_64-pc-windows-msvc`) | Windows on ARM runs the same programs; the tests run there after a merge. Windows 10 should work, but nothing tests it (plan 19). |
+| 1 | macOS 13+ on Apple silicon (`aarch64-apple-darwin`) | In the same disk image as Intel. Only a release builds that half, and starts it on such a Mac; the tests run there after a merge. |
+| 1 | Windows 11 (`x86_64-pc-windows-msvc`). Windows 10 should work, but nothing tests it | Built and tested in every pull request that touches programs. What is still missing stands in plan 19. |
+| 2 (later) | Linux arm64 | Should mostly just build |
+| 2 (later) | Browser page for iPhone and others | Late milestone |
+| Not planned | Native iOS app | |
+
+Minimum toolchain: Rust 1.100.1, pinned in `rust-toolchain.toml`.
+
+## 3. Processes
+
+| Binary | Crate | Runs | Holds |
+|---|---|---|---|
+| `deskweaved` | `crates/deskweave` | Always, started at login | Network, pairing, input, clipboard, files, notifications, phone link, tray icon |
+| `deskweave` | `crates/deskweave` | When run | Command-line control. Talks to the daemon over the control socket. |
+| `deskweave-ui` | `crates/deskweave-ui` | Only while the window is open | Slint UI, always built by itself (`-p deskweave-ui`). Exits when the window closes. Talks to the daemon over the control socket. |
+| `deskweave-icon` | `crates/deskweave` | Only on a Mac, while the icon is on (plan 18b) | The W in the menu bar and its menu. Started by the daemon. |
+| `deskweave-media` | `crates/deskweave-media` (later) | Only during a screen, audio or phone-view session | Capture, codecs, WebRTC, rendering. One process per session. |
+
+Rules:
+- Heavy libraries (Slint, wgpu, codecs, WebRTC) are **never linked into `deskweaved`**. That is
+  why the UI and media are separate crates and binaries.
+- The UI and media processes talk to the daemon over the control socket (section 6). They hold
+  no keys. The daemon gives a media process only the session keys it needs.
+- A program that people start uses the control socket. One that the daemon starts for one job gets a
+  private line as its input and output, with one line of JSON for each message, and ends with it.
+- On a Mac, what the daemon starts counts as Weave: the icon has the permission of the daemon to move the
+  pointer and to type. So the daemon starts only programs of its own app and of macOS, by their whole path,
+  and no variable names another one, except in a build for tests. The app opened from the menu of the icon is
+  started by macOS and answers for itself, as after a double click.
+- `deskweave` and `deskweaved` live in one package so that integration tests can start both
+  (`CARGO_BIN_EXE_*`).
+
+## 4. Network protocol
+
+### 4.1 One protocol: KDE Connect v8
+
+All devices, computers and phones alike, speak KDE Connect protocol version 8
+([spec](https://invent.kde.org/network/kdeconnect-meta/-/blob/master/protocol.md)):
+
+- **Discovery:** UDP broadcast of `kdeconnect.identity` on port 1716, plus mDNS
+  `_kdeconnect._udp`. Listen on TCP 1716. If 1716 is busy (for example GSConnect runs on the
+  same machine), use the first free port in 1716–1764 and announce it in `tcpPort`.
+- **Connection:** TCP, identity with `targetDeviceId`, then TLS with the roles swapped as the
+  spec says, then identity again inside TLS. Newline-terminated JSON packets.
+- **Pairing:** `kdeconnect.pair` with `timestamp`, rejected if more than 30 minutes off. Show
+  the spec's 8-character verification code on both sides.
+- **Payloads** (files and large data): the spec's payload transfer on a separate TLS connection,
+  ports 1739–1764.
+
+Phones use the standard `kdeconnect.*` packets. Computer-to-computer features use our own
+packet types named `deskweave.<feature>.<action>`, listed in `incomingCapabilities` and
+`outgoingCapabilities`. Other KDE Connect clients ignore them. Our packet types are specified
+in the plan that introduces them and collected in `docs/protocol.md`.
+
+### 4.2 Our own TLS layer, not `kdeconnect-proto`'s
+
+The crate `kdeconnect-proto` 0.2.1 (MIT) has usable packet definitions, but its certificate
+verifier accepts every TLS handshake signature without checking it
+(`verify_tls12_signature`/`verify_tls13_signature` return valid unconditionally). Certificates
+are public, so anyone who has seen a paired device's certificate could impersonate it.
+Therefore:
+
+- We implement the KDE Connect transport ourselves with `rustls` 0.23 and the **`ring`** crypto
+  provider (no `aws-lc-rs`, no C build tools).
+- Our certificate verifiers check the handshake signature with the provider's real algorithms
+  (`rustls::crypto::verify_tls12_signature` / `verify_tls13_signature`), then pin the peer
+  certificate.
+- We may copy packet structs from `kdeconnect-proto` with an MIT notice. We do not depend on it.
+- A regression test must show that presenting a paired device's certificate without its
+  private key fails.
+
+### 4.3 Identity and keys
+
+- Device ID: 32 lowercase hex characters from a random UUID, also the certificate's Common
+  Name, as the spec requires.
+- Own key: **ECDSA P-384** through `ring`, the same as KDE Connect's own desktop app
+  (`core/sslhelper.cpp`: `NID_secp384r1`). `identity.rs` builds the certificate: subject `CN=<deviceId>, O=KDE,
+  OU=KDE Connect`, valid from one year before creation to ten years after, random 160-bit
+  serial. Peers may present RSA or ECDSA certificates; accept both.
+- Trust store: one file per paired device holding its full certificate DER. Pinning compares
+  the SHA-256 of the full certificate.
+
+### 4.4 Abuse limits
+
+From TwinDesk `SECURITY.md` and KDE Connect `core/backends/lan/lanlinkprovider.cpp`:
+
+- At most 5 failed pairing attempts (rejected or timed out) per remote address per 10 minutes.
+  The 6th request is ignored until the window passes (TwinDesk `shared/pairfail.js`).
+- At most one new connection per remote address, and one per device ID, every 500 ms
+  (KDE Connect's rate limit). The limiter tracks at most 1024 keys. If a second address uses the
+  same device ID in this time, it waits for 500 ms, and gets a connection only if the first one has
+  not got a link: everybody can use the ID of another device. An announcement counts for the
+  address that sent it, also if an mDNS answer names another one. A call of ours that fails is
+  followed by one more within the same limits, after 1.1 s, or 2.2 s if our ID is the lower
+  one.
+- Announcements cause at most 4 calls of ours at the same time for each sender, and 32 in total. A
+  call counts until its TLS handshake ends, and for at least 500 ms. We call an address in an mDNS
+  answer only if it is that of the sender or a private one.
+- At most 42 unpaired links in total (KDE Connect's limit). An unpaired link may stay open so
+  a phone can ask to pair later; this is why TwinDesk's 70 s rule is not used.
+- The plain-text identity must arrive within 1 s of the TCP connection, and the encrypted
+  identity within 1 s of the TLS handshake. Each is at most 8192 bytes.
+- From an unpaired device, only `kdeconnect.identity` and `kdeconnect.pair` are processed.
+  Everything else is dropped and logged at `debug`; the first such packet of a link is answered with
+  `pair: false`. No more than 8192 bytes of a line are kept before pairing. A longer one is dropped as it comes, up to its end, with
+  the same answer, and after each piece the other links get a turn.
+- A packet has at most 4096 values (`MAX_VALUES`): in memory a small one takes up to 100 times its room in the text. A text counts as
+  one value, however long it is. An honest packet has at most about 2300.
+- All else than input goes to tasks that are done with it at once, without waiting for anything. After 4 KiB of it, or eight short
+  packets, the link gives them a turn (`AT_ONCE`), so that several devices cannot send faster than one task works. Nothing is dropped,
+  and no link waits for another. A ping of the pointer counts there, too: it can say that files were let go.
+- A packet that offers a picture or an icon can wait until that is fetched. Of it only the size and the port are kept.
+- These limits are for one device or one link, and there is none for all together. So what can be held grows with the number of paired
+  devices. The most for each: about 7 MB for the 64 KiB of input below, 1 MiB of a line that has not ended, a copied picture up to the
+  size that is set (10 MB at first), 4 MiB that wait to be written, and four icons of 256 KB. A device that is not paired can hold 8 KiB of a
+  line, and its certificate: with certificates of 60 KB, the 42 that there can be (`MAX_UNPAIRED_LINKS`) took 13 MB when measured, more than
+  the certificates alone. Calls that come in and are not done with their TLS handshake
+  have no common limit either, only the time they may take.
+- For each link at most 4 MiB wait to be written, four of the largest packets there can be. If more waits, or for
+  60 s there was no room for more, the link is lost (`MAX_WAITING`, `WRITE_WAIT`).
+- For each link at most 64 KiB of packets for the mouse and the keyboard wait until they are done, counted as they came (`MAX_UNDONE`).
+  Then this link is not read until there is room, and TCP lets the other side wait. This drops nothing, the other links go on, and what
+  we send on this one goes out. A single packet that is longer than that is dropped: an honest one has at most about 44 KB.
+  Steps of the mouse over UDP (4.5) have neither this limit nor an age: what the system kept of them is done, however late.
+- At most four copied pictures are offered at a time. A fifth device waits for a place, unless something newer is copied.
+- From a paired device, at most 30 new colours in 60 s count (`deskweave.colour`), also over several links. Each is a write to the disk.
+
+### 4.5 Fast input lane (computer to computer)
+
+Pointer motion does not go through TLS. It uses a UDP lane modelled on TwinDesk's tdv2
+(`native/tdfast/src/wire.rs`, `docs/protocol.md`):
+
+- AES-256-GCM, a 64-bit sequence number in the nonce, a 64-packet replay window, at most 1200
+  bytes per datagram.
+- **The keys come from the TLS session** through the exporter
+  (`export_keying_material`, label `EXPORTER-deskweave-input-lane-v1`), one key per direction.
+  No key is ever sent in a packet.
+- The milestone that adds the lane gives the exact wire format and its own test vectors.
+
+## 5. Runtime and code rules
+
+- **Threads:** one OS thread on Linux, always (the budget checks it). Exceptions:
+  1. macOS gets exactly one more while mouse and keyboard sharing is on: its input tap must answer
+     every system input event promptly, so it runs on its own CFRunLoop thread (plan 04c),
+     sleeping at 0 CPU. At home the tap only looks, at motion without a button. While a neighbour may get
+     dragged files, it also sees the left button and motion with it, and never a key; at a press it reads
+     how often the pasteboard of drags has changed, not what is on it (plan 07c).
+  2. None any more: on Linux no way of watching the edges needs a thread (plan 04g, step 2).
+  3. While the files feature uses the disk, and for one second after, that work runs in tokio's
+     blocking pool: at most one job at a time per transfer, two when sending.
+     Besides transfers of files and folders that is the clean-up when it is turned on, the check of a
+     chosen folder or of files to send, the entries for the Linux file managers, `deskweave files`, and the name of the receive folder for
+     the pop-up about dragged files (one such question at a time). A slow disk
+     must not freeze the pointer (plan 07).
+  4. macOS, while a drag pushes at an edge that files may cross: one job in the same pool asks what
+     is dragged and ends the drag, for 1.3 s at most, unless macOS itself does not answer. Then no other
+     one is asked. Whether the files may be sent is asked as in 3 (plan 07c).
+  5. Windows, from plan 19 on: `windows` (a hidden window for the icon and the end of the session), `clipboard` (a window that only
+     gets messages: it hears of changes, reads, writes and makes pictures, while a paired device may use the clipboard) and `input` (it hears the mouse
+     here while this computer is driven or a neighbour is open; the keyboard, too, while it is driven; and it has the hooks while the pointer is away). All sleep, and the daemon never waits for one without a limit; why they are three stands in plan 19, part 4.
+  Nothing else may add a thread.
+- **Async:** `tokio` with the `current_thread` runtime only. Enable only the tokio features a
+  plan lists. Do no blocking work on the runtime thread. The blocking
+  pool is only for exceptions 3 and 4.
+- **No polling** where an event source exists. No timer ticks faster than once per second
+  unless a plan says so. The planned exceptions: macOS has no clipboard-change event, so a
+  500 ms pasteboard check runs while clipboard sync is on and a clipboard peer is connected
+  (plan 03), as KDE Connect does; while another computer drives this Mac it runs every 100 ms, and
+  once soon after that ends (plan 04c). And after a change, a program that uses `watch` hears of the next
+  one 250 ms later at the earliest (plan 06a); without a change or a watcher this timer does not run.
+- **Idle links are quiet.** No application-level pings. TCP keepalive detects dead peers with
+  KDE Connect's settings: first probe after 30 s idle, then every 10 s, drop after 3 failed
+  probes, plus `TCP_USER_TIMEOUT` 60 s on Linux. This follows TwinDesk's quiet links
+  (`shared/quiet.js`).
+  Only when the computer that we drive is silent, one timer asks our own system 3 s later whether anything was
+  acknowledged since (`LinkMsg::Check`; Linux and macOS). If not, the link ends. The other system acknowledges also for a
+  program that hangs.
+  A link whose own address this computer does not have any more (Wi-Fi off, or a cable pulled, also when the Wi-Fi is in
+  the same network) counts as not connected at once. It ends if the address is still missing about 12 s after the change: when the
+  network was quiet for 2 s, we look, and once more 10 s later.
+  A link always hears the device and its own end, also while the device takes nothing of what we write (`carry` in
+  `link.rs`). What was said before the end gets one more second. The time limit for writing is as long as Linux waits by itself, so that
+  a phone that sleeps for a while keeps its link; it runs only while something waits. A packet
+  that was begun is finished, or the link ends with it. Steps of the mouse that wait next to each other become one.
+  When we did not end the link of a paired device ourselves, we call this one device after about 2, 14, 62 and 74 s, until it
+  is back (`LOST_CALLS`). The other side can believe in the dead link for a minute, and does not listen before.
+  Outside of our present networks nobody is called: a stranger can have the address there.
+- **Lazy features.** Every feature except mDNS, the icon and its pop-ups about who goes and is back (`arrivals`, plan 18c) is off on a new
+  install (without mDNS, computers do not find each other on networks that filter broadcasts; without the icon, a closed
+  window would leave nothing to see). A feature runs only if at least one
+  paired device may use it (plan 05c). One that is off starts no task, opens no socket and loads nothing heavy. This follows TwinDesk's
+  `shared/test/lazy-features.js` rule.
+- **Features, in three layers (plans 05 and 05c).** Every feature is listed once in
+  `features.rs`. It can be:
+  - left out of the build with its Cargo feature (saves size and code memory; official builds
+    include all);
+  - allowed by the user for each paired device, nothing at first (what no device may use costs no
+    CPU and no allocated memory). Only `mdns`, `icon` and `arrivals` belong to no device (`global` in their
+    row) and have a switch;
+  - locked off by an administrator in a root-owned policy file. A policy can only turn
+    features off.
+
+  `Features::allows(device, feature)` is the only function that decides, for each packet both ways,
+  each payload, the UDP lane, the lists of a link and what runs at all (`Features::config`). The
+  choice is in the trust file of the device, and `set_allowed` in `app.rs` is the only place that
+  changes it. A change closes the link of the device, so all that belongs to a link ends in the way
+  it always does. Starting at login is a command and no feature: it only writes or deletes one file,
+  and a policy does not lock it. For users: [features.md](features.md).
+
+  A pause (`set_paused`, plan 06a) wins over every choice and forgets none: `allows` says no to
+  everything, and each link starts again with only ping and the colour. It lasts over a restart. Only the icon
+  stays, because its menu is the way back.
+
+  The core cannot be switched off: identity, discovery broadcast, links, pairing and the
+  control socket. Payload transfer is built when a feature that uses it is built.
+  Received files go to Downloads or the folder that the user chose, and nowhere else. Everything in a folder that is
+  sent or received is reached through open folders and never through a link: `files/dir.rs`, and `files/windows_dir.rs` on Windows.
+- **Direction of the imports.** `daemon.rs` starts and stops everything. `control/` answers the
+  commands of the control socket. `app.rs` holds the state that both use, and changes it. These three
+  import the feature modules. A feature module (`clipboard`, `files`, `kvm`, `mdns`, `notify`,
+  `icon`) never imports `daemon`, `app` or `control`. What both sides need is in a small file of its
+  own, like `memory.rs`. `dropped.rs` only makes the text of a pop-up for `daemon.rs`, out of what `files` and
+  `kvm` know.
+- **Command-line parsing** by hand over `std::env::args`. No `clap`.
+- **Logging:** `log` plus `env_logger` (no default features), filter from the environment
+  variable `DESKWEAVE_LOG`, default `info`, to stderr.
+  Control characters in a message are written as `\n` or `\u{1b}`: some text is from other devices.
+  A message is cut after 2000 characters.
+  Messages of the input crates that can hold typed keys are always left out. `WAYLAND_DEBUG=1` and `REIS_DEBUG=1` are
+  switches of the libraries themselves, and they do show typed keys: never set them for `deskweaved`.
+- On Windows the daemon has no console. If nobody reads what it says, it writes that to `deskweaved.log` in its data
+  folder, which only the user can open: at most 4 MB, new at each start. The one before is kept as `deskweaved.old.log`,
+  so that the reason of a crash can still be read.
+- **Serialisation:** `serde` and `serde_json` only. Config files are JSON.
+- **Errors**, in new code: `Refusal` or `Reason` for what a person will read, a plain enum where the code decides by it, `String` only
+  for what goes to the log. No `anyhow` or `thiserror`.
+- Any new dependency must appear in the plan of the task that adds it, with its exact version
+  and features.
+
+## 6. Local control: the control socket
+
+- A Unix socket: `ctl.sock` in the runtime folder (section 7). The folder is `0700` and the
+  socket `0600`, so only the same user can connect.
+- On Windows a named pipe with the user's ID in its name, which only that user can open. The command and the window
+  first check that it belongs to the same user.
+- Newline-delimited JSON. Each request has an `id` and a `cmd`. Each response echoes the `id`.
+- One running daemon per user: a new daemon that can connect to an existing socket exits.
+- All commands stand in the table below. The plans say why each one is as it is. This is also where TwinDesk's Local API
+  ends up.
+- `{"id": 1, "cmd": "watch"}` turns a connection into one that only tells of changes: lines such as
+  `{"changed": ["devices", "files"]}`, never a name, a path or a text. The watcher then asks for
+  what it wants with a connection of its own. At most four programs can watch, one of them as the
+  window (`"window": true`). A module calls `mark` in `changes.rs` where its state changes; whatever
+  ends only by time needs its own one-shot mark.
+- An error, and a problem in a status, can have a `why` beside its text: one word of the list in
+  `docs/plan/06-window.md`, for programs that have words of their own. An unknown word, topic or
+  field is ignored.
+- `clipboard` with `"show": true` gives the text that was copied last, if a device sent it and
+  nothing was copied since. A text or link that somebody shared is in `files` and `files-text`. No
+  other answer, no log and no watcher's line has copied text.
+- `clipboard-picture` does the same for a picture. Its answer has `last`, as in `clipboard`, and `bytes`: so many bytes
+  of PNG follow the line, or 0 if there is nothing to show. The daemon unpacks nothing and keeps no copy: it reads the
+  clipboard once more if another program has the picture by then. The window asks only while the page of that device is
+  open, for one at a time, and once more if the room for it changes. It makes the picture small row by row as it comes
+  in, and refuses more than 40 million pixels. An older daemon does not know the command; then the window says
+  "Picture".
+
+**All commands.** `control/mod.rs` hands them out. In brackets is what may be left out. A command whose feature is not built
+in says so. Where something is changed but could not be saved, the answer has a `warning`, too. Only the answer of
+`status` is a struct so far (`Status` in `deskweave-core/src/ipc.rs`); for the others the code that is named counts.
+
+| Command | What it takes | What it does, and answers with |
+|---|---|---|
+| `status` | | this computer, its addresses, and what runs |
+| `shutdown` | | ends the daemon: `stopping` |
+| `watch` | [`window`] | tells of changes, see above |
+| `devices` | | `devices`, all that are paired or connected (`device_json` in `devices.rs`), and `paused` |
+| `connect` | `address`, with the port | calls it: `connected`, `id` |
+| `refresh` | | looks for devices: `announced`, to how many addresses |
+| `pair` | `id`, [`confirm`], [`code`] | asks the device to pair: `pair_state`, `verification` |
+| `accept`, `reject`, `unpair` | `id`, [`code`] | `pair_state`. With the `code` that the user saw, a yes cannot count for another request that came meanwhile |
+| `ping` | `id`, [`code`] | `sent` |
+| `device` | `id`, [`label`], [`colour`] | how the user calls it, and its colour here: the device |
+| `allow`, `deny` | `id`, `features`: a list of words | what this device may use: the device, and `notThere`, what it does not allow itself yet |
+| `features` | | all features, and which device may use them (`list` in `features.rs`) |
+| `feature` | `id`, `on` | turns a global feature on or off, or takes another one from every device: as `features` |
+| `pause` | `on` | `paused` |
+| `settings` | nothing or one of `name`, `colour`, `look`, `folder`, `icon`, `startAtLogin` | all settings (`control/settings.rs`) |
+| `clipboard` | [`sendConcealed`], [`show`] | the state of the clipboard, and with `show` its `text` |
+| `clipboard-picture` | | `last`, `bytes`, and then the picture, see above |
+| `kvm` | nothing or one of `place` (`device`, `edge`), `unplace`, `places`, `swapControl` | who drives whom, and where the computers stand (`control/kvm.rs`) |
+| `files` | [`cancel`: a number], [`folder`] | the transfers (`status` in `files/mod.rs`) |
+| `files-text` | | `text`, that a device shared last |
+| `send` | `id`, [`paths`], [`urls`] | `transfer`, its number |
+| `notifications` | nothing or one of `peek`, `dismiss`, `action`, `reply` | the list (`status` in `notify/mod.rs`) |
+
+## 7. Files and folders
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| Config | `$XDG_CONFIG_HOME/deskweave`, else `~/.config/deskweave` | `~/Library/Application Support/deskweave` | `%LOCALAPPDATA%\deskweave` |
+| Data (keys, trust) | `$XDG_DATA_HOME/deskweave`, else `~/.local/share/deskweave` | `~/Library/Application Support/deskweave` | `%LOCALAPPDATA%\deskweave` |
+| Runtime (socket) | `$XDG_RUNTIME_DIR/deskweave` (must be set) | `$TMPDIR/deskweave` | the pipe `\\.\pipe\deskweave-<SID of the user>` |
+
+`DESKWEAVE_CONFIG_DIR`, `DESKWEAVE_DATA_DIR` and `DESKWEAVE_RUNTIME_DIR` override each folder.
+Tests always set all three. Paths are worked out by hand in `deskweave-core::paths`; no `dirs`
+crate.
+
+## 8. Chosen libraries by area
+
+The milestone that first needs a library pins its exact version. These are the decisions.
+
+| Area | Choice | Notes |
+|---|---|---|
+| TLS | `rustls` 0.23 + `ring`, `tokio-rustls`, `x509-cert` | Section 4.2 |
+| mDNS | decided in plan 02b | `mdns-sd` runs its own thread, which breaks the one-thread daemon. UDP broadcast covers discovery until then. |
+| X.509 parsing | `rustls`, `x509-cert` | Public key from what rustls checks the signature with, subject CN with `x509-cert`; for pinning and the verification code |
+| Input capture and emulation | `input-capture` from Lan Mouse (GPL-3.0-or-later) on sway, Hyprland, KDE 5.27 and the like; our own on GNOME and KDE Plasma 6; our own emulation everywhere: on Wayland `zbus` and `reis` for GNOME and KDE, `wayland-client` with a virtual pointer and keyboard for sway and the like (plans 04e, 04f, 04g); `x11rb` on X11; `core-graphics` on macOS; `SendInput`, raw input and hooks on Windows, through `windows-sys` (plan 19) | X11 capture is missing upstream, so it is our own, with XFixes barriers and XInput 2 (plan 04b). |
+| Clipboard | Own backends on the daemon thread: `x11rb` (XFixes), `wayland-client` with ext/wlr data-control, `objc2-app-kit` on macOS. On Windows the calls of the system on a second thread, and `png` for bitmaps (plan 19) | `arboard` and `wl-clipboard-rs` start threads. GNOME's Mutter has no data-control, so GNOME uses the X11 backend through XWayland (plan 03). |
+| Notifications | `zbus`, straight to `org.freedesktop.Notifications` (Linux); none on macOS yet, although the app that they waited for is there since 0.1.0 | The version that `input-capture` links already. `notify-rust` needs another one, so two D-Bus stacks, and pretends to be another app on macOS (plan 08). |
+| Tray | our own `org.kde.StatusNotifierItem` and `com.canonical.dbusmenu` over `zbus` on Linux (plan 06d) | Inside `deskweaved`, on its thread. Can be turned off. `tray-icon` and `ksni` would bring a thread and more crates. On Windows `Shell_NotifyIconW`, from a hidden window on a second thread (plan 19). On a Mac `NSStatusItem` in a program of its own, because AppKit alone needs more memory than the daemon (plan 18b). |
+| Settings window | Slint, software renderer | Fallback if Intel macOS breaks: iced with tiny-skia |
+| Screen capture | `ashpd` + `pipewire` (Wayland), `x11rb` (X11), `screencapturekit` (macOS) | |
+| Video | `gpu-video` (MIT folder only), with `openh264` loaded at runtime as fallback | H.264 by default; no FFmpeg |
+| Media transport | `str0m` | Sans-IO WebRTC, plain UDP socket. Open: by itself it encrypts with `aws-lc-rs`, which section 4.2 rules out. Plan 11 decides. |
+| Rendering | `winit` + `wgpu` | |
+| Audio | `cpal` + `opus` | |
+| Phone screen and apps | `adb_client` + bundled, pinned `scrcpy-server`; bundled `adb` only for wireless-debugging pairing | |
+
+## 9. Budgets (checked in CI)
+
+`scripts/budget.sh` measures every build on Linux and on Intel macOS and fails CI when a number
+goes over. `scripts/budget.ps1` does it on Windows. The numbers live only in these two scripts. Each plan says whether it changes them. A
+budget is raised only by the architect, in the plan, with the reason.
+
+What it measures: stripped binary size, memory (RSS) after 10 s idle, CPU time used over 30 s
+idle, and on Linux the thread count and the memory the daemon allocated itself (`RssAnon`). That
+last one is the strict limit. Total RSS also counts code pages, which the system shares and can
+drop, and varies from run to run; its limit is a backstop. Memory, CPU time and threads are
+measured idle, with clipboard sync on, and on Linux also with receiving input on, and with a
+neighbour to drive.
+The smallest build (`--no-default-features`) has its own, tighter limits.
+
+The window has a build profile (`--profile window`) and limits of its own
+(`scripts/budget.sh target/window window`): size, memory (PSS) with the
+daemon running, CPU time and wakeups at rest, CPU time while files are sent (with made-up devices), and that closing it ends the program. On macOS only
+the size and the memory (footprint) count.
+
+On Windows the same is measured for the daemon, the command and the window: size, memory (all of it, and what
+only the daemon uses) and CPU time at rest. Windows counts that time in steps of 16 ms. The icon needs libraries of
+Windows for windows and the shell, so with it on (as on a new install) the daemon may use more than with it off: those
+libraries are loaded at the first use (plan 19). While a paired device may use the clipboard, the limits lie between the
+two: its window needs one of these libraries, but not the shell. A picture
+that came from another device and that a program here has pasted as a bitmap stays in the memory of the daemon until somebody
+copies something else, because Windows keeps it there: 33 MB for a 4K screen, 160 MB at most.
+
+Long-term targets the budgets move toward: daemon idle under 10 MB on Linux and 25 MB on macOS;
+settings window under 30 MB; nothing at all for the media process while no session runs.
+
+## 10. Testing
+
+| Kind | Where | Runs in CI |
+|---|---|---|
+| Unit tests | next to the code | Linux, macOS Intel and Windows; Apple Silicon and Windows on ARM after a merge |
+| The window, drawn | `crates/deskweave-ui/tests/drawn.rs`: every situation in light and dark at each width, without a display; the pictures are an artifact of the pull request | Linux, macOS Intel and Windows |
+| The window with a real daemon | `crates/deskweave-ui/src/real.rs` (Linux) and `windows_real.rs`: starting, pairing, settings, and a daemon that ends or hangs | Linux and Windows |
+| Integration tests | `crates/*/tests/`, starting real binaries with separate temp folders and loopback ports | the same systems; on Windows with `scripts/windows-tests.ps1`, for what is built there so far |
+| Protocol fixtures | packets from the KDE Connect spec and TwinDesk vectors, under `tests/fixtures/` | yes |
+| Desktop input and clipboard | Xvfb, and sway with `WLR_BACKENDS=headless`; on Windows being driven and driving on the desktop of the machine (`tests/kvm/windows*.rs`) | Linux and Windows |
+| A real GNOME | `scripts/gnome-desktop-test.sh`: GNOME Shell without a screen; the bare pointer crosses, also while the other computer controls this one; a held window stays at home | Linux (`ubuntu-24.04`, GNOME 46), if `kvm` changes |
+| A real KDE | `scripts/kde-desktop-test.sh`: KWin without a screen, in a container; the height both ways, a no that stays one, a part of KDE that ends, the keys of KDE, and a hand here while the other computer controls this one | Linux (`ubuntu-24.04`, Plasma 6.8 of Fedora 45), in the same job |
+| KDE Connect interop | stock `kdeconnectd` from Ubuntu 26.04 packages (KDE Connect 25.12, protocol 8) under `dbus-run-session` | Linux (`ubuntu-26.04`), from milestone 2 |
+| Linux packages | `scripts/try-package.sh`: install, start, update while it runs and remove, in clean containers. Only installing uses the internet, for the libraries of the system | Ubuntu 22.04 and Fedora; seven systems for a release (`release.yml`) |
+| Disk image for the Mac | `scripts/try-mac-image.sh`: open it, copy the app, its signature and parts, start and end it; from the image no daemon starts | macOS Intel; for a release also macOS 15 and Apple silicon |
+| Installer for Windows | `scripts/try-windows.ps1`: install, update while it runs, remove; a file in use, a service that hangs, a cut-off update, a full disk, started twice; pictures of its pages | Windows; for a release also with a higher version of the same programs |
+| Real hardware (two machines, Wayland prompts, phone) | manual checklist per milestone | later, by the owner |
+
+Tests never use the internet, never need hardware, and never sleep more than 2 s in total
+unless the plan says so.
+
+## 11. Licence
+
+GPL-3.0-only, because parts still derive from TwinDesk (GPL-3.0-only) and we link the Lan Mouse
+libraries. New code is our own (`AGENTS.md`, issue #59). Every source file starts with
+`// SPDX-License-Identifier: GPL-3.0-only`. `deny.toml` keeps every dependency on a licence
+compatible with that. The window's font is under the SIL Open Font License; its source and licence
+stand in `crates/deskweave-ui/ui/font-license.txt`, which must go along with every package. `vendor/`
+holds changed copies of other people's packages, each with its licence and the reason.
+
+## 12. Known limitations
+
+- **A firewall that blocks incoming connections** stops images and files that this computer sends,
+  because the receiver connects to the sender (KDE Connect's protocol). Seen with the firewall of
+  macOS: the TCP connection opens, but `deskweaved` never gets it. By decision there is no way
+  around it; `deskweave clipboard` names the firewall as a possible reason on both computers.
+- **A desktop that hangs while another computer controls it** (tried with a stopped X server, sway, GNOME Shell and KWin; Windows: plan 19):
+
+  | | What was typed meanwhile | What was held |
+  |---|---|---|
+  | GNOME, KDE, sway and the like (plan 04f) | under 5 s: all of it arrives later, in order. After 5 s the pointer goes back to the other computer, and what was typed since the start may be lost | is let go when the desktop goes on |
+  | Windows, a program that listens to the mouse or the keyboard and is slow or hangs | under 5 s: all of it arrives later, in order. What waited 5 s here, from when Weave read it, is lost with all behind it, and the pointer goes back to the other computer | is let go then |
+  | X11 | Weave waits with it, and all of it arrives later | is let go then |
+- **After a lock of GNOME** a computer can be controlled again from the next crossing on (`kvm/again.rs`, plan 04f, step 2). The desktop does not say why it ended the control, so Weave asks it for
+  0.7 s whether the screen is locked. If it is not, somebody stopped it, and it stays off until `be-controlled` is allowed again or Weave starts again; the same where nobody can tell, and if the
+  part of the desktop behind the portal crashes.
+  From 51 on the capture, which finds the edge and drives other computers, follows the same rule, but it begins again as soon as the screen is unlocked (plan 04e, part 3). If the whole portal
+  ended, which nobody stops by hand, it begins again after 1, 2, 4 and 8 s, on KDE too, but only with a saved permission; then it stays off. After a minute without an end, or when a person turns it on or allows it again, it counts anew. Its permission
+  lies in `capture.token` in the data folder, only for the user, and is forgotten when neither `control` nor `be-controlled` is allowed any more; the one to be controlled (`kvm-restore-token`) goes with `be-controlled`. A pause keeps both. On older versions GNOME asks for it again after each lock.
+  Two limits: who stops the control and locks the screen within 0.7 s after that gets it back after the unlock, because both ends look the same. And who comes over the edge in the first moment after
+  a lock (0.3 s at most), before Weave knows of it, gets the pointer back only after 1 s.
+  KDE does not end the control at a lock: what comes then goes to its lock screen, as from a real keyboard.
+- **sway, labwc, Hyprland and the like ask nobody** (`kvm/virtual_input.rs`, plan 04f, step 3): each program of the user may move the pointer and type there, and so may Weave.
+  So the right `be-controlled` is the only gate. A new device does not have it: until somebody gives it on this computer, Weave does not even connect to the desktop for this, and nothing that such
+  a device sends moves or types anything. When it is taken away, all that is held is let go. A desktop without `zwlr_virtual_pointer_manager_v1` and `zwp_virtual_keyboard_manager_v1`, and without a
+  portal for it, cannot be controlled, and the app says that ("Not possible on this desktop").
+  What is typed goes to a lock screen, too, as from a real keyboard. Another keymap is followed, but of several layouts in one keymap the first one is used: these protocols do not tell which one is on. On a Japanese keyboard, where Caps Lock is Shift and that key, it cannot be switched from the other computer. Nor do they tell Num Lock:
+  until it is pressed on the other computer, the keypad sends arrows. If Weave is killed (`SIGKILL`) with a mouse button held, the button can stay pressed.
+  The same if the right is taken away while the desktop stands still for longer than 2 s; what its socket has already still arrives if it goes on sooner. When the desktop ends, the app
+  says so, and it stays off until `be-controlled` is allowed again or Weave starts.
+- **GNOME 46 can crash** when a keyboard layout is added or removed while another computer may control this one. That is an error of GNOME, also with other programs that
+  use its portal; 48, 50 and 51 do not have it (plan 04f). Changing between the layouts that are there is safe.
+- **Driving another computer (plan 04b):**
+  - **How high the pointer goes over** is a number from 0 to 1 along the whole desktop, all screens together (`position` in `crossing.rs`), both ways.
+    With our own capture on GNOME and KDE the portal tells it, and takes the place to come home to. With the library (sway and the like) nobody tells it:
+    the pointer goes over in the middle of the edge, and comes home where it left. Plan 04g ends that.
+    GNOME has a line of its own at the right edge beside its top bar. On about every second start it comes before ours, and there the pointer does not go over.
+  - On Wayland, keys that are held when control returns go to the program in front, because input
+    cannot be held back after the capture ends.
+  - Caps Lock becomes the same at a crossing only where the system tells and takes it: a computer with X11 or a Mac
+    tells it, one with X11, Windows, or sway and the like follows. A driven Mac follows for what is typed from there; its own light stays
+    as it is. GNOME and KDE on Wayland do not.
+  - On Wayland, a driven computer sees its own mouse only at an edge, and its keyboard not at all. Using
+    them does not take control back, as it does on X11; a push against an edge that leads to a computer does
+    (`docs/plan/04b-kvm-capture-linux.md`, "A hand at a driven computer"). The desktop does not say whose
+    motion it is, so a push counts only when nothing was injected for 250 ms. If the other computer never stops, a touch of the
+    edge begins a look: what it sends waits, and what still moves after 250 ms is a hand here, which ends the control. A look
+    without a hand is over after 40 ms, and the next one comes 300 ms after it began at the earliest. Tried on GNOME 46 and 51,
+    on sway and on KDE 6.8.
+  - Who has to stay out after a hand here ended the control, and how long, is decided in one place for all systems (`Sending::refuses`, for each
+    computer on its own). It goes only by how soon the hand has to do it again, and by how short the
+    visit was, as Wayland does not tell whether the hand still moves. A wait is a
+    time that is looked at when the other computer comes, so nothing wakes up for it.
+  - On Wayland without our own capture (all but GNOME and KDE Plasma 6), losing the capture to the
+    compositor (a lock screen, for example) is not reported by `input-capture`. The mouse and keyboard work here again, but Weave notices only at the
+    next touch of the edge. Until then a key that was held can go on repeating on the other one.
+  - On Wayland the desktop does not say that a mouse button is held when the pointer comes to the
+    edge. On GNOME, Weave asks XWayland, but only if that runs already: with a file or a text
+    that is dragged, or with anything held in an X11 program, the pointer does not cross. On GNOME
+    46 to 50 a window that is moved, marking text and a scroll bar stay at home, too: for a moment
+    there is a see-through X11 window along the edge, which only a pointer without a button gets
+    into (`docs/plan/04e-own-capture.md`). An open menu counts as a held button there.
+    Files that are dragged can cross on these versions, once a device may get them: when the push is
+    complete, the same kind of short X11 connection reads their list, and an Escape from here ends the
+    drag (`docs/plan/07c-drag.md`). There is no such connection without a push.
+  - What crosses all the same comes back when the button is let go: anything held while XWayland
+    does not run, and a window, marking or a scroll bar on other versions of GNOME. Home has missed
+    that release, and gets it again through what injects input. **So this needs a device that may
+    control this computer** (`be-controlled`). Without one, what is let go at the edge can hang on
+    the pointer until the next click. If XWayland does not answer within 50 ms, the pointer stays
+    here at this push, and for the next 5 seconds it crosses without asking.
+  - On KDE Plasma 6 a held button is not noticed: the pointer crosses with it. When it is let go, the pointer comes home, and the same repair as on GNOME lets it
+    go there, too. Without the right to inject, what is held hangs at home until the next click, text or a file until Escape. On sway, labwc and KDE 5.27 the desktop keeps the pointer while a button is held, so it does not cross.
+  - On X11 a pointer that reports places instead of motion (a tablet, the mouse of a virtual
+    machine) never crosses.
+  - On X11 the pointer comes home when the screen locks, and the lock screen gets the grab. X11 has no message for this, so Weave goes
+    by three signs, and only while this computer drives another one: KDE says on the session bus that it is about to lock
+    (needs `kvm-portal`); a program makes or shows a window over a whole screen without the window manager (i3lock, slock, xsecurelock);
+    or it takes the focus from every window (xscreensaver and the lock screens of Cinnamon, MATE and Xfce, after 1 to 8 s). Then the
+    pointer stays at home for 2 s, and as long as such a window is there. One that lets every click through, as a program that draws on
+    the screen has it (gromit-mpx), does not count. When a push fails because of such a window, `deskweave status` says so until it goes, and the app for at most 10 minutes.
+    - GNOME on X11 gives no sign in time, and does not lock while the pointer is at another computer. Nor do xtrlock, and xsecurelock with `XSECURELOCK_COMPOSITE_OBSCURER=0`. Bring the pointer
+      home before you leave.
+    - KDE tries for less than 0.1 s, so on a very busy computer it may be too late. A window that opens and closes several times a second can
+      keep the lock screens that take the focus from being noticed.
+    - Other programs can look like a lock screen: those that choose a part of the screen for a picture (flameshot, maim, xfce4-screenshooter),
+      gromit-mpx, a game or a wallpaper that opens over the whole screen without the window manager, or a new window manager. Then the pointer
+      comes home, and cannot leave as long as the window is there.
+    - While driving, none of this waits for an answer of the X server, as any program can hold it. Going over and coming home does wait, and
+      so does Weave when a screen or a mouse is plugged in.
+  - On GNOME and KDE every change of the screens, and every change of the edge a driven computer is
+    entered through, can bring the permission dialog again, as it needs a new portal session. Not
+    on GNOME from 50 on and on KDE Plasma 6, where the edges can be set again (`docs/plan/04e-own-capture.md`).
+    **On GNOME 45 and 47 watching the edges is not possible** (plan 04g, step 2): 47 stands still when a second session begins. A GNOME that is newer than all that were tried is taken for the newest one.
+    **Before GNOME 48** (tried on 46) a keyboard that comes anew is another layout, and the session goes on (a pointer that is away comes home, because the new keyboard says nothing before the next crossing); only a pointer that comes anew is another screen.
+    A session that is not needed any more is turned off (`Disable`) and not closed, and its connection stays as long as Weave runs, so that the layout can be changed
+    then. It cannot be used again. Each new one needs a yes of the user, so there are few: at most 28 KiB each here. While nobody is there the capture stays open: it shows no sign. Its edges stay set, too:
+    after a list without edges a session takes nothing any more, also when they are set again (tried on 46, 0 of 30).
+    On GNOME 51 a file or a text that is dragged to the edge can hang until the next click, with every way that was tried (`docs/plan/04g-own-capture-everywhere.md`).
+  - **KDE Plasma 6 has our own capture** (plan 04g, step 1), through the same portal as GNOME. Plasma 6.3 does not say which edge the pointer touched, so it is the nearest one.
+    Only a KDE whose portal has no such part at all (5.27) is left to the library, which lays strips along the edges there and asks nobody. After a no, or when the portal is silent or gone, nothing else is tried.
+    Weave listens to `org.freedesktop.ScreenSaver`: when KDE locks, also by itself, the input goes home, and pushes count again after the unlock. The state is asked for when all else is open, and when that name gets a new owner (KWin has started anew), all is opened again. Who controls the locked computer from another one gets back through the edge as always.
+  - On GNOME up to 50 and on KDE with version 1 of the InputCapture portal the permission is asked again each time sending is turned on or Weave
+    starts. From GNOME 51 on, and on KDE with version 2 of the portal, it is saved (plan 04e, part 3). On KDE (tried on 6.8.4) only if the user ticks the box in the question, which starts without a tick. A yes without
+    the tick is not kept as a no: another computer that controls this one still gets a way home, after the desktop has asked again.
+  - On KDE a no is the answer 1 (tried on 6.7.4 and 6.8.4). The answer 2 means that KWin or KDE's part of the portal has ended. It costs no permission, and with one the opening is tried again up to five times, two seconds
+    apart. Without one it is not, as each try would ask the user.
+  - Touchpad gestures with three and four fingers stay on the computer with the touchpad: the
+    InputCapture portal has no gestures (plan 04d).
