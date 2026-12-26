@@ -14,7 +14,7 @@ for r in $(seq "$2"); do
     for strict in "" 165; do
       if [[ -n $strict ]]; then export MALLOC_PERTURB_=$strict; else unset MALLOC_PERTURB_; fi
       SCRIPT=$([[ $v == weave* ]] && echo crash || echo order) VARIANT=$v LIMIT=900 try/gnome.sh bin 1 > out.txt 2>&1
-      if ! grep '^RES [A-Zw].*|\|^RES SECOND' out.txt; then echo "RES NOTHING $v"; grep -v 'keysym\|Warning:' out.txt | tail -25 | sed 's/^/RES   /'; fi
+      if ! grep '^RES [A-Zw].*|\|^RES SECOND\|^RES WHAT' out.txt; then echo "RES NOTHING $v"; grep -v 'keysym\|Warning:' out.txt | tail -25 | sed 's/^/RES   /'; fi
     done
   done
 done

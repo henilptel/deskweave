@@ -458,7 +458,8 @@ class Ei:
 
     def __init__(self):
         self.ei = ctypes.CDLL("libei.so.1")
-        for name in "ei_new_receiver", "ei_get_event", "ei_event_get_seat", "ei_seat_ref":
+        self.kinds, self.story = {}, []
+        for name in "ei_event_get_device", "ei_new_receiver", "ei_get_event", "ei_event_get_seat", "ei_seat_ref":
             getattr(self.ei, name).restype = ctypes.c_void_p
         self.p = ctypes.c_void_p
         self.over, self.seen, self.seat = False, [], None
@@ -517,6 +518,14 @@ class Ei:
                 kind = self.ei.ei_event_get_type(self.p(event))
                 self.seen.append(kind)
                 self.at[kind] = time.monotonic()
+                if kind in (5, 6):
+                    device = self.ei.ei_event_get_device(self.p(event))
+                    if kind == 5:
+                        can = [n for n, c in (("pointer", POINTER), ("keyboard", KEYBOARD)) if self.ei.ei_device_has_capability(self.p(device), c)]
+                        self.kinds[device] = "+".join(can)
+                    self.story.append((time.monotonic(), ("added " if kind == 5 else "removed ") + self.kinds.get(device, "?")))
+                if kind in (2, 4, 7, 8):
+                    self.story.append((time.monotonic(), {2: "goodbye of GNOME", 4: "seat removed", 7: "paused", 8: "resumed"}[kind]))
                 if kind == 3:
                     self.seat = self.p(self.ei.ei_seat_ref(self.p(self.ei.ei_event_get_seat(self.p(event)))))
                     self.ei.ei_seat_bind_capabilities(self.seat, POINTER, KEYBOARD, SCROLL, BUTTON, None)
@@ -553,24 +562,24 @@ class ByPortal(Ei):
         body = GLib.Variant(sign, args)
         to = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.InputCapture"
         if fds:
-            return bus.call_with_unix_fd_list_sync(*to, method, body, None, 0, 10000, None, None)[1]
-        return bus.call_sync(*to, method, body, None, 0, 10000, None).unpack()
+            return self.bus.call_with_unix_fd_list_sync(*to, method, body, None, 0, 10000, None, None)[1]
+        return self.bus.call_sync(*to, method, body, None, 0, 10000, None).unpack()
 
     def ask(self, method, sign, *args, answer=lambda: None):
         ByPortal.count += 1
         token = f"try{ByPortal.count}"
         args[-1]["handle_token"] = GLib.Variant("s", token)
-        path = f"/org/freedesktop/portal/desktop/request/{bus.get_unique_name()[1:].replace('.', '_')}/{token}"
+        path = f"/org/freedesktop/portal/desktop/request/{self.bus.get_unique_name()[1:].replace('.', '_')}/{token}"
         got = []
         context = GLib.MainContext.default()
-        sub = bus.signal_subscribe(None, "org.freedesktop.portal.Request", "Response", path, None, 0, lambda *a: got.append(a[5].unpack()))
+        sub = self.bus.signal_subscribe(None, "org.freedesktop.portal.Request", "Response", path, None, 0, lambda *a: got.append(a[5].unpack()))
         self.portal(method, sign, *args)
         answer()
         end = time.monotonic() + 15
         while not got and time.monotonic() < end:
             context.iteration(False)
             time.sleep(0.005)
-        bus.signal_unsubscribe(sub)
+        self.bus.signal_unsubscribe(sub)
         if not got or got[0][0]:
             raise RuntimeError(f"{method} said {got}")
         return got[0][1]
@@ -578,6 +587,11 @@ class ByPortal(Ei):
     def open(self):
         global hand
         v = GLib.Variant
+        flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+        self.bus = Gio.DBusConnection.new_for_address_sync(os.environ["DBUS_SESSION_BUS_ADDRESS"], flags, None, None)
+        self.bus.set_exit_on_close(False)
+        self.told = []
+        self.bus.signal_subscribe(None, "org.freedesktop.portal.InputCapture", None, None, None, 0, lambda *a: self.told.append((time.monotonic(), a[4])))
         hand = globals().get("hand") or Mouse()
         globals()["mouse"] = hand
         known = {w[0] for w in windows()}
@@ -608,13 +622,13 @@ class ByPortal(Ei):
 
     def do(self, method, *args):
         if method == "Close":
-            return bus.call_sync("org.freedesktop.portal.Desktop", self.session, "org.freedesktop.portal.Session", "Close", None, None, 0, 10000, None)
+            return self.bus.call_sync("org.freedesktop.portal.Desktop", self.session, "org.freedesktop.portal.Session", "Close", None, None, 0, 10000, None)
         if method == "ClearBarriers":
             return None
         return self.portal(method, "(oa{sv})", self.session, {})
 
 def sign():
-    return js("(() => { const r = Main.panel.statusArea.quickSettings._remoteAccess; return [r._handles.size ?? r._handles.length ?? -1, r.visible, [...r._handles].filter(h => !h.is_recording).length].join(); })()")
+    return js("global._signs")
 
 
 def keymaps():
@@ -654,6 +668,7 @@ def boot(layouts):
     env = {name: js(f"imports.gi.GLib.getenv('{name}')") or "" for name in ("DISPLAY", "XAUTHORITY")}
     env["WAYLAND_DISPLAY"] = "wayland-try"
     subprocess.run(["dbus-update-activation-environment", "XDG_CURRENT_DESKTOP=GNOME", "XDG_SESSION_TYPE=wayland", *(f"{k}={v}" for k, v in env.items())], check=True)
+    js("global._signs = 0; global.backend.get_remote_access_controller().connect('new-handle', (_c, h) => { if (h.is_recording) return; global._signs++; h.connect('stopped', () => { global._signs--; }); }); 1")
     js("global._keymaps = 0; global.backend.connect('keymap-changed', () => { global._keymaps++; }); 1")
     time.sleep(1)
     return shell
@@ -725,6 +740,54 @@ def second():
         elif what == "second-beside":
             one.do("Disable"); time.sleep(0.5)
             two = make(); say("the second captures", two.captures()); say("changes", *changes(shell, 20)); say("the second captures", two.captures())
+        elif what.startswith(("drop", "keep")):
+            how, then = what.split("/")
+            began = time.monotonic()
+            if how.endswith("screens"):
+                screens(2)
+                time.sleep(0.3)
+            if "disable" in how:
+                one.do("Disable")
+            if "eis" in how or "both" in how:
+                one.over = True; one.thread.join(); one.ei.ei_unref(one.ctx)
+            if "slow" in how:
+                time.sleep(1.5)
+            if "both" in how or "bus" in how:
+                one.bus.close_sync(None)
+            gone = comes(lambda: sign() == 0, 5)
+            say("sign gone", gone, "after ms", round((time.monotonic() - began) * 1000))
+            if then == "again":
+                two = make()
+                say("the next captures", two.captures()); say("sign", sign())
+                say("changes", *changes(shell, 20)); say("the next captures", two.captures())
+            else:
+                say("changes", *changes(shell, 20))
+        elif what == "what":
+            context = GLib.MainContext.default()
+
+            def tell(name, act):
+                one.story.clear(); one.told.clear()
+                began = time.monotonic()
+                act()
+                end = time.monotonic() + 1.5
+                while time.monotonic() < end:
+                    context.iteration(False); time.sleep(0.002)
+                both = sorted(one.story + [(t, "BUS " + m) for t, m in one.told])
+                res("WHAT", name, "|", *[f"{round((t - began) * 1000)} {m};" for t, m in both])
+            for _ in range(3):
+                tell("new keymap", lambda: activate(3)); tell("new keymap back", lambda: activate(0))
+            tell("a second screen comes", lambda: screens(2)); tell("a new keymap then", lambda: activate(3)); tell("the second screen goes", lambda: screens(1))
+            one.do("Disable"); one.renew()
+            tell("a second screen comes, enabled again", lambda: screens(2))
+
+            def bigger():
+                to = "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig"
+                serial, monitors, *_ = call(*to, "GetCurrentState")
+                monitors.sort()
+                m = monitors[0]
+                res("WHAT modes", len(m[1]), [(x[0], x[5]) for x in m[1]][:4])
+                call(*to, "ApplyMonitorsConfig", "(uua(iiduba(ssa{sv}))a{sv})", serial, 1, [(0, 0, 2.0 if 2.0 in m[1][0][5] else m[1][0][5][-1], 0, True, [(m[0][0], m[1][0][0], {})])], {})
+            tell("the screen gets another size", bigger)
         elif what == "race":
             told = subprocess.Popen(["gdbus", "monitor", "--session", "--dest", "org.gnome.ScreenSaver"], stdout=subprocess.PIPE, text=True)
             times = []
