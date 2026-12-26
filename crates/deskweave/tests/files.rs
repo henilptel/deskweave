@@ -4073,3 +4073,26 @@ fn only_who_waits_for_it_hears_that_a_file_is_saved() {
     assert!(!is_confirmed(&mut stream));
     wait_until("nothing is left of it", || computer.names() == all);
 }
+
+/// All of the second file is on its way, but it has no name there yet. So it has not arrived.
+#[test]
+fn a_receiver_that_ends_before_the_name_has_not_got_the_file() {
+    let slow = [("DESKWEAVE_DISK_DELAY_MS", "700")];
+    let [a, mut b] = two_different_computers(&[], &slow);
+    let paths = ["1", "2"].map(|name| {
+        let path = a.tmp.path().join(name);
+        fs::write(&path, b"1").expect("write");
+        path.display().to_string()
+    });
+    let args = json!({ "id": b.device_id, "paths": paths });
+    a.ipc_call("send", args).result.expect("a transfer");
+    wait_until("only the last answer is missing", || {
+        let t = newest(&a);
+        t["saving"] == true && t["filesDone"] == 1
+    });
+    b.stop();
+    wait_until("it fails", || newest(&a)["state"] == "failed");
+    let there = names_in(&b.tmp.path().join("Downloads"));
+    let there = there.iter().filter(|name| !name.starts_with('.')).count();
+    assert_eq!((&newest(&a)["filesDone"], there), (&json!(1), 1));
+}
