@@ -3788,8 +3788,7 @@ fn a_file_that_was_cancelled_does_not_appear_later() {
     let part = computer.downloads().join(&computer.names()[0]);
     // Others may read and write it meanwhile, but not rename or delete it.
     let held = fs::File::options().read(true).share_mode(1 | 2).open(part);
-    stream.write_all(b"345").expect("send");
-    drop(stream);
+    finish(stream, b"345");
     // Time to begin with the end. If that was too short, this test only sees less.
     thread::sleep(Duration::from_millis(300));
     computer.cancel(&computer.transfers()[0]["id"]);
