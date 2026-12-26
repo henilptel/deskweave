@@ -903,6 +903,9 @@ class AtEdge(ByPortal):
         self.portal("SetPointerBarriers", "(oa{sv}aa{sv}u)", self.session, {"handle_token": GLib.Variant("s", token)}, [line], got["zone_set"])
         time.sleep(0.5)
 
+    def let_go(self, has_place=False):
+        self.portal("Release", "(oa{sv})", self.session, {"cursor_position": GLib.Variant("(dd)", (600.0, 400.0))} if has_place else {})
+
     def take(self):
         before = self.seen.count(200)
         hand.to(2300 if self.goes else 300, 500)
@@ -949,19 +952,41 @@ def gone():
         else:
             AtEdge.goes = what != "stays"
             one = AtEdge()
-            if what == "untouched":
-                hand.to(600, 400); time.sleep(1)
+            if what.startswith("untouched"):
+                hand.to(*((600, 400) if what == "untouched" else (2000, 400))); time.sleep(1)
             else:
                 say("taken", one.take())
             if what.startswith("release"):
                 _, ms, *more = what.split("-")
-                one.do("Release")
+                one.let_go("Pos" in more)
+                if "second" in more:
+                    hand.to(2000, 400)
                 if "stage" in more:
                     hand.to(600, 400)
                 for m in more:
                     if m in ("Disable", "Close"):
                         one.do(m)
                 time.sleep(int(ms) / 1000)
+        after = what.split("-")[1:] if what.startswith("after") else []
+
+        def then():
+            """As fast as a program can that waits for the news on the bus."""
+            for m in after:
+                try:
+                    one.do(m) if m in ("Disable", "Close") else one.let_go(m == "Pos")
+                except Exception as e:
+                    say(m, str(e)[-60:])
+        if after:
+            told = threading.Event(); two = Gio.DBusConnection.new_for_address_sync(os.environ["DBUS_SESSION_BUS_ADDRESS"], Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+
+            def ear():
+                context = GLib.MainContext.new(); context.push_thread_default()
+                two.signal_subscribe(None, "org.gnome.Mutter.DisplayConfig", "MonitorsChanged", None, None, 0, lambda *a: told.set())
+                end = time.time() + 15
+                while not told.is_set() and time.time() < end:
+                    context.iteration(False); time.sleep(0.0005)
+                then(); say("did", *after, round((time.time() - began) * 1000))
+            worker = threading.Thread(target=ear, daemon=True); worker.start(); time.sleep(0.5)
         began = time.time()
         try:
             screens(1)

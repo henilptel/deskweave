@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: ["gone:taken", "gone:release-100", "gone:release-500", "gone:release-0", "gone:release-5", "gone:release-20", "gone:release-50", "gone:release-500-stage", "gone:untouched", "gone:stays", "gone:hidden", "gone:no-session", "gone:release-100-Disable", "gone:release-100-Close"]
+        set: ["gone:untouched-second", "gone:release-3000-second", "gone:release-5000", "gone:release-500-Pos", "gone:release-100-Pos", "gone:after-Release", "gone:after-Pos", "gone:after-Disable", "gone:after-Disable-Release", "gone:after-Disable-Pos", "gone:after-Close"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
