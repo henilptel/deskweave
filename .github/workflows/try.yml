@@ -5,7 +5,7 @@ jobs:
   whole:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    strategy: {fail-fast: false, matrix: {end: [lock], strict: ['165']}}
+    strategy: {fail-fast: false, matrix: {end: [lock, quit, lock4, quit4], strict: ['0', '165']}}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
