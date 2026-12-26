@@ -19,11 +19,8 @@ pub const MAX_CALLS: usize = 32;
 pub const MAX_CALLS_PER_SENDER: usize = 4;
 
 /// With calls from all 250 addresses of a home network, as often as they may, each has half a second. A phone needs less.
-pub const MAX_UNFINISHED: usize = 256;
-
-/// Each call and each file on its way is an open file for the system. macOS allows 256 at first, less than our calls need.
-#[cfg(unix)]
-const OPEN_FILES: u64 = 1024;
+/// Each is an open file, and macOS allows a program only 256 of them at first: half of these are for commands, links and files.
+pub const MAX_UNFINISHED: usize = if cfg!(target_os = "macos") { 128 } else { 256 };
 
 /// So long nobody is let in after a failure. It costs next to nothing, and who waits hardly notices it.
 const REST: Duration = Duration::from_millis(100);
@@ -163,22 +160,6 @@ impl UnfinishedCalls {
     }
 }
 
-/// Takes as many open files as the system allows, up to [`OPEN_FILES`].
-#[cfg(unix)]
-pub fn allow_open_files() {
-    use rustix::process::{Resource, getrlimit, setrlimit};
-    let mut limit = getrlimit(Resource::Nofile);
-    let most = limit
-        .maximum
-        .map_or(OPEN_FILES, |most| most.min(OPEN_FILES));
-    if limit.current.is_some_and(|now| now < most) {
-        limit.current = Some(most);
-        if let Err(e) = setrlimit(Resource::Nofile, limit) {
-            log::warn!("only few files can be open at once: {e}");
-        }
-    }
-}
-
 /// Whether this computer had no more open files to give.
 pub fn is_out_of_files(e: &io::Error) -> bool {
     #[cfg(unix)]
@@ -288,26 +269,6 @@ impl PairFailures {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
-
-    #[cfg(unix)]
-    #[test]
-    fn it_takes_as_many_open_files_as_it_needs() {
-        use rustix::process::{Resource, getrlimit, setrlimit};
-        let was = getrlimit(Resource::Nofile);
-        let most = was.maximum.map_or(OPEN_FILES, |most| most.min(OPEN_FILES));
-        // As at first on macOS.
-        let few = rustix::process::Rlimit {
-            current: Some(256),
-            ..was
-        };
-        setrlimit(Resource::Nofile, few).expect("a limit");
-        allow_open_files();
-        assert_eq!(getrlimit(Resource::Nofile).current, Some(most));
-        // More than that stays.
-        setrlimit(Resource::Nofile, was).expect("a limit");
-        allow_open_files();
-        assert!(getrlimit(Resource::Nofile).current >= was.current);
-    }
 
     #[tokio::test]
     async fn a_listener_that_is_gone_ends_the_waiting() {

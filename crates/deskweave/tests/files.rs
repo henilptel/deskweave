@@ -2620,7 +2620,7 @@ fn a_device_waits_while_the_system_has_no_files_left() {
     let computer = Computer::sending(&[("DESKWEAVE_PAYLOAD_TIMEOUT_MS", "3000")]);
     let phone = computer.device(0);
     let path = computer.file("a", b"1");
-    let id = computer.send("Phone", &[&path]);
+    let id = computer.send(&phone.peer.id, &[&path]);
     let share = phone.share_number(0);
     let was = computer.daemon.allow_open_files(3);
     let mut incoming = phone.fetch(&share);
@@ -2629,14 +2629,14 @@ fn a_device_waits_while_the_system_has_no_files_left() {
     assert_eq!(incoming.rest(), (b"1".to_vec(), true));
     computer.wait_for_the_end(id);
 
-    let id = computer.send("Phone", &[&path]);
+    let id = computer.send(&phone.peer.id, &[&path]);
     let share = phone.share_number(1);
     let was = computer.daemon.allow_open_files(3);
     let _incoming = phone.fetch(&share);
     thread::sleep(Duration::from_millis(3500));
     computer.daemon.allow_open_files(was);
     let error = computer.wait_for_failure(id);
-    assert_eq!(error, "this computer has too many files open at once");
+    assert_eq!(error, "'a': this computer has too many files open at once");
 }
 
 /// `send && rm` must not delete a file that did not arrive.

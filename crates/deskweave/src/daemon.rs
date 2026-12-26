@@ -679,9 +679,6 @@ pub fn run() -> i32 {
         return 1;
     }
 
-    #[cfg(unix)]
-    crate::limits::allow_open_files();
-
     let runtime_dir = match paths::runtime_dir() {
         Ok(d) => d,
         Err(e) => {
