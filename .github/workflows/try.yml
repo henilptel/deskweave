@@ -1,0 +1,45 @@
+name: try
+on: push
+permissions: {}
+env: { CARGO_TERM_COLOR: never }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - run: |
+          cargo build --profile interop --locked -p deskweave 2>&1 | tail -1
+          mkdir out; cp target/interop/deskweave target/interop/deskweaved out/
+          cargo test -p deskweave --locked --lib edge_portal 2>&1 | grep "test result\|FAILED"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: { name: p, path: out, retention-days: 1 }
+  t:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix: { g: [46, 51], m: [dead seam, lay, clicks] }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: { name: p, path: bins }
+      - env: { M: '${{ matrix.m }}', V: '${{ matrix.g }}' }
+        run: |
+          chmod +x bins/* scripts/*.sh
+          if [ "$M" = clicks ]; then python3 my/mk2.py; N=8; else python3 my/mk.py scripts/gnome-desktop-test.py; N=1; fi
+          sed -i "s/'MORE', 'dead lay'/'MORE_', '$M'/" scripts/gnome-desktop-test.py
+          sed -i 's/{LIMIT:-300}/{LIMIT:-1500}/; s/{2:-3}/{2:-0}/' scripts/gnome-desktop-test.sh
+          sed -i 's/{LIMIT:-420}/{LIMIT:-1600}/' scripts/fedora.sh
+          if [ $V = 46 ]; then
+            sudo rm -f /var/lib/man-db/auto-update; sudo apt-get update -q > /dev/null
+            sudo apt-get install -yq --no-install-recommends gnome-shell xwayland xvfb dbus procps python3-gi gir1.2-gtk-4.0 xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber dconf-gsettings-backend libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core | tail -1
+            for i in $(seq $N); do scripts/gnome-desktop-test.sh bins 2>&1 | grep -a "RESULT\|ANSWER\|Error\|FAIL\|lost" | head -40; done
+          else
+            sed -i "s|  exec runuser -u tester -- /scripts/gnome-desktop-test.sh /weave|  for i in \$(seq $N); do runuser -u tester -- /scripts/gnome-desktop-test.sh /weave \|\| true; done; exit|" scripts/newest-desktops.sh
+            grep -c "seq $N" scripts/newest-desktops.sh
+            scripts/newest-desktops.sh gnome bins 2>&1 | grep -a "RESULT\|ANSWER\|Error\|FAIL\|lost" | head -120
+          fi
