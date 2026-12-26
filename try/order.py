@@ -888,6 +888,103 @@ def changes(shell, times, last=3):
     return n, shell.poll()
 
 
+class AtEdge(ByPortal):
+    """Its edge is the right one of the screen that goes, or the left one of the screen that stays."""
+    goes = True
+
+    def barriers(self):
+        got = self.ask("GetZones", "(oa{sv})", self.session, {})
+        zones = sorted(got["zones"], key=lambda z: z[2])
+        w, h, x, y = zones[-1] if self.goes else zones[0]
+        at = x + w if self.goes else x
+        line = {"barrier_id": GLib.Variant("u", 1), "position": GLib.Variant("(iiii)", (at, y, at, y + h - 1))}
+        ByPortal.count += 1
+        token = f"try{ByPortal.count}"
+        self.portal("SetPointerBarriers", "(oa{sv}aa{sv}u)", self.session, {"handle_token": GLib.Variant("s", token)}, [line], got["zone_set"])
+        time.sleep(0.5)
+
+    def take(self):
+        before = self.seen.count(200)
+        hand.to(2300 if self.goes else 300, 500)
+        end = time.monotonic() + 4
+        while self.seen.count(200) == before and time.monotonic() < end:
+            hand.by(6 if self.goes else -6, 0)
+            time.sleep(0.002)
+        time.sleep(0.4)
+        return self.seen.count(200) > before
+
+
+HIDES = """
+import gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, GLib, Gtk
+win = Gtk.Window(title="hides", default_width=500, default_height=400)
+win.set_cursor(Gdk.Cursor.new_from_name("none"))
+win.present()
+GLib.MainLoop().run()
+"""
+
+
+def gone():
+    """A screen is unplugged."""
+    global hand
+    what = VARIANT.split(":")[1]
+    shell = boot(["us", "de"])
+    note = []
+    say = lambda *a: note.append(a)
+    hand = globals()["mouse"] = ShellHand()
+    screens(2); time.sleep(1)
+    watch = open(f"{DIR}/watch.txt", "w")
+    rules = [f"type=signal,member={m}" for m in ("MonitorsChanged", "ZonesChanged", "Deactivated", "Closed", "NameOwnerChanged")]
+    seen = subprocess.Popen(["dbus-monitor", "--profile", "--session", *rules], stdout=watch)
+    try:
+        if what == "hidden":
+            env = {name: js(f"imports.gi.GLib.getenv('{name}')") or "" for name in ("DISPLAY", "XAUTHORITY")}
+            start("hides", ["/usr/bin/python3", "-c", HIDES], GDK_BACKEND="wayland", WAYLAND_DISPLAY="wayland-try", GSK_RENDERER="cairo", GTK_USE_PORTAL="0", GDK_DEBUG="no-portals", GTK_A11Y="none", **env)
+            wait("window", lambda: any(w[0] == "hides" for w in windows()), 20); time.sleep(1)
+            js("(() => { const w = global.get_window_actors().map(a => a.meta_window).find(w => w.title == 'hides'); w.move_frame(true, 1700, 300); return 1; })()"); time.sleep(0.5)
+            hand.to(1900, 500); time.sleep(0.5)
+        elif what == "no-session":
+            hand.to(2300, 500); time.sleep(0.5)
+        else:
+            AtEdge.goes = what != "stays"
+            one = AtEdge()
+            if what == "untouched":
+                hand.to(600, 400); time.sleep(1)
+            else:
+                say("taken", one.take())
+            if what.startswith("release"):
+                _, ms, *more = what.split("-")
+                one.do("Release")
+                if "stage" in more:
+                    hand.to(600, 400)
+                for m in more:
+                    if m in ("Disable", "Close"):
+                        one.do(m)
+                time.sleep(int(ms) / 1000)
+        began = time.time()
+        try:
+            screens(1)
+        except (GLib.Error, RuntimeError) as e:
+            say("STOPPED", str(e)[60:120])
+        died = None
+        while time.time() < began + 6:
+            if shell.poll() is not None:
+                died = round((time.time() - began) * 1000); break
+            time.sleep(0.001)
+        time.sleep(0.5)
+        for line in open(f"{DIR}/watch.txt"):
+            f = line.split("\t")
+            if f[0] == "sig" and float(f[1]) > began and (f[-1].strip() != "NameOwnerChanged" or not any(n[0] == "NameOwnerChanged" for n in note)):
+                say(f[-1].strip(), round((float(f[1]) - began) * 1000))
+        say("dead after ms", died)
+    except (GLib.Error, RuntimeError) as e:
+        say("RIG", str(e)[:120])
+    seen.kill()
+    code = shell.poll()
+    res("SECOND", VARIANT, os.environ.get("MALLOC_PERTURB_") and "strict" or "plain", "ALIVE" if code is None else f"CRASHED {code}", *note)
+
+
 def second():
     global hand
     kind, what = VARIANT.split(":")
@@ -1021,6 +1118,8 @@ def second():
 
 
 def main():
+    if VARIANT.startswith("gone:"):
+        return gone()
     if VARIANT.startswith("fresh:"):
         return fresh()
     if VARIANT.startswith("end:"):
