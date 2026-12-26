@@ -23,5 +23,5 @@ jobs:
           sudo rm -f /var/lib/man-db/auto-update
           sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 xvfb xdotool libfontconfig-dev libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 dbus-daemon x11-utils x11-xserver-utils
-      - run: ./try-rust.sh ${{ matrix.do }}
+      - run: bash try-rust.sh ${{ matrix.do }}
         shell: bash
