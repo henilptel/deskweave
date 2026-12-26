@@ -1,0 +1,38 @@
+on: { push: { branches: ['try/alone-*'] } }
+permissions: { contents: read }
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build -p deskweave --release --locked --bins; stat -c 'SIZE new %s' target/release/deskweaved
+      - uses: actions/upload-artifact@v4
+        with: { name: bin, path: "target/release/deskweaved\ntarget/release/deskweave" }
+      - run: |
+          sudo apt-get update -q >/dev/null; sudo apt-get install -yq --no-install-recommends xvfb xclip sway wl-clipboard xdotool x11-utils x11-xserver-utils xterm dbus-daemon >/dev/null
+          DESKWEAVE_TEST_MULTICAST=1 DESKWEAVE_TEST_NETCHANGE=1 scripts/run-tests.sh
+      - if: "!cancelled()"
+        run: cargo test -p deskweave --locked --no-default-features
+      - if: "!cancelled()"
+        run: |
+          rustup component add clippy rustfmt; cargo fmt --all --check; python3 scripts/names.py
+          for f in '' files files,icon kvm kvm-portal; do cargo clippy -p deskweave --all-targets --no-default-features --features "$f" --locked -- -D warnings || exit 1; done
+          cargo clippy --workspace --exclude deskweave-ui --all-targets --locked -- -D warnings
+      - if: "!cancelled()"
+        run: |
+          git fetch -q --depth 1 https://github.com/henildevs/deskweave main; git log --oneline -1 FETCH_HEAD
+          git checkout -q FETCH_HEAD -- crates; find crates -name '*.rs' -exec touch {} +
+          cargo build -p deskweave --release --locked --bins; stat -c 'SIZE main %s' target/release/deskweaved
+      - if: "!cancelled()"
+        run: |
+          git checkout -q $GITHUB_SHA -- crates; find crates -name '*.rs' -exec touch {} +
+          N=ours; for i in $(seq 40); do cargo test -q -p deskweave --locked --test icon who_goes >/tmp/o 2>&1 && echo ok || { echo bad; grep -a "deskweave::\\|panicked" /tmp/o | tail -25 >> /tmp/bad.$N; }; done | sort | uniq -c | sed "s/^/LOOP $N /"
+          python3 rig/mutants.py "for ever" "its own" "for a file"; git status --short crates
+          git checkout -q FETCH_HEAD -- crates; find crates -name '*.rs' -exec touch {} +
+          N=main; for i in $(seq 40); do cargo test -q -p deskweave --locked --test icon who_goes >/tmp/o 2>&1 && echo ok || { echo bad; grep -a "deskweave::\\|panicked" /tmp/o | tail -25 >> /tmp/bad.$N; }; done | sort | uniq -c | sed "s/^/LOOP $N /"
+          tail -n 60 /tmp/bad.* | cut -c1-180
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/windows-tests.ps1 "mdns,notifications,icon,files,clipboard,kvm"
