@@ -1,0 +1,33 @@
+on: { push: { branches: ['try/alonew-*'] } }
+permissions: { contents: read, actions: read }
+jobs:
+  winbuild:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build -p deskweave --release --locked --bins --no-default-features --features mdns,notifications,icon,files,clipboard,kvm
+      - shell: bash
+        run: |
+          stat -c 'SIZE new %s' target/release/deskweaved.exe
+          mkdir out; cp target/release/deskweaved.exe target/release/deskweave.exe out/
+          git fetch -q --depth 1 https://github.com/henildevs/deskweave a75a4f16 || echo "no base"
+          BASE=$(git ls-remote https://github.com/henildevs/deskweave main | cut -c1-40); git fetch -q --depth 60 https://github.com/henildevs/deskweave main
+          git checkout -q $(git rev-parse a75a4f16) -- crates && find crates -name '*.rs' -exec touch {} +
+          rm -f crates/deskweave/src/missing.rs
+          cargo build -p deskweave --release --locked --bins --no-default-features --features mdns,notifications,icon,files,clipboard,kvm
+          stat -c 'SIZE base %s' target/release/deskweaved.exe
+      - uses: actions/upload-artifact@v4
+        with: { name: winbin, path: out }
+  win:
+    needs: winbuild
+    runs-on: windows-2025
+    timeout-minutes: 170
+    defaults: { run: { shell: bash } }
+    strategy: { fail-fast: false, max-parallel: 1, matrix: { k: ["silent.300 10","newaddr.2,wifi.10 12","silent.90,other.10 14","other.300 8"] } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: winbin, path: bin }
+      - run: python -u rig/win.py ${{ matrix.k }}
+      - if: always()
+        run: tail -n 60 /c/rig/a/log.txt /c/rig/b/log.txt | cut -c1-160
