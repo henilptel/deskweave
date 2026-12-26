@@ -378,6 +378,7 @@ mod tests {
             (vec![(KEY_RIGHT_ALT, false)], None)
         );
         assert_eq!(r.tap(50), None, "that was not a tap");
+        assert_eq!(r.late(451), TAP);
 
         // A click with Right Alt held.
         r.key(500, KEY_RIGHT_ALT, true);
