@@ -8,10 +8,9 @@ jobs:
       fail-fast: false
       matrix:
         g: [46]
-        v: [both, alone]
-        m: [dead]
-        n: [5]
-        k: [1, 2]
+        v: [both, one]
+        m: [lay quick]
+        n: [8]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

@@ -150,7 +150,7 @@ def mine(far):
         log("RESULT seam", got)
         log("RESULT clicks", clicks_at((715, 719, 720, 724)))
     if "lay" in MORE:
-        for name, places in list(LAYOUTS.items())[-1 if "three" in MORE else 0:]:
+        for name, places in list(LAYOUTS.items())[-1 if "three" in MORE else 0:2 if "quick" in MORE else 99]:
             change(lambda: lay(*places))
             rects = [(x, y, *S[i]) for i, x, y, _ in sorted(places, key=lambda p: not p[3])]
             height = max(y + h for _, y, _, h in rects)
@@ -159,9 +159,9 @@ def mine(far):
                     return comes_in(rects, height)
                 except RuntimeError as e:
                     return str(e)
-            bad = [r for r in (safe() for _ in range(10)) if r]
+            bad = [r for r in (safe() for _ in range(2 if "quick" in MORE else 10)) if r]
             over, tried = 0, []
-            for k in range(10):
+            for k in range(2 if "quick" in MORE else 10):
                 y = round((k + 0.7) * height / 10.5) + 2
                 ends = [x + w for x, y0, w, h in rects if y0 <= y < y0 + h]
                 good = bool(ends) and out(max(ends), y)
