@@ -8,9 +8,9 @@ jobs:
       fail-fast: false
       matrix:
         g: [46]
-        v: [both, one]
-        m: [lay quick]
-        n: [8]
+        v: [both]
+        m: [lay quick plain, lay quick low, lay quick later, lay quick same]
+        n: [4]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -30,6 +30,8 @@ jobs:
           python3 my/mk.py scripts/gnome-desktop-test.py
           sed -i "s/'MORE', 'dead lay'/'MORE_', '$M'/" scripts/gnome-desktop-test.py
           sed -i 's/{LIMIT:-300}/{LIMIT:-420}/; s/{2:-3}/{2:-0}/' scripts/gnome-desktop-test.sh
+          case "$M" in *plain) sed -i '/MALLOC_PERTURB_/d' scripts/gnome-desktop-test.py;; esac
+          grep -c MALLOC_PERTURB_ scripts/gnome-desktop-test.py
           sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p > /dev/null; ulimit -c unlimited
           if [ $G = 51 ]; then LIMIT=600 scripts/newest-desktops.sh gnome bins 2>&1 | grep -a "RESULT\|FAIL"; exit 0; fi
           for i in $(seq $N); do echo "TRY $i"; scripts/gnome-desktop-test.sh bins > /tmp/o 2>&1; echo "TRY status $?"; grep -a "RESULT\|FAIL\|no question\|assert\|CRITICAL\|egfault\|entered pause\|lost" /tmp/o | cut -c1-300 | awk '!s[$0]++' | head -40

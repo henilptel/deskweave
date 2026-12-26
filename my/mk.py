@@ -159,17 +159,19 @@ def mine(far):
                     return comes_in(rects, height)
                 except RuntimeError as e:
                     return str(e)
-            bad = [r for r in (safe() for _ in range(2 if "quick" in MORE else 10)) if r]
+            bad = [r for r in (safe() for _ in range(1 if "quick" in MORE else 10)) if r]
             over, tried = 0, []
-            for k in range(2 if "quick" in MORE else 10):
+            for k in range(1 if "quick" in MORE else 10):
                 y = round((k + 0.7) * height / 10.5) + 2
                 ends = [x + w for x, y0, w, h in rects if y0 <= y < y0 + h]
                 good = bool(ends) and out(max(ends), y)
                 over += bool(good)
                 good or tried.append(y)
             first = rects[0]
-            bar = [out(first[0] + first[2], first[1] + y) for y in (5, 20)] if not any(
+            bar = [out(first[0] + first[2], first[1] + y) for y in ((300, 400) if "low" in MORE else (5, 20))] if not any(
                 x >= first[0] + first[2] and y0 <= first[1] + 20 < y0 + h for x, y0, w, h in rects) else "no edge there"
+            if "later" in MORE:
+                time.sleep(20)
             log("RESULT", name, "| in", 10 - len(bad), "of 10", bad[:3], "| out", over, "of 10", tried, "| beside the bar", bar)
 
 
