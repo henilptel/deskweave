@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: ["end:close", "end:eis-close", "end:eis-wait-close", "end:quit", "end:eis-quit"]
+        set: ["fresh:eis-close", "fresh:eis-close ", "fresh:close", "fresh:close ", "fresh:stays", "fresh:stays "]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
@@ -18,5 +18,6 @@ jobs:
           dpkg -l | grep -E 'libmutter-14-0|gnome-shell ' | awk '{print "RES VERSION", $2, $3}'
           sudo modprobe uinput; sudo chmod 666 /dev/uinput; mkdir -p bin; touch bin/deskweave
       - run: |
-          n=3
+          n=15
           try/order.sh '${{ matrix.set }}' $n
+          sudo dmesg | grep -a 'gnome-shell' | grep -a 'segfault\|fault' | sed 's/^/RES DMESG /' | tail -20

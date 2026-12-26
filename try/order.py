@@ -735,6 +735,30 @@ def endings():
     res("ENDINGS", VARIANT, os.environ.get("MALLOC_PERTURB_") and "strict" or "plain", "ALIVE" if code is None else f"CRASHED {code}", "after", n, why, signs)
 
 
+def fresh():
+    """The first end in a new GNOME, with four layouts."""
+    global hand
+    how = VARIANT.split(":")[1]
+    shell = boot(["us", "de", "fr", "pl"])
+    hand = globals()["mouse"] = ShellHand()
+    at = "start"
+    try:
+        one = Control(); at = "open"
+        orange(); time.sleep(1); js("1"); at = "open for 1 s"
+        if how.startswith("eis"):
+            one.over = True; one.thread.join(); one.ei.ei_unref(one.ctx)
+        if how.endswith("close"):
+            one.do("Close")
+        at = "ended"
+        time.sleep(3); js("1"); at = "3 s after the end"
+        why = ""
+    except (GLib.Error, RuntimeError) as e:
+        why = str(e)[:90]
+    time.sleep(1)
+    code = shell.poll()
+    res("ENDINGS", VARIANT, os.environ.get("MALLOC_PERTURB_") and "strict" or "plain", "ALIVE" if code is None else f"CRASHED {code}", "last alive:", at, why)
+
+
 def control():
     """Only the session for being controlled; no capture has ever been open in this GNOME."""
     global hand
@@ -992,6 +1016,8 @@ def second():
 
 
 def main():
+    if VARIANT.startswith("fresh:"):
+        return fresh()
     if VARIANT.startswith("end:"):
         return endings()
     if VARIANT.startswith("rd:"):
