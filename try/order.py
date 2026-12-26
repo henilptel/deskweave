@@ -744,13 +744,18 @@ def fresh():
     at = "start"
     try:
         one = Control(); at = "open"
-        orange(); time.sleep(1); js("1"); at = "open for 1 s"
+        orange()
+        if not how.startswith("quick"):
+            time.sleep(1); js("1"); at = "open for 1 s"
+        how = how.removeprefix("quick-")
         if how.startswith("eis"):
             one.over = True; one.thread.join(); one.ei.ei_unref(one.ctx)
         if how.endswith("close"):
             one.do("Close")
+        if how == "quit":
+            one.bus.close_sync(None)
         at = "ended"
-        time.sleep(3); js("1"); at = "3 s after the end"
+        time.sleep(1); orange(); at = "1 s after the end"; time.sleep(2); js("1"); at = "3 s after the end"
         why = ""
     except (GLib.Error, RuntimeError) as e:
         why = str(e)[:90]

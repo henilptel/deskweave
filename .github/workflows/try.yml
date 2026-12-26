@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: ["fresh:eis-close", "fresh:eis-close ", "fresh:close", "fresh:close ", "fresh:stays", "fresh:stays "]
+        set: ["fresh:quick-eis-close", "fresh:quick-eis-close ", "fresh:quick-close", "fresh:quick-close ", "fresh:quick-quit", "fresh:quick-quit "]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
