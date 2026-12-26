@@ -7,12 +7,17 @@ use std::net::IpAddr;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+use tokio::task::AbortHandle;
+
 pub const RATE_LIMIT_WINDOW: Duration = Duration::from_millis(500);
 pub const MAX_TRACKED_KEYS: usize = 1024;
 
 pub const MAX_CALLS: usize = 32;
 /// More than one, because a router can pass on the mDNS answers of several devices.
 pub const MAX_CALLS_PER_SENDER: usize = 4;
+
+/// With calls from all 250 addresses of a home network, as often as they may, each has half a second. A phone needs less.
+pub const MAX_UNFINISHED: usize = 256;
 
 pub const PAIR_FAIL_LIMIT: usize = 5;
 pub const PAIR_FAIL_WINDOW: Duration = Duration::from_secs(600);
@@ -116,6 +121,25 @@ impl AnnouncedCalls {
         let call = Rc::new(());
         self.0.push((sender, now, Rc::downgrade(&call)));
         Some(call)
+    }
+}
+
+/// Calls that came in and have not said yet who they are, the oldest first.
+#[derive(Default)]
+pub struct UnfinishedCalls(VecDeque<(Weak<()>, AbortHandle)>);
+
+impl UnfinishedCalls {
+    /// `call` keeps what it is given until it knows who calls. If there are too many, the oldest one ends: an honest one is
+    /// done within a moment, and one that waits keeps nobody out.
+    pub fn start(&mut self, call: impl FnOnce(Rc<()>) -> AbortHandle) {
+        self.0.retain(|(place, _)| place.strong_count() > 0);
+        if self.0.len() >= MAX_UNFINISHED
+            && let Some((_, oldest)) = self.0.pop_front()
+        {
+            oldest.abort();
+        }
+        let place = Rc::new(());
+        self.0.push_back((Rc::downgrade(&place), call(place)));
     }
 }
 

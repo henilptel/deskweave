@@ -355,7 +355,14 @@ pub async fn connect_outgoing(
     };
 
     let stream = TlsStream::Server(tls_stream);
-    tokio::task::spawn_local(run_after_tls(ctx, stream, addr, peer_cert_der, target));
+    tokio::task::spawn_local(run_after_tls(
+        ctx,
+        stream,
+        addr,
+        peer_cert_der,
+        target,
+        None,
+    ));
     true
 }
 
@@ -364,18 +371,13 @@ pub async fn connect_outgoing(
     clippy::too_many_lines,
     reason = "one check after the other, each with its own line in the log"
 )]
-pub async fn handle_incoming(ctx: Rc<LinkContext>, stream: TcpStream, addr: SocketAddr) {
+pub async fn handle_incoming(
+    ctx: Rc<LinkContext>,
+    stream: TcpStream,
+    addr: SocketAddr,
+    place: Rc<()>,
+) {
     let ip = addr.ip().to_canonical();
-    if ctx
-        .registry
-        .borrow_mut()
-        .tcp_ip_limiter
-        .limited(ip, Instant::now())
-    {
-        debug!("rate-limiting incoming TCP connection from {ip}");
-        return;
-    }
-
     configure_tcp(&stream);
     let mut reader = BufReader::new(stream);
 
@@ -494,6 +496,7 @@ pub async fn handle_incoming(ctx: Rc<LinkContext>, stream: TcpStream, addr: Sock
         addr,
         peer_cert_der,
         Some((device_id, proto)),
+        Some(place),
     )
     .await;
 }
@@ -555,6 +558,7 @@ async fn run_after_tls(
     addr: SocketAddr,
     peer_cert_der: Vec<u8>,
     expected: Option<(String, u16)>,
+    place: Option<Rc<()>>,
 ) {
     #[cfg(feature = "kvm")]
     let lane_keys = export_lane_keys(&tls_stream, addr);
@@ -620,6 +624,7 @@ async fn run_after_tls(
             return;
         }
     };
+    drop(place);
 
     let pkt = match packet::decode(&line) {
         Ok(p) => p,
@@ -1124,7 +1129,7 @@ mod tests {
         let (ctx, id) = (it.ctx, it.id);
         let ours = it.ours.get_ref().0.local_addr().expect("our address");
         let local = tokio::task::LocalSet::new();
-        let link = run_after_tls(Rc::clone(&ctx), it.ours, it.addr, it.their_cert, None);
+        let link = run_after_tls(Rc::clone(&ctx), it.ours, it.addr, it.their_cert, None, None);
         local.spawn_local(link);
         let peer = async {
             let (read, mut write) = tokio::io::split(it.theirs);
@@ -1180,7 +1185,7 @@ mod tests {
         let ours = SockRef::from(it.ours.get_ref().0).set_send_buffer_size(10_000);
         let theirs = SockRef::from(it.theirs.get_ref().0).set_recv_buffer_size(10_000);
         ours.and(theirs).expect("small buffers");
-        let link = run_after_tls(Rc::clone(&ctx), it.ours, it.addr, it.their_cert, None);
+        let link = run_after_tls(Rc::clone(&ctx), it.ours, it.addr, it.their_cert, None, None);
         let task = tokio::task::spawn_local(link);
         let mut theirs = it.theirs;
         theirs.write_all(&hello(&id)).await.expect("write");
@@ -1861,7 +1866,7 @@ mod tests {
         sending.expect("a large buffer");
         let ours = it.ours.get_ref().0.as_raw_fd();
         let theirs = (SockRef::from(it.theirs.get_ref().0).try_clone()).expect("their socket");
-        let link = run_after_tls(Rc::clone(&ctx), it.ours, it.addr, it.their_cert, None);
+        let link = run_after_tls(Rc::clone(&ctx), it.ours, it.addr, it.their_cert, None, None);
         let link = tokio::task::spawn_local(link);
         let (read, mut write) = tokio::io::split(it.theirs);
         write.write_all(&hello(&id)).await.expect("write");

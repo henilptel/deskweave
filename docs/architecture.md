@@ -137,8 +137,10 @@ From TwinDesk `SECURITY.md` and KDE Connect `core/backends/lan/lanlinkprovider.c
   devices. The most for each: about 7 MB for the 64 KiB of input below, 1 MiB of a line that has not ended, a copied picture up to the
   size that is set (10 MB at first), 4 MiB that wait to be written, and four icons of 256 KB. A device that is not paired can hold 8 KiB of a
   line, and its certificate: with certificates of 60 KB, the 42 that there can be (`MAX_UNPAIRED_LINKS`) took 13 MB when measured, more than
-  the certificates alone. Calls that come in and are not done with their TLS handshake
-  have no common limit either, only the time they may take.
+  the certificates alone.
+- At most 256 calls that came in may be without an encrypted identity (`MAX_UNFINISHED`). One more ends the oldest of them, and refuses
+  nobody. So a device gets in while all places are taken: with calls from 250 addresses, each has half a second. All 256
+  took 7 MB when measured, and 21 MB with certificates of 60 KB.
 - For each link at most 4 MiB wait to be written, four of the largest packets there can be. If more waits, or for
   60 s there was no room for more, the link is lost (`MAX_WAITING`, `WRITE_WAIT`).
 - For each link at most 64 KiB of packets for the mouse and the keyboard wait until they are done, counted as they came (`MAX_UNDONE`).

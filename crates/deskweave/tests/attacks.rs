@@ -12,6 +12,8 @@ use common::peer::{
     raw_server_cfg_with,
 };
 use common::{DaemonGuard, DaemonOptions, WAIT_TIMEOUT, wait_until};
+#[cfg(target_os = "linux")]
+use deskweave::limits::MAX_UNFINISHED;
 use deskweave::packet::{self, Packet};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -286,6 +288,54 @@ fn oversized_identity_without_newline_closed() {
 fn silent_connection_closed_within_1_5s() {
     let a = DaemonGuard::start(DaemonOptions::default());
     send_raw_plaintext_expect_close(&a, b"");
+}
+
+/// Calls from `ip`, says who it is, and nothing more: the daemon waits for its part of the TLS handshake.
+#[cfg(target_os = "linux")]
+async fn half_a_call(daemon: &DaemonGuard, ip: [u8; 4]) -> TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket.bind(SocketAddr::from((ip, 0))).expect("bind");
+    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, daemon.tcp_port));
+    let mut tcp = socket.connect(target).await.expect("connect");
+    let id = format!("{:032x}", u32::from_be_bytes(ip));
+    let identity = packet::encode(&Packet::connection_identity(&id, "Peer", None));
+    // Who is refused may be gone already.
+    let _ = tcp.write_all(&identity).await;
+    tcp
+}
+
+/// Whether the daemon ends the call within `limit`.
+#[cfg(target_os = "linux")]
+async fn is_ended(tcp: &mut TcpStream, limit: Duration) -> bool {
+    let mut rest = tokio::io::sink();
+    let end = tokio::io::copy(tcp, &mut rest);
+    tokio::time::timeout(limit, end).await.is_ok()
+}
+
+// Only on Linux every address 127.x.y.z is there without a word.
+#[cfg(target_os = "linux")]
+#[test]
+fn unfinished_calls_keep_nobody_out() {
+    let daemon = DaemonGuard::start(DaemonOptions::default());
+    let id = "33333333333333333333333333333333";
+    let mut peer = RawLinkPeer::connect_and_pair(&daemon, id, "Peer");
+    rt().block_on(async {
+        let mut calls = Vec::new();
+        for n in 1..=MAX_UNFINISHED + 1 {
+            let [high, low] = u16::try_from(n).expect("small").to_be_bytes();
+            calls.push(half_a_call(&daemon, [127, 3, high, low]).await);
+        }
+        // Less than the time for a TLS handshake.
+        let soon = Duration::from_secs(3);
+        assert!(is_ended(&mut calls[0], soon).await, "it makes room");
+        let moment = Duration::from_millis(100);
+        for n in [1, MAX_UNFINISHED] {
+            assert!(!is_ended(&mut calls[n], moment).await, "{n} stays");
+        }
+        // While all places are taken.
+        assert!(!peer.is_closed(), "a link is no unfinished call");
+        peer.connect_again(&daemon);
+    });
 }
 
 #[test]

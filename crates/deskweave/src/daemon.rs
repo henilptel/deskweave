@@ -39,6 +39,7 @@ use crate::fsutil;
 use crate::identity;
 #[cfg(feature = "kvm")]
 use crate::kvm::service::KvmService;
+use crate::limits::UnfinishedCalls;
 use crate::link::{self, LinkContext};
 use crate::login::Login;
 #[cfg(feature = "mdns")]
@@ -547,6 +548,7 @@ async fn serve(
     );
 
     let pair_timer = Rc::clone(&link_ctx.registry.borrow().pair_timer);
+    let mut unfinished = UnfinishedCalls::default();
     loop {
         let limit = Some(link_ctx.pair_timeout);
         let ends = link_ctx.registry.borrow_mut().end_requests(limit);
@@ -570,8 +572,16 @@ async fn serve(
             tcp_accepted = tcp_listener.accept() => {
                 match tcp_accepted {
                     Ok((stream, addr)) => {
-                        let ctx = Rc::clone(&link_ctx);
-                        tokio::task::spawn_local(link::handle_incoming(ctx, stream, addr));
+                        let (ctx, ip) = (Rc::clone(&link_ctx), addr.ip().to_canonical());
+                        // First, so that one address cannot end the calls of all others.
+                        if ctx.registry.borrow_mut().tcp_ip_limiter.limited(ip, Instant::now()) {
+                            debug!("rate-limiting incoming TCP connection from {ip}");
+                            continue;
+                        }
+                        unfinished.start(|place| {
+                            let call = link::handle_incoming(ctx, stream, addr, place);
+                            tokio::task::spawn_local(call).abort_handle()
+                        });
                     }
                     Err(e) => {
                         debug!("TCP accept error: {e}");
