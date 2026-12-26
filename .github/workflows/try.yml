@@ -1,0 +1,34 @@
+name: try
+on:
+  push:
+    branches: ['try/04g-crl']
+permissions:
+  contents: read
+jobs:
+  gnome:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy: {fail-fast: false, matrix: {lines: [64, 128]}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - run: sudo apt-get update -q > /dev/null; sudo apt-get install -yq --no-install-recommends gnome-shell xwayland xvfb dbus procps python3-gi gir1.2-gtk-4.0 xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber dconf-gsettings-backend libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core | tail -1
+      - run: |
+          sed -i 's/^const COPIES: usize = 64;/const COPIES: usize = ${{ matrix.lines }};/' crates/deskweave/src/kvm/edge_portal.rs; grep "^const COPIES" crates/deskweave/src/kvm/edge_portal.rs
+      - run: cargo build --profile interop --locked -p deskweave 2>&1 | tail -1
+      - run: python3 clk/patch.py; for i in $(seq 600); do scripts/gnome-desktop-test.sh target/interop 2>&1 | grep "ANSWER\|FAIL\|exit code\|^[A-Z][A-Za-z]*Error" | head -5; done
+  gnome51:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy: {fail-fast: false, matrix: {lines: [64, 128]}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - run: |
+          sed -i 's/^const COPIES: usize = 64;/const COPIES: usize = ${{ matrix.lines }};/' crates/deskweave/src/kvm/edge_portal.rs; grep "^const COPIES" crates/deskweave/src/kvm/edge_portal.rs
+      - run: cargo build --profile interop --locked -p deskweave 2>&1 | tail -1
+      - run: |
+          python3 clk/patch.py
+          sed -i 's|  exec runuser -u tester -- /scripts/gnome-desktop-test.sh /weave|  for i in $(seq 600); do runuser -u tester -- /scripts/gnome-desktop-test.sh /weave \|\| true; done; exit|' scripts/newest-desktops.sh
+          grep -c "seq 600" scripts/newest-desktops.sh
+          LIMIT=17400 scripts/newest-desktops.sh gnome target/interop 2>&1 | grep "ANSWER\|FAIL\|exit code\|^[A-Z][A-Za-z]*Error"

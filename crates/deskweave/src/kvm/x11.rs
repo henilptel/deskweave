@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Derived from TwinDesk (GPL-3.0-only) @ 1004343: linux-helper/src/inject.c
+
+use std::cell::Cell;
+
+use log::debug;
+use x11rb::connection::Connection;
+use x11rb::errors::ReplyError;
+use x11rb::protocol::randr;
+use x11rb::protocol::xproto::{
+    BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ConnectionExt as _, KEY_PRESS_EVENT,
+    KEY_RELEASE_EVENT, KeyButMask, MOTION_NOTIFY_EVENT, Screen, Window,
+};
+use x11rb::protocol::xtest;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+
+use super::crossing::landing_point;
+use super::receiver::{
+    Edge, InjectOp, ScreenRect, ScrollAccum, evdev_button_to_x11, evdev_key_to_x11,
+};
+
+/// The keysym `Caps_Lock`.
+const CAPS_LOCK: u32 = 0xFFE5;
+
+/// After so many events the server is asked something, and what it said before is read.
+const ASK_AFTER: u32 = 1_000;
+
+pub(super) fn whole_screen(screen: &Screen) -> ScreenRect {
+    ScreenRect {
+        x: 0,
+        y: 0,
+        width: u32::from(screen.width_in_pixels),
+        height: u32::from(screen.height_in_pixels),
+    }
+}
+
+/// All monitors, or the whole `screen` as one where the server does not tell them.
+pub(super) fn monitors(conn: &RustConnection, root: Window, screen: ScreenRect) -> Vec<ScreenRect> {
+    let reply = randr::get_monitors(conn, root, true).ok();
+    let mut monitors: Vec<ScreenRect> = reply
+        .and_then(|cookie| cookie.reply().ok())
+        .into_iter()
+        .flat_map(|reply| reply.monitors)
+        .filter(|m| m.width > 0 && m.height > 0)
+        .map(|m| ScreenRect {
+            x: i32::from(m.x),
+            y: i32::from(m.y),
+            width: u32::from(m.width),
+            height: u32::from(m.height),
+        })
+        .collect();
+    if monitors.is_empty() {
+        monitors.push(screen);
+    }
+    monitors
+}
+
+#[derive(Debug)]
+pub struct X11Backend {
+    conn: RustConnection,
+    /// So many events since the server was asked.
+    unasked: Cell<u32>,
+    root: Window,
+    screen: ScreenRect,
+    rem_x: f64,
+    rem_y: f64,
+    scroll: ScrollAccum,
+    /// A tap of Caps Lock did not switch it, and it was so then. There is no second try before it has changed.
+    caps_failed: Option<bool>,
+}
+
+impl X11Backend {
+    pub fn open() -> Result<Self, String> {
+        let (conn, screen_num) =
+            RustConnection::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
+        let screen = conn
+            .setup()
+            .roots
+            .get(screen_num)
+            .ok_or_else(|| "X11 screen not found".to_owned())?;
+        let root = screen.root;
+        let screen_rect = whole_screen(screen);
+
+        let xt = xtest::get_version(&conn, 2, 1)
+            .map_err(|e| format!("XTest query failed: {e}"))?
+            .reply()
+            .map_err(|e| format!("XTest unavailable: {e}"))?;
+        debug!(
+            "kvm: X11 XTest {}.{} ready",
+            xt.major_version, xt.minor_version
+        );
+
+        Ok(Self {
+            conn,
+            unasked: Cell::new(0),
+            root,
+            screen: screen_rect,
+            rem_x: 0.0,
+            rem_y: 0.0,
+            scroll: ScrollAccum::new(),
+            caps_failed: None,
+        })
+    }
+
+    /// Queues one XTest event; [`Self::flush`] sends it.
+    fn fake(&self, event: u8, detail: u8, root: Window, x: i16, y: i16) -> Result<(), String> {
+        self.unasked.set(self.unasked.get() + 1);
+        xtest::fake_input(
+            &self.conn,
+            event,
+            detail,
+            x11rb::CURRENT_TIME,
+            root,
+            x,
+            y,
+            0,
+        )
+        .map(drop)
+        .map_err(|e| e.to_string())
+    }
+
+    fn flush(&self) -> Result<(), String> {
+        // The library remembers each event until it reads the answer to something later, and events have no answer.
+        if self.unasked.get() >= ASK_AFTER {
+            self.unasked.set(0);
+            self.read()?;
+            // Nobody waits for this one: it is read the next time.
+            self.conn.get_input_focus().map_err(|e| e.to_string())?;
+        }
+        self.conn.flush().map_err(|e| e.to_string())
+    }
+
+    /// Reads what has come, without waiting. Nothing else reads this connection; keyboard changes and errors would pile
+    /// up in it.
+    fn read(&self) -> Result<(), String> {
+        while self
+            .conn
+            .poll_for_event()
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn warp(&mut self, edge: Edge, position: f64) -> Result<(), String> {
+        self.read()?;
+        let monitors = monitors(&self.conn, self.root, self.screen);
+        let Some((x, y)) = landing_point(&monitors, edge, position) else {
+            return Ok(());
+        };
+        self.rem_x = 0.0;
+        self.rem_y = 0.0;
+        let to_i16 = |v: i32| i16::try_from(v).unwrap_or(if v < 0 { i16::MIN } else { i16::MAX });
+        self.fake(MOTION_NOTIFY_EVENT, 0, self.root, to_i16(x), to_i16(y))
+    }
+
+    fn move_rel(&mut self, dx: f64, dy: f64) -> Result<(), String> {
+        // Whole pixels now, the fraction with the next move.
+        let step = |rem: &mut f64, d: f64| {
+            let whole = (*rem + d).round();
+            *rem = *rem + d - whole;
+            whole.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+        };
+        let (x, y) = (step(&mut self.rem_x, dx), step(&mut self.rem_y, dy));
+        if (x, y) == (0, 0) {
+            return Ok(());
+        }
+        self.fake(MOTION_NOTIFY_EVENT, 1, x11rb::NONE, x, y)
+    }
+
+    fn wheel_clicks(&self, clicks: &[u8]) -> Result<(), String> {
+        for &btn in clicks {
+            self.fake(BUTTON_PRESS_EVENT, btn, x11rb::NONE, 0, 0)?;
+            self.fake(BUTTON_RELEASE_EVENT, btn, x11rb::NONE, 0, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Taps Caps Lock if it is not `on` as it should be.
+    fn caps_lock(&mut self, on: bool) -> Result<(), String> {
+        let text = |e: ReplyError| e.to_string();
+        let was = self.caps_is_on().map_err(text)?;
+        self.caps_failed = self.caps_failed.filter(|at| *at == was);
+        if was == on || self.caps_failed.is_some() {
+            return Ok(());
+        }
+        if let Some(key) = self.caps_lock_key().map_err(text)? {
+            self.fake(KEY_PRESS_EVENT, key, x11rb::NONE, 0, 0)?;
+            self.fake(KEY_RELEASE_EVENT, key, x11rb::NONE, 0, 0)?;
+            self.caps_failed = (self.caps_is_on().map_err(text)? == was).then_some(was);
+        }
+        Ok(())
+    }
+
+    fn caps_is_on(&self) -> Result<bool, ReplyError> {
+        let pointer = self.conn.query_pointer(self.root)?.reply()?;
+        Ok(pointer.mask.contains(KeyButMask::LOCK))
+    }
+
+    /// The key that switches Caps Lock when it is pressed alone. The user may have made Ctrl or Escape of the usual
+    /// one, and Caps Lock of another. `None` also while somebody here holds it.
+    fn caps_lock_key(&self) -> Result<Option<u8>, ReplyError> {
+        // As many keys for each modifier: first those of Shift, then those of Lock. 0: no key.
+        let modifiers = self.conn.get_modifier_mapping()?.reply()?;
+        let count = usize::from(modifiers.keycodes_per_modifier());
+        let held = self.conn.query_keymap()?.reply()?.keys;
+        for &key in modifiers.keycodes.iter().skip(count).take(count) {
+            if key == 0 || held[usize::from(key / 8)] & (1 << (key % 8)) != 0 {
+                continue;
+            }
+            let means = self.conn.get_keyboard_mapping(key, 1)?.reply()?.keysyms;
+            if means.first() == Some(&CAPS_LOCK) {
+                return Ok(Some(key));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Injects one operation. An error means the X connection is gone.
+    pub fn apply(&mut self, op: InjectOp) -> Result<(), String> {
+        match op {
+            InjectOp::Warp { edge, position } => self.warp(edge, position)?,
+            InjectOp::Move { dx, dy } => self.move_rel(dx, dy)?,
+            InjectOp::Button { code, pressed } => {
+                let Some(btn) = evdev_button_to_x11(code) else {
+                    debug!("kvm: ignoring an unmapped button");
+                    return Ok(());
+                };
+                let event = if pressed {
+                    BUTTON_PRESS_EVENT
+                } else {
+                    BUTTON_RELEASE_EVENT
+                };
+                self.fake(event, btn, x11rb::NONE, 0, 0)?;
+            }
+            InjectOp::Key { code, pressed } => {
+                let Some(key) = evdev_key_to_x11(code) else {
+                    debug!("kvm: ignoring an out-of-range key");
+                    return Ok(());
+                };
+                let event = if pressed {
+                    KEY_PRESS_EVENT
+                } else {
+                    KEY_RELEASE_EVENT
+                };
+                self.fake(event, key, x11rb::NONE, 0, 0)?;
+            }
+            // The X server repeats a held key itself.
+            InjectOp::KeyRepeat { .. } => {}
+            InjectOp::Scroll { axis, v120 } => {
+                let clicks = self.scroll.add_v120(axis, v120);
+                self.wheel_clicks(&clicks)?;
+            }
+            InjectOp::ScrollSmooth { axis, value } => {
+                let clicks = self.scroll.add_smooth(axis, value);
+                self.wheel_clicks(&clicks)?;
+            }
+            InjectOp::CapsLock { on } => self.caps_lock(on)?,
+        }
+        self.flush()
+    }
+
+    /// Waits until the server has read everything. It can drop what it has not read when we
+    /// disconnect, and then a key whose release was in there stays down.
+    pub fn shutdown(self) {
+        if let Err(e) = self.conn.sync() {
+            debug!("kvm x11: the last input may be lost: {e}");
+        }
+    }
+
+    pub fn clear_scroll(&mut self) {
+        self.scroll.clear();
+        self.rem_x = 0.0;
+        self.rem_y = 0.0;
+    }
+}
