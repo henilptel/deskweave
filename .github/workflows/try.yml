@@ -1,5 +1,5 @@
 name: try
-on: {push: {branches: ['try/letters2']}}
+on: {push: {branches: ['try/letters4']}}
 permissions: {contents: read}
 jobs:
   order:
@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: ["portal:sign", "portal:what"]
+        set: ["portal:empty"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
@@ -18,5 +18,5 @@ jobs:
           dpkg -l | grep -E 'libmutter-14-0|gnome-shell ' | awk '{print "RES VERSION", $2, $3}'
           sudo modprobe uinput; sudo chmod 666 /dev/uinput; mkdir -p bin; touch bin/deskweave
       - run: |
-          case '${{ matrix.set }}' in *what*) n=1;; *keep-disable-eis*) n=10;; *) n=3;; esac
+          n=3
           try/order.sh '${{ matrix.set }}' $n
