@@ -11,7 +11,6 @@ def until(what, is_, limit):
         time.sleep(3)
     raise SystemExit("RES no " + what)
 until("ssh", lambda: ssh("true").returncode == 0, 300)
-print(ssh("sudo cloud-init status --wait; tail -5 /var/log/cloud-init-output.log", 1500).stdout[-1500:])
 until("session", lambda: "gnome-shell" in ssh("pgrep -u tester -a gnome-shell").stdout, 180)
 print(ssh("pgrep -u tester -a gnome-shell; loginctl; dpkg -l | grep -E 'libmutter-14-0|gnome-shell |linux-image'").stdout)
 qmp = socket.socket(socket.AF_UNIX); qmp.connect("qmp"); io = qmp.makefile("rw")

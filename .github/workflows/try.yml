@@ -5,7 +5,7 @@ jobs:
   whole:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    strategy: {fail-fast: false, matrix: {end: [lock, quit, lock4, lock-inside], strict: ['0', '165']}}
+    strategy: {fail-fast: false, matrix: {end: [lock], strict: ['165']}}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
@@ -35,11 +35,6 @@ jobs:
                 Environment=MALLOC_PERTURB_=${{ matrix.strict }}
                 ExecStart=
                 ExecStart=/usr/bin/gnome-shell --unsafe-mode
-          runcmd:
-            - apt-get update -qq
-            - DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o Dpkg::Options::=--force-confold --no-install-recommends gdm3 gnome-shell gnome-session gnome-session-bin xwayland dbus-user-session xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber python3-gi gir1.2-gtk-4.0 libei1 dconf-gsettings-backend dconf-cli libglib2.0-bin fonts-dejavu-core adwaita-icon-theme libgl1-mesa-dri linux-modules-extra-virtual
-            - systemctl set-default graphical.target
-            - systemctl restart gdm3
           X
           sed -i 's/^          //' user-data; cloud-localds seed.img user-data
       - run: |
@@ -47,6 +42,10 @@ jobs:
             -netdev user,id=n,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=n -qmp unix:qmp,server=on,wait=off -serial file:console -daemonize -pidfile pid
           sleep 40
           for n in $(seq 40); do scp -q -r -i key -P 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null try tester@127.0.0.1: && break; sleep 5; done
+          G="ssh -q -i key -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null tester@127.0.0.1"
+          $G 'cloud-init status --wait; sudo apt-get update -qq; export DEBIAN_FRONTEND=noninteractive; I="sudo -E apt-get install -y -qq -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef --no-install-recommends"
+            $I gdm3 gnome-shell gnome-session gnome-session-bin xwayland dbus-user-session xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber python3-gi gir1.2-gtk-4.0 libei1 dconf-gsettings-backend dconf-cli libglib2.0-bin fonts-dejavu-core adwaita-icon-theme libgl1-mesa-dri > log 2>&1; echo "installed $?"; tail -5 log
+            $I linux-modules-extra-$(uname -r) > log2 2>&1; echo "modules $?"; sudo modprobe virtio-gpu; ls -l /dev/dri; sudo systemctl daemon-reload; sudo systemctl set-default graphical.target; sudo systemctl restart gdm3; sleep 5; systemctl status gdm3 --no-pager | head -12'
           python3 -u try/host.py ${{ matrix.end }} ${{ matrix.strict }} || true
           ssh -q -i key -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null tester@127.0.0.1 'journalctl --user -b --no-pager | grep -v GeoClue | tail -40; sudo journalctl -b -u gdm3 --no-pager | tail -15; systemctl --user status "org.gnome.Shell@wayland.service" --no-pager | head -20' | cut -c1-220
           tail -5 console
