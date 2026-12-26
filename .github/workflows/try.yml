@@ -36,12 +36,3 @@ jobs:
         run: |
           sudo modprobe vgem || { sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" && sudo modprobe vgem; }
           GROUP=${{ matrix.group }} LIMIT=1800 try/kde.sh bin 10
-  mac:
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with: {persist-credentials: false}
-      - run: rustup show active-toolchain || rustup show active-toolchain
-      - run: |
-          cargo test -p deskweave --locked --lib kvm:: 2>&1 | grep -E '^test result|FAILED|^error|panicked|^warning' | sed 's/^/RES mac /'
