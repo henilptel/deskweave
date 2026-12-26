@@ -610,14 +610,14 @@ class ByPortal(Ei):
         self.session = made["session_handle"]
         return self.portal("ConnectToEIS", "(oa{sv})", self.session, {}, fds=True)
 
-    def barriers(self, some=True):
+    def barriers(self):
         got = self.ask("GetZones", "(oa{sv})", self.session, {})
         w, h, x, y = max(got["zones"], key=lambda z: z[2])
         line = {"barrier_id": GLib.Variant("u", 1), "position": GLib.Variant("(iiii)", (x + w, y, x + w, y + h - 1))}
         zones = got["zone_set"]
         ByPortal.count += 1
         token = f"try{ByPortal.count}"
-        self.portal("SetPointerBarriers", "(oa{sv}aa{sv}u)", self.session, {"handle_token": GLib.Variant("s", token)}, [line] if some else [], zones)
+        self.portal("SetPointerBarriers", "(oa{sv}aa{sv}u)", self.session, {"handle_token": GLib.Variant("s", token)}, [line], zones)
         time.sleep(0.5)
 
     def do(self, method, *args):
@@ -638,9 +638,6 @@ class ShellHand(Mouse):
         now = "imports.gi.GLib.get_monotonic_time()"
         if method == "NotifyPointerMotionRelative":
             js(f"global._hand.notify_relative_motion({now}, {args[0]}, {args[1]}); 1")
-        elif method == "NotifyKeyboardKeycode":
-            js("global._keys ??= imports.gi.Clutter.get_default_backend().get_default_seat().create_virtual_device(imports.gi.Clutter.InputDeviceType.KEYBOARD_DEVICE); "
-               f"global._keys.notify_key({now}, {args[0]}, imports.gi.Clutter.KeyState.{'PRESSED' if args[1] else 'RELEASED'}); 1")
         elif method == "NotifyPointerButton":
             js(f"global._hand.notify_button({now}, 1, imports.gi.Clutter.ButtonState.{'PRESSED' if args[1] else 'RELEASED'}); 1")
         else:
@@ -657,6 +654,8 @@ class Control(ByPortal):
             return self.bus.call_with_unix_fd_list_sync(*to, method, body, None, 0, 10000, None, None)[1]
         return self.bus.call_sync(*to, method, body, None, 0, 10000, None).unpack()
 
+    token = None
+
     def __init__(self):
         v = GLib.Variant
         flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
@@ -666,7 +665,10 @@ class Control(ByPortal):
         self.bus.signal_subscribe(None, "org.freedesktop.portal.Session", "Closed", None, None, 0, lambda *a: self.ended.append(1))
         ByPortal.count += 1
         self.session = self.ask("CreateSession", "(a{sv})", {"session_handle_token": v("s", f"s{ByPortal.count}")})["session_handle"]
-        self.ask("SelectDevices", "(oa{sv})", self.session, {"types": v("u", 3)})
+        options = {"types": v("u", 3), "persist_mode": v("u", 2)}
+        if Control.token:
+            options["restore_token"] = v("s", Control.token)
+        self.ask("SelectDevices", "(oa{sv})", self.session, options)
         known = {w[0] for w in windows()}
 
         def yes():
@@ -674,11 +676,13 @@ class Control(ByPortal):
             wait("question", asks, 20)
             time.sleep(1)
             title, x, y, w, _h = asks()
+            log("question", asks())
             for place in (x + w - 80, y + 157), (x + w - 40, y + 24):
                 hand.to(*place)
                 hand.click()
                 time.sleep(0.4)
-        self.ask("Start", "(osa{sv})", self.session, "", {}, answer=yes)
+        had = Control.token
+        Control.token = self.ask("Start", "(osa{sv})", self.session, "", {}, answer=(lambda: None) if had else yes).get("restore_token")
         fds = self.portal("ConnectToEIS", "(oa{sv})", self.session, {}, fds=True)
         self.ei = ctypes.CDLL("libei.so.1")
         for name in "ei_event_get_device", "ei_new_sender", "ei_get_event", "ei_event_get_seat", "ei_seat_ref":
@@ -695,6 +699,40 @@ class Control(ByPortal):
 
 def orange():
     return js("[global._signs, Main.panel.statusArea.screenSharing.visible].join('/')")
+
+
+def endings():
+    """The same end again and again, without a new keyboard map."""
+    global hand
+    how = VARIANT.split(":")[1]
+    shell = boot(["us"])
+    hand = globals()["mouse"] = ShellHand()
+    n, why, signs = 0, "", []
+    look = lambda: js("(() => { const s = Main.panel.statusArea.screenSharing; return [global._signs, s.visible, s._handles ? [...s._handles].length : '-', s.mapped, s.opacity].join('/'); })()")
+    try:
+        for n in range(60):
+            one = Control()
+            if n == 0:
+                signs.append(look())
+            if how.startswith("eis"):
+                one.over = True; one.thread.join(); one.ei.ei_unref(one.ctx)
+            if how == "eis-wait-close":
+                time.sleep(1)
+            if how.endswith("quit"):
+                one.bus.close_sync(None)
+            elif how != "stays":
+                one.do("Close")
+            if n == 0:
+                for _ in range(6):
+                    time.sleep(1); signs.append(look())
+            time.sleep(0.5)
+            js("1")
+            n += 1
+    except (GLib.Error, RuntimeError) as e:
+        why = str(e)[:90]
+    time.sleep(1)
+    code = shell.poll()
+    res("ENDINGS", VARIANT, os.environ.get("MALLOC_PERTURB_") and "strict" or "plain", "ALIVE" if code is None else f"CRASHED {code}", "after", n, why, signs)
 
 
 def control():
@@ -737,101 +775,6 @@ def control():
         say("STOPPED", str(e)[:120])
     code = shell.poll()
     res("CONTROL", VARIANT, os.environ.get("MALLOC_PERTURB_") and "strict" or "plain", "ALIVE" if code is None else f"CRASHED {code}", *note)
-
-
-def real():
-    """Weave itself, that only controls: no other session has ever been open in this GNOME."""
-    global hand
-    how = VARIANT.split(":")[1]
-    shell = boot(["us", "de", "fr", "pl"])
-    note = []
-    say = lambda *a: note.append(a)
-    hand = globals()["mouse"] = ShellHand()
-
-    def yes(limit=20, link=lambda: True):
-        asks = lambda: next((w for w in windows() if "Capture" in w[0]), None)
-        end = time.monotonic() + limit
-        while not asks():
-            soft(link)
-            if time.monotonic() > end:
-                raise RuntimeError("no question")
-            time.sleep(0.2)
-        time.sleep(1)
-        title, x, y, w, _h = asks()
-        for place in (x + w - 80, y + 123), (x + w - 40, y + 24):
-            hand.to(*place)
-            hand.click()
-            time.sleep(0.4)
-        wait("end of the question", lambda: not asks())
-        time.sleep(1)
-
-    def crosses(x=1200, y=650):
-        hand.to(x, y)
-        time.sleep(0.7)
-        hand.push()
-        good = comes(driving, 3)
-        hand.rest()
-        return good
-    try:
-        env = {name: js(f"imports.gi.GLib.getenv('{name}')") or "" for name in ("DISPLAY", "XAUTHORITY")}
-        env["WAYLAND_DISPLAY"] = "wayland-try"
-        env_b = far_side()
-        a, b = Daemon("A", 1826, **env), Daemon("B", 1827, **env_b)
-        id_a, id_b, linked = pair(a, b)
-        b.cli("allow", id_a, "be-controlled")
-        b.cli("kvm", "place", id_a, "left"); a.cli("kvm", "place", id_b, "right")
-        a.cli("allow", id_b, "control")
-        yes(30, linked)
-        wait("link", lambda: soft(linked), 30); time.sleep(1)
-        typed = Window("typing-b", **env_b)
-        say("crosses", crosses()); go_home()
-        if how == "off":
-            a.cli("pause", "on"); time.sleep(2)
-            say("changes", *changes(shell, 20))
-            a.cli("pause", "off"); yes(30, linked)
-            say("crosses", crosses()); go_home()
-        elif how == "off5":
-            for _ in range(5):
-                a.cli("pause", "on"); time.sleep(1.5)
-                a.cli("pause", "off"); yes(30, linked)
-            say("crosses", crosses()); go_home()
-        elif how == "off-away":
-            say("away", crosses())
-            since = time.monotonic()
-            a.cli("pause", "on")
-            hand.by(-20, 0); before = hand.where()
-
-            def moves():
-                hand.by(-9, 0)
-                return hand.where() != before
-            say("the mouse is home", comes(moves, 5), "after ms", round((time.monotonic() - since) * 1000))
-            time.sleep(1)
-        elif how == "keymap-away":
-            say("away", crosses())
-            for i in 3, 0, 3:
-                activate(i); time.sleep(0.5)
-                typed.empty()
-                for down in True, False:
-                    hand.do("NotifyKeyboardKeycode", "(ub)", 30, down); time.sleep(0.05)
-                time.sleep(0.4)
-                say("typed there", typed.text(), "still away", driving())
-            go_home(); say("came home", not driving())
-        elif how == "screen":
-            screens(2); yes(30, linked)
-            say("crosses at the new edge", crosses(2500, 400)); go_home()
-        elif how == "quit":
-            a.process.terminate(); a.process.wait(10); time.sleep(2)
-        elif how == "killed":
-            a.process.kill(); a.process.wait(10); time.sleep(2)
-        say("changes", *changes(shell, 20))
-        if how in ("off", "off5", "keymap-away"):
-            say("crosses", crosses()); go_home()
-        if how == "screen":
-            say("crosses", crosses(2500, 400)); go_home()
-    except (GLib.Error, RuntimeError, OSError) as e:
-        say("STOPPED", str(e)[:150])
-    code = shell.poll()
-    res("REAL", VARIANT, os.environ.get("MALLOC_PERTURB_") and "strict" or "plain", "ALIVE" if code is None else f"CRASHED {code}", *note)
 
 
 def relock():
@@ -990,28 +933,6 @@ def second():
                 say("changes", *changes(shell, 20)); say("the next captures", two.captures())
             else:
                 say("changes", *changes(shell, 20))
-        elif what == "empty":
-            context = GLib.MainContext.default()
-
-            def edge():
-                while context.iteration(False):
-                    pass
-                one.told.clear()
-                moves = one.seen.count(300)
-                took = one.captures()
-                while context.iteration(False):
-                    pass
-                return f"took {took}, Activated {sum(m == 'Activated' for _, m in one.told)}, motions {one.seen.count(300) - moves}"
-            say("before", edge())
-            for n in range(5):
-                one.barriers(False); time.sleep(0.5)
-                say(n + 1, "empty:", edge())
-                time.sleep(3)
-                if n == 2:
-                    say("changes", *changes(shell, 1))
-                one.barriers(True); time.sleep(0.5)
-                say(n + 1, "set again:", edge())
-            say("changes", *changes(shell, 20)); say("then", edge())
         elif what == "sign":
             look = lambda: js("(() => { const p = Main.panel.statusArea, r = p.quickSettings._remoteAccess, s = p.screenSharing, out = [global._signs]; for (const i of [r, s]) out.push(i ? [i.visible, i._indicator?.visible, i._sharedIndicator?.visible, i._handles ? [...i._handles].length : '-'].join('/') : 'none'); return out.join(' '); })()")
             say("with the hand", look())
@@ -1071,8 +992,8 @@ def second():
 
 
 def main():
-    if VARIANT.startswith("real:"):
-        return real()
+    if VARIANT.startswith("end:"):
+        return endings()
     if VARIANT.startswith("rd:"):
         return control()
     if VARIANT.startswith("relock:"):
