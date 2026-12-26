@@ -1,0 +1,62 @@
+name: try
+on:
+  push:
+    branches: ["try/**"]
+permissions:
+  contents: read
+env:
+  SEED: "1226"
+  MINUTES: "300"
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        desktop: [x11, kde]
+    env:
+      DESKTOP: ${{ matrix.desktop }}
+      SCRIPT: long-run.py
+      OUT: /tmp/out
+      MORE: wl-clipboard xclip iptables
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain || rustup show active-toolchain
+      - run: sudo rm -f /var/lib/man-db/auto-update; sudo apt-get update -o Acquire::Retries=3
+      - if: matrix.desktop == 'x11'
+        run: sudo apt-get install -y --no-install-recommends xvfb xclip i3lock dbus libxtst6
+      - if: matrix.desktop == 'gnome'
+        run: sudo apt-get install -y --no-install-recommends gnome-shell xwayland xvfb dbus procps python3-gi gir1.2-gtk-4.0 xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber dconf-gsettings-backend libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core xclip python3-dbusmock libxtst6
+      - if: matrix.desktop == 'kde'
+        run: sudo modprobe vgem || { sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" && sudo modprobe vgem; }
+      - run: cargo build --release --locked -p deskweave
+      - timeout-minutes: 335
+        run: |
+          mkdir -p $OUT; export LIMIT=$((MINUTES * 60 + 900))
+          if [ $DESKTOP = gnome ]; then export LEAVE_OUT=""; fi
+          case $DESKTOP in
+          x11)
+            mkdir /tmp/try && TRY_DIR=/tmp/try timeout $LIMIT dbus-run-session -- /usr/bin/python3 -Bu scripts/long-run.py target/release $MINUTES ;;
+          gnome)
+            # GNOME locks only where a login manager answers. These two are pretended, on a bus of their own.
+            export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/system-bus
+            dbus-daemon --session --address=$DBUS_SYSTEM_BUS_ADDRESS --fork
+            g=org.gnome.DisplayManager
+            python3=/usr/bin/python3
+            $python3 -m dbusmock --system --template logind > $OUT/logind.txt 2>&1 &
+            $python3 -m dbusmock --system $g /org/gnome/DisplayManager/Manager $g.Manager > $OUT/gdm.txt 2>&1 &
+            gdbus wait --system --timeout 20 org.freedesktop.login1
+            gdbus wait --system --timeout 20 $g
+            gdbus call --system --dest $g --object-path /org/gnome/DisplayManager/Manager --method org.freedesktop.DBus.Mock.AddProperty $g.Manager Version "<'46.0'>"
+            scripts/gnome-desktop-test.sh target/release $MINUTES ;;
+          kde) scripts/kde-desktop-test.sh target/release $MINUTES ;;
+          esac
+      - if: always()
+        run: sudo chmod -R a+rX /tmp/out; ls -l /tmp/out; cat /tmp/out/table.txt; tail -n 200 /tmp/out/actions.csv | cut -c1-200
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.desktop }}
+          path: /tmp/out
+          retention-days: 10
