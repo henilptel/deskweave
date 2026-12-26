@@ -7,23 +7,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { g: 46, v: both, m: lay, n: 2 }
-          - { g: 46, v: one, m: lay, n: 2 }
-          - { g: 46, v: both, m: dead, n: 2 }
-          - { g: 46, v: one, m: dead, n: 1 }
-          - { g: 51, v: both, m: lay three, n: 1 }
+        g: [46]
+        v: [both, alone]
+        m: [dead]
+        n: [5]
+        k: [1, 2]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with: { persist-credentials: false }
+        with: { persist-credentials: false, fetch-depth: 0 }
       - env: { V: '${{ matrix.v }}', M: '${{ matrix.m }}', G: '${{ matrix.g }}', N: '${{ matrix.n }}' }
         run: |
           set +e
           sudo rm -f /var/lib/man-db/auto-update; sudo apt-get update -q > /dev/null
           [ $G = 46 ] && sudo apt-get install -yq --no-install-recommends gnome-shell xwayland xvfb dbus procps python3-gi gir1.2-gtk-4.0 xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber dconf-gsettings-backend libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core gdb | tail -1
           if [ $V = one ]; then sed -i 's/^const COPIES: usize = 64;/const COPIES: usize = 1;/' crates/deskweave/src/kvm/edge_portal.rs; fi
+          if [ $V = alone ]; then git checkout -q 919f4452 -- crates Cargo.lock Cargo.toml; fi
+          grep -c "fn turn_off" crates/deskweave/src/kvm/edge_portal.rs
           grep "const COPIES" crates/deskweave/src/kvm/edge_portal.rs
           cargo build --profile interop --locked -p deskweave 2>&1 | tail -1
           mkdir bins; cp target/interop/deskweave target/interop/deskweaved bins/

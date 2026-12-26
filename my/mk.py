@@ -141,7 +141,7 @@ def mine(far):
             time.sleep(0.5)
             got = [out(1280, y) for y in (5, 20)]
             dead += got.count(False)
-            log(i, got)
+            log('RESULT', i, got)
             below += bool(out(1280, 300))
         log("RESULT dead place:", dead, "of", 2 * n, "dead beside the bar; at 300 px over", below, "of", n)
     if "seam" in MORE:
