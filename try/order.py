@@ -762,6 +762,15 @@ def second():
                 say("changes", *changes(shell, 20)); say("the next captures", two.captures())
             else:
                 say("changes", *changes(shell, 20))
+        elif what == "sign":
+            look = lambda: js("(() => { const p = Main.panel.statusArea, r = p.quickSettings._remoteAccess, s = p.screenSharing, out = [global._signs]; for (const i of [r, s]) out.push(i ? [i.visible, i._indicator?.visible, i._sharedIndicator?.visible, i._handles ? [...i._handles].length : '-'].join('/') : 'none'); return out.join(' '); })()")
+            say("with the hand", look())
+            call(REMOTE, hand.session if hasattr(hand, "session") else hand.path, REMOTE + ".Session", "Stop"); time.sleep(0.5)
+            say("the hand gone", look())
+            one.do("Disable"); time.sleep(0.5); say("disabled", look())
+            one.over = True; one.thread.join(); one.ei.ei_unref(one.ctx); time.sleep(0.5); say("EIS gone", look())
+            one.bus.close_sync(None); time.sleep(0.5); say("all gone", look())
+            globals()["hand"] = Mouse(); say("a hand", look())
         elif what == "what":
             context = GLib.MainContext.default()
 
@@ -773,7 +782,8 @@ def second():
                 while time.monotonic() < end:
                     context.iteration(False); time.sleep(0.002)
                 both = sorted(one.story + [(t, "BUS " + m) for t, m in one.told])
-                res("WHAT", name, "|", *[f"{round((t - began) * 1000)} {m};" for t, m in both])
+                res("WHAT", name, "| keymaps", keymaps(), "| thread", one.thread.is_alive(), "| seen", len(one.seen), one.seen[-4:], "|", *[f"{round((t - began) * 1000)} {m};" for t, m in both])
+            tell("nothing", lambda: 1)
             for _ in range(3):
                 tell("new keymap", lambda: activate(3)); tell("new keymap back", lambda: activate(0))
             tell("a second screen comes", lambda: screens(2)); tell("a new keymap then", lambda: activate(3)); tell("the second screen goes", lambda: screens(1))
