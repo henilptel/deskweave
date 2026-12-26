@@ -221,9 +221,13 @@ impl Files {
         let sending = self.send_files(id, &device, items, bytes, &mut unsaved, &guard);
         let result = sending.await;
         if result.is_err() {
-            // The one before it may have arrived. Then it counts.
+            // The one before it may have arrived. Then it counts. The error stays that of this one.
             let answer = self.is_answered(id, &mut unsaved);
+            let name = self.state.borrow_mut().batch(id).map(|b| b.name.clone());
             let _ = tokio::time::timeout(self.limits.timeout, answer).await;
+            if let (Some(name), Some(batch)) = (name, self.state.borrow_mut().batch(id)) {
+                batch.name = name;
+            }
         }
         let mut state = self.state.borrow_mut();
         match result {
@@ -316,7 +320,7 @@ impl Files {
                 let content = self.send_content(id, to, packet, content, buffer, wait, guard);
                 // The answer to the one before it comes meanwhile: to wait for it first would cost a way
                 // there and back for each file. But never are two of them open.
-                let before = async { self.named(id, self.is_answered(id, unsaved).await) };
+                let before = self.is_answered(id, unsaved);
                 let mut stream;
                 ((), (stream, buffer)) = tokio::try_join!(before, content)?;
                 // But a file from a cloud drive can need minutes. Then this one ends first.
@@ -351,7 +355,7 @@ impl Files {
                 Ok(next) => next,
                 Err(_) => {
                     self.now_at(id, following.unwrap_or_default());
-                    let before = async { self.named(id, self.is_answered(id, unsaved).await) };
+                    let before = self.is_answered(id, unsaved);
                     tokio::try_join!(before, async { Ok(opening.await) })?.1
                 }
             };
@@ -359,30 +363,20 @@ impl Files {
         self.set_saving(id, unsaved.is_some());
         let last = self.is_answered(id, unsaved).await;
         self.set_saving(id, false);
-        self.named(id, last)
+        last
     }
 
-    /// The error is about this file, and not about the one that moves now.
-    fn named(&self, id: u64, answer: Result<(), (String, Reason)>) -> Result<(), Reason> {
-        answer.map_err(|(name, why)| {
-            self.now_at(id, name);
-            why
-        })
-    }
-
-    /// Waits until the device has said that this file is saved, if there is one, and counts it. If it was not saved: its
-    /// name, and why.
-    async fn is_answered(
-        &self,
-        id: u64,
-        unsaved: &mut Option<Unsaved>,
-    ) -> Result<(), (String, Reason)> {
+    /// Waits until the device has said that this file is saved, if there is one, and counts it. An error is about this
+    /// file, and not about the one that moves now.
+    async fn is_answered(&self, id: u64, unsaved: &mut Option<Unsaved>) -> Result<(), Reason> {
         let Some(file) = unsaved.as_mut() else {
             return Ok(());
         };
         let answer = is_saved(&mut file.stream, self.folder_wait).await;
-        let name = unsaved.take().map(|file| file.name).unwrap_or_default();
-        answer.map_err(|why| (name, why))?;
+        if let (Err(_), Some(file)) = (&answer, unsaved.take()) {
+            self.now_at(id, file.name);
+        }
+        answer?;
         if let Some(batch) = self.state.borrow_mut().batch(id) {
             batch.files_done += 1;
         }
