@@ -3,36 +3,67 @@ on: push
 permissions: {}
 env: { CARGO_TERM_COLOR: never }
 jobs:
-  t:
-    strategy:
-      fail-fast: false
-      matrix:
-        g: [46]
-        v: [both, one]
-        m: [lay quick same]
-        n: [5]
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with: { persist-credentials: false, fetch-depth: 0 }
-      - env: { V: '${{ matrix.v }}', M: '${{ matrix.m }}', G: '${{ matrix.g }}', N: '${{ matrix.n }}' }
+        with: { persist-credentials: false }
+      - run: |
+          for n in 64 1; do
+            sed -i "s/^const COPIES: usize = [0-9]*;/const COPIES: usize = $n;/" crates/deskweave/src/kvm/edge_portal.rs
+            grep "^const COPIES" crates/deskweave/src/kvm/edge_portal.rs
+            cargo build --profile interop --locked -p deskweave 2>&1 | tail -1
+            mkdir -p out/$n; cp target/interop/deskweave target/interop/deskweaved out/$n/
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: { name: p, path: out, retention-days: 3 }
+  t:
+    needs: build
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include:
+          - { s: old, l: 1, p: b, y: 5, g: 0.3 }
+          - { s: old, l: 1, p: b, y: 5, g: 5 }
+          - { s: old, l: 1, p: b, y: 400, g: 0.3 }
+          - { s: old, l: 1, p: b, y: 400, g: 5 }
+          - { s: one, l: 1, p: b, y: 5, g: 0.3 }
+          - { s: one, l: 1, p: b, y: 5, g: 5 }
+          - { s: one, l: 1, p: b, y: 400, g: 0.3 }
+          - { s: one, l: 1, p: b, y: 400, g: 5 }
+          - { s: one, l: 64, p: b, y: 5, g: 0.3 }
+          - { s: one, l: 64, p: b, y: 5, g: 5 }
+          - { s: goes, l: 1, p: b, y: 5, g: 0.3 }
+          - { s: goes, l: 1, p: b, y: 400, g: 0.3 }
+          - { s: two, l: 64, p: b, y: 5, g: 1 }
+          - { s: two, l: 1, p: b, y: 5, g: 1 }
+          - { s: one, l: 64, p: a, y: 5, g: 1 }
+          - { s: one, l: 1, p: a, y: 5, g: 1 }
+          - { s: two, l: 64, p: a, y: 5, g: 1 }
+          - { s: one, l: 64, p: c, y: 5, g: 1 }
+          - { s: one, l: 1, p: c, y: 5, g: 1 }
+          - { s: two, l: 64, p: c, y: 5, g: 1 }
+          - { s: old, l: 1, p: a, y: 5, g: 1 }
+          - { s: old, l: 1, p: c, y: 5, g: 1 }
+    name: t ${{ matrix.s }} ${{ matrix.l }} ${{ matrix.p }} ${{ matrix.y }} ${{ matrix.g }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: { name: p, path: all }
+      - env: { START_: '${{ matrix.s }}', PLACE_: '${{ matrix.p }}', L: '${{ matrix.l }}', Y_: '${{ matrix.y }}', GAP_: '${{ matrix.g }}' }
         run: |
           set +e
           sudo rm -f /var/lib/man-db/auto-update; sudo apt-get update -q > /dev/null
-          [ $G = 46 ] && sudo apt-get install -yq --no-install-recommends gnome-shell xwayland xvfb dbus procps python3-gi gir1.2-gtk-4.0 xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber dconf-gsettings-backend libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core gdb | tail -1
-          if [ $V = one ]; then sed -i 's/^const COPIES: usize = 64;/const COPIES: usize = 1;/' crates/deskweave/src/kvm/edge_portal.rs; fi
-          if [ $V = alone ]; then git checkout -q 919f4452 -- crates Cargo.lock Cargo.toml; fi
-          grep -c "fn turn_off" crates/deskweave/src/kvm/edge_portal.rs
-          grep "const COPIES" crates/deskweave/src/kvm/edge_portal.rs
-          cargo build --profile interop --locked -p deskweave 2>&1 | tail -1
-          mkdir bins; cp target/interop/deskweave target/interop/deskweaved bins/
-          python3 my/mk.py scripts/gnome-desktop-test.py
-          sed -i "s/'MORE', 'dead lay'/'MORE_', '$M'/" scripts/gnome-desktop-test.py
-          sed -i 's/{LIMIT:-300}/{LIMIT:-420}/; s/{2:-3}/{2:-0}/' scripts/gnome-desktop-test.sh
-          case "$M" in *plain) sed -i '/MALLOC_PERTURB_/d' scripts/gnome-desktop-test.py;; esac
-          grep -c MALLOC_PERTURB_ scripts/gnome-desktop-test.py
-          sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p > /dev/null; ulimit -c unlimited
-          if [ $G = 51 ]; then LIMIT=600 scripts/newest-desktops.sh gnome bins 2>&1 | grep -a "RESULT\|FAIL"; exit 0; fi
-          for i in $(seq $N); do echo "TRY $i"; scripts/gnome-desktop-test.sh bins > /tmp/o 2>&1; echo "TRY status $?"; grep -a "RESULT\|FAIL\|no question\|assert\|CRITICAL\|egfault\|entered pause\|lost" /tmp/o | cut -c1-300 | awk '!s[$0]++' | head -40
-            ls /tmp | grep core; for c in /tmp/core.*; do [ -f "$c" ] && { echo "CORE $c"; sudo gdb -batch -ex bt /usr/bin/gnome-shell "$c" 2>&1 | grep "^#" | head -16; sudo rm -f "$c"; break; }; done; done; true
+          sudo apt-get install -yq --no-install-recommends gnome-shell xwayland xvfb dbus procps python3-gi gir1.2-gtk-4.0 xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber dconf-gsettings-backend libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core | tail -1
+          mv all/$L bins; chmod +x bins/* scripts/*.sh
+          python3 my/mk3.py scripts/gnome-desktop-test.py
+          sed -i 's/{LIMIT:-300}/{LIMIT:-150}/; s/{2:-3}/{2:-0}/' scripts/gnome-desktop-test.sh
+          N=20; [ $L$Y_ = 15 ] && N=36
+          touch /tmp/all
+          for i in $(seq $N); do scripts/gnome-desktop-test.sh bins > /tmp/o 2>&1; grep -a " R over\| R why" /tmp/o | sed 's/^ *[0-9.]* //' | tee -a /tmp/all; grep -qa " R over" /tmp/o || echo "R none: $(grep -a 'FAIL' /tmp/o | head -1 | cut -c1-160)" | tee -a /tmp/all; done
+          echo "SUM $START_ $L $PLACE_ $Y_ $GAP_"; grep -v why /tmp/all | sed 's/ at=.*//' | sort | uniq -c | sed 's/^/SUM /'; true
