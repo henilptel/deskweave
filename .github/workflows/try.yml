@@ -1,0 +1,39 @@
+name: try
+on:
+  push:
+    branches: ["try/**"]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    name: desktop (windows)
+    runs-on: windows-2025
+    timeout-minutes: 355
+    env:
+      SEED: "1226"
+      MINUTES: "300"
+      DESKTOP: windows
+      OUT: C:/out
+      TRY_DIR: C:/try
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain || rustup show active-toolchain
+      - run: cargo build --release --locked -p deskweave --no-default-features --features mdns,notifications,icon,files,clipboard,kvm
+      - run: pip install psutil==7.1.0
+      - shell: bash
+        timeout-minutes: 335
+        run: |
+          mkdir -p /c/out /c/try /c/programs
+          for p in deskweave deskweaved; do cp target/release/$p.exe /c/programs/$p.exe; cat target/release/$p.exe > /c/programs/$p; done
+          ls -l /c/programs
+          python -Bu scripts/long-run.py C:/programs $MINUTES || { s=$?; tail -n 40 /c/try/*.log; exit $s; }
+      - if: always()
+        shell: bash
+        run: ls -l /c/out; cat /c/out/table.txt; tail -n 200 /c/out/actions.csv | cut -c1-200
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: C:/out
+          retention-days: 10
