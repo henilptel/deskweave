@@ -461,20 +461,51 @@ class Ei:
         for name in "ei_new_receiver", "ei_get_event", "ei_event_get_seat", "ei_seat_ref":
             getattr(self.ei, name).restype = ctypes.c_void_p
         self.p = ctypes.c_void_p
-        self.session = call(CAPTURE, PATH, CAPTURE, "CreateSession", "(u)", 3)[0]
         self.over, self.seen, self.seat = False, [], None
-        _, fds = bus.call_with_unix_fd_list_sync(CAPTURE, self.session, SESSION, "ConnectToEIS", None, None, 0, 10000, None, None)
+        self.at = {}
+        fds = self.open()
         self.ctx = self.p(self.ei.ei_new_receiver(None))
         self.ei.ei_configure_name(self.ctx, b"plain")
         assert self.ei.ei_setup_backend_fd(self.ctx, fds.get(0)) == 0
         self.thread = threading.Thread(target=self.work, daemon=True)
         self.thread.start()
         wait("devices", lambda: self.seen.count(5) >= 2, 5)
+        self.first = list(self.seen)
+        self.renew()
+
+    def open(self):
+        self.session = call(CAPTURE, PATH, CAPTURE, "CreateSession", "(u)", 3)[0]
+        return bus.call_with_unix_fd_list_sync(CAPTURE, self.session, SESSION, "ConnectToEIS", None, None, 0, 10000, None, None)[1]
+
+    def barriers(self):
         serial, zones = self.do("GetZones")
-        w, h, x, y = zones[0]
+        w, h, x, y = max(zones, key=lambda z: z[2])
         self.do("AddBarrier", "(u(iiii))", serial, (x + w, y, x + w, y + h - 1))
+
+    def renew(self):
+        self.barriers()
         self.do("Enable")
         time.sleep(0.3)
+
+    def captures(self):
+        """Whether the edge takes the pointer; it is given back then."""
+        global hand
+        hand = globals().get("hand") or Mouse()
+        before = self.seen.count(200)
+        for _ in range(3):
+            hand.by(-300, 0)
+        time.sleep(0.2)
+        hand.push()
+        took = comes(lambda: self.seen.count(200) > before, 3)
+        hand.rest()
+        if took:
+            time.sleep(0.2)
+            try:
+                self.do("Release", *([] if isinstance(self, ByPortal) else ["(a{sv})", {}]))
+            except (GLib.Error, RuntimeError) as e:
+                res("release", str(e)[:100])
+            time.sleep(0.3)
+        return took
 
     def do(self, method, *args):
         return call(CAPTURE, self.session, SESSION, method, *args)
@@ -485,6 +516,7 @@ class Ei:
             while event := self.ei.ei_get_event(self.ctx):
                 kind = self.ei.ei_event_get_type(self.p(event))
                 self.seen.append(kind)
+                self.at[kind] = time.monotonic()
                 if kind == 3:
                     self.seat = self.p(self.ei.ei_seat_ref(self.p(self.ei.ei_event_get_seat(self.p(event)))))
                     self.ei.ei_seat_bind_capabilities(self.seat, POINTER, KEYBOARD, SCROLL, BUTTON, None)
@@ -513,8 +545,76 @@ class Ei:
                 time.sleep(1)
 
 
+class ByPortal(Ei):
+    """The same through the portal, as Weave has to go."""
+    count = 0
+
+    def portal(self, method, sign, *args, fds=False):
+        body = GLib.Variant(sign, args)
+        to = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.InputCapture"
+        if fds:
+            return bus.call_with_unix_fd_list_sync(*to, method, body, None, 0, 10000, None, None)[1]
+        return bus.call_sync(*to, method, body, None, 0, 10000, None).unpack()
+
+    def ask(self, method, sign, *args, answer=lambda: None):
+        ByPortal.count += 1
+        token = f"try{ByPortal.count}"
+        args[-1]["handle_token"] = GLib.Variant("s", token)
+        path = f"/org/freedesktop/portal/desktop/request/{bus.get_unique_name()[1:].replace('.', '_')}/{token}"
+        got = []
+        context = GLib.MainContext.default()
+        sub = bus.signal_subscribe(None, "org.freedesktop.portal.Request", "Response", path, None, 0, lambda *a: got.append(a[5].unpack()))
+        self.portal(method, sign, *args)
+        answer()
+        end = time.monotonic() + 15
+        while not got and time.monotonic() < end:
+            context.iteration(False)
+            time.sleep(0.005)
+        bus.signal_unsubscribe(sub)
+        if not got or got[0][0]:
+            raise RuntimeError(f"{method} said {got}")
+        return got[0][1]
+
+    def open(self):
+        global hand
+        v = GLib.Variant
+        hand = globals().get("hand") or Mouse()
+        globals()["mouse"] = hand
+        known = {w[0] for w in windows()}
+
+        def yes():
+            asks = lambda: next((w for w in windows() if w[0] not in known and w[3] > 100), None)
+            wait("question", asks, 20)
+            time.sleep(1)
+            title, x, y, w, _h = asks()
+            for place in (x + w - 80, y + 123), (x + w - 40, y + 24):
+                hand.to(*place)
+                hand.click()
+                time.sleep(0.4)
+        ByPortal.count += 1
+        made = self.ask("CreateSession", "(sa{sv})", "", {"session_handle_token": v("s", f"s{ByPortal.count}"), "capabilities": v("u", 3)}, answer=yes)
+        self.session = made["session_handle"]
+        return self.portal("ConnectToEIS", "(oa{sv})", self.session, {}, fds=True)
+
+    def barriers(self):
+        got = self.ask("GetZones", "(oa{sv})", self.session, {})
+        w, h, x, y = max(got["zones"], key=lambda z: z[2])
+        line = {"barrier_id": GLib.Variant("u", 1), "position": GLib.Variant("(iiii)", (x + w, y, x + w, y + h - 1))}
+        zones = got["zone_set"]
+        ByPortal.count += 1
+        token = f"try{ByPortal.count}"
+        self.portal("SetPointerBarriers", "(oa{sv}aa{sv}u)", self.session, {"handle_token": GLib.Variant("s", token)}, [line], zones)
+        time.sleep(0.5)
+
+    def do(self, method, *args):
+        if method == "Close":
+            return bus.call_sync("org.freedesktop.portal.Desktop", self.session, "org.freedesktop.portal.Session", "Close", None, None, 0, 10000, None)
+        if method == "ClearBarriers":
+            return None
+        return self.portal(method, "(oa{sv})", self.session, {})
+
 def sign():
-    return js("Main.panel.statusArea.quickSettings._remoteAccess._handles.size")
+    return js("(() => { const r = Main.panel.statusArea.quickSettings._remoteAccess; return [r._handles.size ?? r._handles.length ?? -1, r.visible, [...r._handles].filter(h => !h.is_recording).length].join(); })()")
 
 
 def keymaps():
@@ -540,7 +640,7 @@ def boot(layouts):
     sources(*layouts)
     for tool in ["gsettings", "set", "org.gnome.desktop.interface", "enable-animations", "false"],:
         subprocess.run(tool, check=True)
-    shell = start("shell", ["gnome-shell", "--headless", "--wayland", "--unsafe-mode", "--virtual-monitor", f"{WIDTH}x{HEIGHT}", "--wayland-display", "wayland-try"])
+    shell = start("shell", ["gnome-shell", "--headless", "--wayland", "--unsafe-mode", "--virtual-monitor", f"{WIDTH}x{HEIGHT}", *(["--virtual-monitor", f"{WIDTH}x{HEIGHT}"] if ":" in VARIANT else []), "--wayland-display", "wayland-try"])
     owned = lambda name: call("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "NameHasOwner", "(s)", name)[0]
     wait("GNOME Shell", lambda: owned(SHELL) and owned(CAPTURE) and owned(REMOTE), 60)
 
@@ -551,6 +651,9 @@ def boot(layouts):
             return False
     wait("end of its start", is_up, 60)
     js("Main.overview.hide(); 1")
+    env = {name: js(f"imports.gi.GLib.getenv('{name}')") or "" for name in ("DISPLAY", "XAUTHORITY")}
+    env["WAYLAND_DISPLAY"] = "wayland-try"
+    subprocess.run(["dbus-update-activation-environment", "XDG_CURRENT_DESKTOP=GNOME", "XDG_SESSION_TYPE=wayland", *(f"{k}={v}" for k, v in env.items())], check=True)
     js("global._keymaps = 0; global.backend.connect('keymap-changed', () => { global._keymaps++; }); 1")
     time.sleep(1)
     return shell
@@ -570,7 +673,83 @@ def changes(shell, times, last=3):
     return n, shell.poll()
 
 
+def second():
+    global hand
+    kind, what = VARIANT.split(":")
+    make = {"direct": Ei, "portal": ByPortal}[kind]
+    shell = boot(["us", "de", "fr", "pl"])
+    note = []
+    say = lambda *a: note.append(a)
+    screens(1)
+    try:
+        one = make()
+        say("sign", sign())
+        say("captures", one.captures())
+        ended = lambda: 2 in one.seen
+        if what == "disable":
+            one.do("Disable"); time.sleep(0.5)
+            say("sign", sign()); say("captures", one.captures())
+            say("changes", *changes(shell, 20))
+            one.renew()
+            say("sign", sign()); say("captures again", one.captures()); say("changes", *changes(shell, 20)); say("captures again", one.captures())
+            for _ in range(5):
+                one.do("Disable"); time.sleep(0.2); one.renew()
+            say("captures after 5 times", one.captures())
+        elif what == "enable-only":
+            one.do("Disable"); time.sleep(0.5); one.do("Enable"); time.sleep(0.5)
+            say("sign", sign()); say("captures again", one.captures())
+        elif what == "disable-lock":
+            one.do("Disable"); time.sleep(0.5)
+            lock(True); time.sleep(1); say("GNOME ended it", ended()); lock(False); time.sleep(1)
+            say("changes", *changes(shell, 20))
+            one.renew()
+            say("sign", sign()); say("captures again", one.captures())
+        elif what == "leave-lock":
+            one.leave()
+            lock(True); time.sleep(1); lock(False); time.sleep(1)
+            say("sign", sign()); say("changes", *changes(shell, 20))
+        elif what == "disable-leave-lock":
+            one.do("Disable"); time.sleep(0.5); one.leave()
+            lock(True); time.sleep(1); lock(False); time.sleep(1)
+            say("sign", sign()); say("changes", *changes(shell, 20))
+        elif what == "screens":
+            screens(2); time.sleep(1)
+            say("GNOME ended it", ended()); say("sign", sign())
+            try:
+                one.do("Disable")
+            except (GLib.Error, RuntimeError) as e:
+                say("Disable", str(e)[:60])
+            time.sleep(0.5)
+            one.renew(); say("sign", sign()); say("captures at the new edge", one.captures())
+            say("changes", *changes(shell, 20)); say("captures again", one.captures())
+        elif what == "second-beside":
+            one.do("Disable"); time.sleep(0.5)
+            two = make(); say("the second captures", two.captures()); say("changes", *changes(shell, 20)); say("the second captures", two.captures())
+        elif what == "race":
+            told = subprocess.Popen(["gdbus", "monitor", "--session", "--dest", "org.gnome.ScreenSaver"], stdout=subprocess.PIPE, text=True)
+            times = []
+
+            def read():
+                for line in told.stdout:
+                    if "Changed" in line or "WakeUp" in line:
+                        times.append((time.monotonic(), line.strip()[-60:]))
+            threading.Thread(target=read, daemon=True).start()
+            time.sleep(1)
+            start_ = time.monotonic()
+            lock(True); time.sleep(1)
+            say("signals after ms", [(round((t - start_) * 1000), l) for t, l in times]); say("ended after ms", round((one.at.get(2, 0) - start_) * 1000))
+            told.kill()
+        else:
+            raise SystemExit("unknown " + what)
+    except (GLib.Error, RuntimeError) as e:
+        say("STOPPED", str(e)[:120])
+    code = shell.poll()
+    res("SECOND", VARIANT, "ALIVE" if code is None else f"CRASHED {code}", *note)
+
+
 def main():
+    if ":" in VARIANT and not VARIANT.startswith("lock"):
+        return second()
     if VARIANT == "when":
         return when()
     if VARIANT.startswith("locks"):

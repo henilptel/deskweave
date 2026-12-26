@@ -554,6 +554,14 @@ def main():
                 allow(a, "allow", id_b, "control"); time.sleep(1)
     start("window", [sys.executable, __file__, "window", "window"], **env, GDK_BACKEND="wayland")
     time.sleep(2)
+    if "quit" in VARIANT:
+        a.process.terminate(); a.process.wait(10); time.sleep(2)
+    if "killed" in VARIANT:
+        a.process.kill(); a.process.wait(10); time.sleep(2)
+    if "paused" in VARIANT:
+        a.cli("pause", "on"); time.sleep(2)
+    if any(w in VARIANT for w in ("quit", "killed", "paused")):
+        weave = False
     started_at = time.monotonic()
     asked = crossed = 0
     for n in range(60):
