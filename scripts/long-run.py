@@ -151,7 +151,14 @@ class Gnome:
         a, b, id_a, id_b, _, env = self.it.set_up()
         self.x11 = Clipboard(env)
         self.clipboard = self
+        self.known = {w[0] for w in self.it.windows()}
         return a, b, id_a, id_b
+
+    def answer(self, limit):
+        """GNOME up to 50 asks again after each lock, and when the other computer was away for long. The user says yes."""
+        if comes(lambda: any(w[0] not in self.known and w[3] > 100 for w in self.it.windows()), limit):
+            self.it.say_yes(lambda: None, known=self.known)
+            log("     GNOME asked, and the user said yes")
 
     def copy(self, data, kind):
         if kind != self.text:
@@ -166,6 +173,7 @@ class Gnome:
         return (self.it.js("global.pasted") or "").encode()
 
     def cross(self):
+        self.answer(0.1)
         self.it.mouse.to(1200, 650)
         time.sleep(0.6)
         self.it.mouse.push()
@@ -185,10 +193,11 @@ class Gnome:
         self.it.lock(True)
 
     def unlock(self):
-        if self.it.js("Main.screenShield.locked"):
-            self.it.lock(False)
+        if not self.it.js("Main.screenShield.locked"):
+            return
+        self.it.lock(False)
         self.it.mouse = self.it.Mouse()  # GNOME ends it when it locks
-        log("     GNOME:", self.it.js("[Main.sessionMode.currentMode, Main.screenShield.active, Main.screenShield.locked]"), self.it.windows())
+        self.answer(20 if self.it.VERSION < 51 else 1)
 
 
 class Kde:

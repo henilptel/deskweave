@@ -154,9 +154,9 @@ def allow(daemon, linked, *args):
     say_yes(lambda: subprocess.Popen([BIN + "/deskweave", *args], stdout=subprocess.DEVNULL, env=env), linked).wait(30)
 
 
-def say_yes(act, meanwhile=lambda: None):
+def say_yes(act, meanwhile=lambda: None, known=None):
     """Does what GNOME asks about."""
-    known = {w[0] for w in windows()}
+    known = known or {w[0] for w in windows()}
     done = act()
     asks = lambda: next((w for w in windows() if w[0] not in known and w[3] > 100), None)
     wait("question of GNOME", lambda: (meanwhile(), asks())[1])
