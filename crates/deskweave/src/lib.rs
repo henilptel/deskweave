@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+#![cfg_attr(not(test), warn(clippy::too_many_lines))]
+
+mod app;
+#[cfg(all(feature = "icon", not(target_os = "macos")))]
+mod arrivals;
+#[cfg(target_os = "macos")]
+mod autorelease;
+pub mod changes;
+#[cfg(feature = "clipboard")]
+pub mod clipboard;
+pub mod colour;
+mod control;
+pub mod daemon;
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "notifications", feature = "icon", feature = "kvm-portal")
+))]
+mod dbus;
+pub mod devices;
+pub mod discovery;
+#[cfg(all(target_os = "linux", feature = "icon", feature = "drag"))]
+mod dropped;
+pub mod features;
+#[cfg(feature = "files")]
+pub mod files;
+pub mod fsutil;
+#[cfg(all(target_os = "linux", feature = "icon"))]
+mod icon;
+#[cfg(all(windows, feature = "icon"))]
+#[path = "windows_icon.rs"]
+mod icon;
+#[cfg(all(target_os = "macos", feature = "icon"))]
+#[path = "mac_icon.rs"]
+mod icon;
+#[cfg(feature = "icon")]
+#[cfg_attr(target_os = "macos", allow(dead_code, reason = "no pop-ups there yet"))]
+mod icon_view;
+pub mod identity;
+#[cfg(feature = "kvm")]
+pub mod kvm;
+pub mod limits;
+pub mod link;
+#[cfg(not(windows))]
+mod login;
+#[cfg(windows)]
+#[path = "windows_login.rs"]
+mod login;
+/// It calls nothing of macOS, so its tests run on Linux, too.
+#[cfg(all(test, target_os = "linux", feature = "icon"))]
+#[allow(dead_code, reason = "only a Mac looks for the program")]
+mod mac_icon;
+#[cfg(all(target_os = "macos", feature = "icon"))]
+pub mod mac_panel;
+#[cfg(all(target_os = "macos", any(feature = "icon", feature = "kvm")))]
+mod mac_session;
+#[cfg(feature = "mdns")]
+pub mod mdns;
+mod memory;
+pub mod netif;
+pub mod netwatch;
+#[cfg(feature = "notifications")]
+pub mod notify;
+pub mod packet;
+pub mod pairing;
+#[cfg(any(feature = "clipboard", feature = "files", feature = "notifications"))]
+pub mod payload;
+pub mod place;
+#[cfg(not(windows))]
+pub mod policy;
+#[cfg(windows)]
+#[path = "windows_policy.rs"]
+pub mod policy;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/common/put_program.rs"]
+mod put_program;
+pub mod tls;
+mod tray;
+pub mod trust;
+#[cfg(all(windows, any(feature = "icon", feature = "clipboard", feature = "kvm")))]
+mod windows_library;
+#[cfg(windows)]
+pub mod windows_log;
+#[cfg(windows)]
+mod windows_pipe;
+#[cfg(all(windows, feature = "icon"))]
+pub mod windows_start;
+#[cfg(all(windows, feature = "icon"))]
+mod windows_thread;

@@ -1,0 +1,37 @@
+name: try
+on: {push: {branches: ['try/letters13']}}
+permissions: {contents: read}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - run: rustup show active-toolchain || rustup show active-toolchain
+      - run: cargo build --profile interop --locked -p deskweave
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: {name: altgr-bin, path: "target/interop/deskweave*", retention-days: 1}
+  order:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        set: ["real:altgr"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: altgr-bin, path: bin}
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gnome-shell xwayland xvfb dbus procps python3-gi python3-dbusmock python3-evdev gir1.2-gtk-4.0 xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber dconf-gsettings-backend libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core openbox x11-xkb-utils libxtst6 libei1 ibus ibus-libpinyin gir1.2-ibus-1.0 > /dev/null
+          dpkg -l | grep -E 'libmutter-14-0|gnome-shell ' | awk '{print "RES VERSION", $2, $3}'
+          sudo modprobe uinput; sudo chmod 666 /dev/uinput; chmod +x bin/*
+      - run: |
+          n=2
+          if [ '${{ matrix.set }}' = project ]; then for i in 1 2 3; do scripts/gnome-desktop-test.sh bin && echo RES project PASSED || echo RES project FAILED; done; exit; fi
+          try/order.sh '${{ matrix.set }}' $n
+          sudo dmesg | grep -a 'gnome-shell' | grep -a 'segfault\|fault' | sed 's/^/RES DMESG /' | tail -20

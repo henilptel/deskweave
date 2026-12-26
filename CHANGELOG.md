@@ -1,0 +1,264 @@
+# What is new in Weave
+
+## Next
+
+- On Linux with X11, a picture or text that you copy right after something else gets to your other devices. Before, it could get lost when the computer was busy.
+
+**What the app tells you**
+
+- The map says in a few words why something does not work although the devices are connected. What lies with this computer stands once, below it:
+  "Scroll Lock is on", "Your desktop asks". Before, that stood only on the page of the device.
+- While another computer controls this one, its name stands below this computer, "Used by MacBook", and the frame of its screen has the colour of the
+  MacBook. A press on it shows how to take it back.
+- The name of the device whose page is open stands on a filled ground. Before, a red ring stood around its screen.
+- A device that is connected while nothing of it is turned on has a green ring instead of a green dot, and "Nothing is on" below its name.
+- The last page of connecting says that you can close the app and Weave goes on, and offers to start it when you log in.
+- Where a computer stands, and "Forget this device", are now on the page of the device. Before, both were behind the pen "Name and colour".
+- When nothing is found, the app also shows the address of this computer, to type on the other one. On Linux it names the firewall as a possible reason.
+- The page with the code shows how much time is left.
+- "Quit Weave" says that this computer cannot be reached then.
+
+**Connecting, to its end**
+
+- Connecting asks where the other computer stands, with a picture: left, right, above or below. Before, the side was guessed without a word.
+- You answer once. The other computer takes the opposite side by itself, and follows when you move one of them later. If somebody chose a side on
+  both and they do not fit, both say so, with a button. For this, both computers need this version.
+- With GNOME, KDE and on a Mac, connecting goes on to "Try it". Before, it ended as soon as the desktop or macOS asked for its permission. The app says before
+  that the desktop is going to ask, and how often. If you said no, "Ask again" is right there.
+- If you leave connecting in the middle, a press on that computer on the map goes on there. Later its page has "Set it up" for that.
+- When you are over there for the first time, the app says how you come back, on every system.
+- In a small app, the page of a device now has a frame while you hold files over it, also with "Name and colour" or a message open: that is where they go.
+- A computer that calls itself "nobody" or "This computer" is shown as "Computer nobody", so that the map cannot say something wrong. Letters with
+  a pile of accents no longer draw over the line above.
+
+**Which computer went, and which is back**
+
+- On Linux and Windows a short message now says when one of your computers has gone ("MacBook is not here any more"), and when it is back. A gap of less
+  than 15 seconds says nothing, and phones never do. If your pointer was over there, you hear at once that it is back here. To turn it off: "Say who goes and
+  comes back" in the settings, or `deskweave feature off arrivals`.
+
+**When you type on another computer**
+
+- Right Alt pressed alone arrives there, so it works as Compose key, or to change the layout. It arrives with the next key, or after 0.4 seconds. Twice
+  quickly still brings the pointer back. Before, it never arrived alone.
+- When you hold AltGr while the pointer goes over the edge, it counts for the next key: AltGr+Q gives @ on a German keyboard. Before, it gave q.
+
+**When your mouse is at a computer with GNOME or KDE**
+
+- When your mouse is at a computer with GNOME 51.0 or 51.1:
+  - The pointer comes back at the height where it left the other computer. Before, it always arrived in the middle.
+  - GNOME asks only once whether Weave may capture the mouse and the keyboard, if "Remember this selection" stays ticked. Before, it asked at each start. GNOME
+    51.2 and later did that already.
+  - GNOME no longer asks again when another computer comes in through a new edge, and you can go over the edge right after it. Before, that did not work until Weave
+    started again.
+- When the part of GNOME 51 or KDE that lets Weave in ends by itself, you can go over the edge again a few seconds later, if you had said yes for good. If it
+  ends again and again, Weave tries four times; then "Try again" in the app brings it back. Before, that did not work until another computer came in, or you
+  allowed it again.
+- With GNOME 45 and 47 you cannot go over the edge to another computer any more, and Weave says so. Another computer can still control them.
+- When your mouse is at a computer with KDE Plasma 6, a file, a text or a window that you drag over the edge no longer hangs on the pointer after you let go. The
+  pointer comes back, and what you dragged is let go at the edge of your computer. For that, one of your devices must be allowed to control it. Else press Escape.
+- With GNOME and KDE Plasma 6, clicks at the edge reach the program there, also right after the pointer touched the edge: a scroll bar, or the button that closes a
+  maximised program. The same goes for the wheel and for what you type. Before, the first click, step of the wheel or key within about half a second was lost at an
+  edge that leads to another computer.
+
+## 0.2.2
+
+**Your own computer is yours**
+
+- With GNOME, KDE, sway and similar desktops you can take your computer back from another one: push your own mouse to the edge, also while the other mouse
+  never rests, a key is held there, or Scroll Lock is on there. Before, the push did not count then.
+  It does not help while the other mouse makes wide jumps or keeps pulling the pointer away from the edge. For that, let your desktop start `deskweave pause on` for a
+  shortcut, or choose "Turn off for now" in the menu of Weave's icon as soon as you can reach it.
+- The app now says how you take back a computer with such a desktop, and has a button for it. Before, it said that moving the mouse is enough, which is so only with X11,
+  Windows and on a Mac.
+- When you use your own mouse while another computer controls yours, you have it back in peace. If the other one comes in against your hand again and again, it has to
+  wait longer each time, up to 30 seconds. Before, it could come back every second.
+
+**When the screen locks**
+
+- On Linux with X11, the pointer comes home when the screen of your computer locks. With GNOME on X11 the screen does not lock while the pointer is at
+  another computer: there, bring it home before you leave. If another program covers the whole screen, the pointer stays here, as that may be a lock
+  screen, and the app says so.
+- With KDE Plasma 6 the pointer comes home, too, also when the screen locks by itself. It goes over the edge again after the unlock.
+- On a Mac, the pointer comes home sooner.
+
+**When your mouse is at a computer with KDE Plasma 6**
+
+- The pointer goes over the edge at the height where you push it, and comes back at the height where it left the other computer. Before, it always arrived
+  in the middle.
+- KDE no longer asks again when another computer comes in through a new edge. And when a part of KDE restarts, or you take the pointer back with the keys
+  of KDE (Meta+Shift+Escape), you can go over the edge again right away. Before, that did not work until Weave started again.
+- A new KDE (tried on 6.8.4) asks only once whether Weave may capture the mouse and the keyboard, if you tick "Allow the application to do this without
+  asking next time". Before, it asked at each start.
+
+**When another computer controls yours**
+
+- With GNOME and two screens, its pointer comes in at the right height. Before, it could be too low, or on the other screen.
+- GNOME and KDE ask again after a part of the desktop has restarted, if you had said yes without keeping it. Then the other computer gets back over the
+  edge, too.
+
+**When you send files**
+
+- When you cancel files that come in while the connection is away for a moment, the sender hears of it as soon as it is back. Before, it waited for
+  half a minute and then blamed a firewall.
+- When you add files on the phone while others are on their way, and then cancel on the computer, the added ones stay away, too.
+- Cancel now also stops a file that the other computer still fetches from a cloud drive. Before, it came after all if that took longer than half a minute.
+- When you have cancelled files and then send the same ones again in another order, at most the first try is refused. Before, all were for half a minute.
+- Files that are sent together stay one entry in the list, also when one of them has to be fetched from a cloud drive first. Before, that one began a
+  second entry.
+- When the other computer does not take a file, for instance after a cancel there, Weave says so in plain words.
+
+**Copying**
+
+- After you turn off sending of passwords, the last copied one is forgotten, too, and pictures on their way stop at once. A password that its password
+  manager clears from the clipboard is also forgotten.
+
+## 0.2.1
+
+**When you control a computer with Linux**
+
+- The pointer comes in at the edge, at the height where it left the other computer, also with several screens. Before, it appeared where it was last.
+- After you have locked and unlocked a computer with GNOME, you can control it again right away. Before, you had to turn it off and on again in
+  Weave there. The same when a part of GNOME or KDE has restarted.
+- When its desktop hangs, no key stays pressed there any more. After 5 seconds your pointer comes back to you.
+- On sway and similar desktops, a computer without a keyboard of its own can be controlled, too, and what you type follows the keyboard layout that
+  is set there. If several are set and you switch between them, the first one is used, as before. Caps Lock is as on the computer where you type.
+
+**When your mouse is at a computer with GNOME**
+
+- The pointer goes over the edge at the height where you push it, and comes back at the height where it left the other computer. Before, it always
+  arrived in the middle. With KDE, sway and similar desktops, and with GNOME 47, 51.0 and 51.1, it still does.
+- GNOME 51.2 and later asks only once whether Weave may capture the mouse and the keyboard, if "Remember this selection" stays ticked. Before, it
+  asked at each start and after each lock. After a lock you can also control other computers again right away.
+
+**On a Mac**
+
+- A W stands in the menu bar. What is below it says how things are, and its menu can bring the pointer back, turn everything off for now, open Weave
+  and quit. You can turn it off in the settings; then it needs no memory.
+
+**On every computer**
+
+- What other devices send needs far less memory: quick mouse movement, copied texts, files and notifications no longer pile up. Before, Weave could
+  take several hundred megabytes.
+- On Windows, the pointer goes back when a slow program there has held up the mouse for 5 seconds. Before, old input could go on arriving for a long
+  time.
+- When you allow nobody any more to control a computer with GNOME or KDE, Weave forgets the permission of the desktop, too. When you allow it again,
+  the desktop asks again.
+
+## 0.2.0
+
+**Weave runs on Windows 11 now.** It is one file: a double click installs it, only for you and without an administrator. Nobody has signed the file, so Windows warns
+at the first start. [Installing Weave](https://github.com/henildevs/deskweave/blob/main/docs/install.md#windows) says why, and what you can do.
+
+This is the first version for Windows, and an early one. GitHub's machines have tried it a lot, but nobody has used it on a real computer yet. If
+something goes wrong, please [tell us](https://github.com/henildevs/deskweave/issues).
+
+**What a computer with Windows can do**
+
+- Share one mouse and keyboard with your other computers, both ways: push the pointer over the edge, and go on over there. This works with Linux, a
+  Mac, or another computer with Windows. Capitals come out right also when Caps Lock is on at one computer only, except with Linux on Wayland.
+- Bring your mouse home by itself when the computer is locked, asks for permission, goes to sleep, or has a program in front that was opened as
+  administrator. The app says why.
+- Copy a text or a picture here, and paste it there, both ways.
+- Send files and whole folders, and receive them. Files that you drag over the edge on a Mac, or on Linux with GNOME, arrive there, too.
+- Join your Android phone: files, what you copy, and its messages in the app.
+- Show how things are with an icon beside the clock, and start when you log in.
+
+**What does not work on Windows yet**
+
+- Dragging files over the edge from Windows to another computer. Drop them on the device in the app instead.
+- Pop-ups for the messages of your phone.
+- Control over the lock screen, over the question "Do you want to allow", and over programs opened as administrator. Windows allows that to no
+  ordinary program, and Weave does not get around it.
+
+**Better on every system**
+
+- When you cancel files that are coming while the connection is broken for a moment, they stay cancelled. Before, the next one came as soon as the
+  connection was back, and you had to cancel again.
+- You can send a file that is only in a cloud drive also if it needs longer than 30 seconds until it begins to come. Before, the other computer gave
+  up, and the files behind it did not arrive either.
+- When Weave was busy for a long moment, the small picture of what you copied last stayed away until you opened its page again. Now it comes as
+  soon as it can.
+- When a device is connected but frozen, its connection ends one second after you take a right away from it. Before, that took a
+  minute or longer. What waits for such a device can no longer fill the memory.
+- A picture that you copy reaches all your devices. Before, only four got it, and nothing told you about the fifth.
+- On Linux, an old pop-up about dragged files no longer stays on the screen beside the new one, if the desktop refuses to change it.
+- On a Mac, Weave asks a small helper of macOS for the name of the computer. It now starts that helper only from its own place, so that no
+  other program with the same name can take its part.
+
+## 0.1.2
+
+- Files that you drag to a Linux computer are no longer easy to miss: each drag has its own pop-up, right away and also over a film that
+  fills the screen. It says how far a large file is. And when you drag files from Linux, it says when they were sent.
+  On a Mac, Downloads jumps in the Dock when files have come. With the app open, what has just come stands where its progress was, with
+  "Show".
+- The screens on your desk have a new picture: one ribbon of five bands that runs from one computer into the next.
+- A computer now has the same colour on every screen. You change it in the settings on that computer. For this, all computers need the
+  new version.
+- A picture that you copied on another computer is shown, small, below "Last copied". Before, only its size in pixels stood there.
+- A folder that came in is shown as one, with a folder sign and the word "Folder". It looked like a file.
+- When a computer goes away while your pointer is there, the app shows it within about 5 seconds, not after a minute: with a crossed-out
+  Wi-Fi sign on its screen, and words that say what to look at.
+- On Linux with Wayland, the mouse of a computer that another one controls no longer gets stuck at the edge. Push it there as always:
+  you have control again, and the pointer goes over.
+- Capitals come out right when Caps Lock is on at one computer and off at the other: the computer that your pointer goes to follows the one with
+  the keyboard. For now only between Macs and Linux computers with X11, and both need this version.
+- Weave has a new logo: a W with five bands woven through it. The icon in the panel or beside the clock is a W, too, and what is below it says how
+  things are.
+- Installing looks nicer: on a Mac a ribbon leads from Weave to Applications, and software centres on Linux show pictures of Weave.
+
+## 0.1.1
+
+- On a Mac, an update should no longer take the permission "Accessibility" away. **If you come from 0.1.0, allow it one last time:** take Weave out
+  of that list in System Settings, and turn sharing on again in Weave.
+- A computer whose connection was lost is called more than once, so it is back sooner after sleep.
+- Copying a text, then a picture, then the same text again now brings the text to the other computers. Before, they kept
+  the picture. And a large picture that needs a while no longer lands on top of what you copied after it.
+- When you send several files and a computer sleeps for a moment, the rest of them now arrives, too.
+- When you no longer let a computer control this one, it stops at once. Before, what it had sent just before could still move the mouse.
+- Weave also runs if another program uses its port for finding devices (UDP 1716). When a search finds nothing, the window says so.
+
+## 0.1.0
+
+**This is an early version, and things may still change.** It was tried a lot on GitHub's machines, and only a little by
+hand so far. If something goes wrong, please [tell us](https://github.com/henildevs/deskweave/issues).
+
+The first release. Weave joins your computers with Linux and macOS, and your Android phone. Everything stays in your
+own network: there is no account and no server.
+
+**What you can do**
+
+- Connect two computers: open Weave on both, and compare a code. Nothing is shared until you say so, for each
+  device on its own.
+- Use one mouse and keyboard on both. Move the pointer over the edge of the screen, and it goes on over there. This works
+  from Linux to a Mac, from a Mac to Linux, and between two of the same kind.
+- Copy text or a picture on one computer, and paste it on the other. What a password manager marks as secret stays
+  where it is.
+- Send files and whole folders, by a button or by dropping them on the device in the window.
+  From a Mac, and from Linux with GNOME 46, 48, 49 or 50, you can also drag them over the edge of the screen, once you
+  have turned that on for the device. A computer with Linux then says where they are, and shows them in their folder.
+- With an Android phone, through the free app KDE Connect: see its notifications on your computer and answer
+  them, share what you copy, and send files.
+- Turn everything off for now with one press. An administrator can lock features off.
+
+**What is not there yet**
+
+- Windows, and Linux on ARM.
+- Dragging a file over the edge from Linux with another desktop than GNOME.
+- The screen or the sound of the other computer.
+- An icon in the menu bar of a Mac. "Quit Weave" is in the settings of the window.
+- Updates by itself. A new version is installed over the old one, see
+  [Installing Weave](https://github.com/henildevs/deskweave/blob/main/docs/install.md).
+
+**Good to know**
+
+- Apple has not checked the app for the Mac. macOS stops it at the first start, and again after each update.
+- On a Mac, sharing the mouse and keyboard needs the permission "Accessibility". It has to be given again after each
+  update.
+- With Wayland, sharing the mouse and keyboard needs GNOME 45, KDE Plasma 6.1, sway or Hyprland, or something newer.
+  Ubuntu 22.04 and Debian 12 are older: there it works only in a session with X11 ("Ubuntu on Xorg").
+- With Wayland on KDE, sway or Hyprland, let go of the mouse button before you go over the edge. Otherwise what you hold
+  may hang on the pointer until the next click.
+- If the mouse ever does not come back on GNOME, Super+Shift+Escape brings it home.
+- While a password is typed on a Mac, macOS keeps the keyboard for it.
+- Both devices have to be in the same network. A guest network often keeps them apart, and a firewall may be in the way.

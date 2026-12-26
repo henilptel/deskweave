@@ -1,0 +1,1699 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
+
+use log::{debug, info, warn};
+use serde_json::{Value, json};
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
+use tokio::sync::{Notify, watch};
+
+use crate::changes::{self, Changes};
+use crate::colour::{self, Colour};
+use crate::features::{self, Features};
+use crate::identity::Identity;
+#[cfg(feature = "kvm")]
+use crate::kvm::lane::RawLaneKeys;
+use crate::limits::{AnnouncedCalls, Claim, PairFailures, RateLimiter};
+use crate::netif::{self, is_local};
+#[cfg(feature = "notifications")]
+use crate::notify::Notifications;
+use crate::packet::{self, Capabilities, Packet};
+use crate::pairing::{PairEffect, PairState, PairingMachine};
+use crate::place::Told;
+use crate::tls;
+use crate::trust::{TrustStore, TrustedDevice, der_to_cert_pem};
+
+/// A build without `kvm` has no lane keys: a value of this type cannot exist.
+#[cfg(not(feature = "kvm"))]
+type RawLaneKeys = std::convert::Infallible;
+
+pub const MAX_UNPAIRED_LINKS: usize = 42;
+/// So many new colours of one device count in [`COLOUR_TIME`]. Each is written to the disk, told to the app, and
+/// may change ours. A person who tries all six a few times stays below it.
+const MAX_COLOURS: u8 = 30;
+const COLOUR_TIME: Duration = Duration::from_secs(60);
+
+/// Whether one more counts, see [`MAX_COLOURS`].
+pub(crate) fn counts(counted: &mut Option<(Instant, u8)>) -> bool {
+    let now = Instant::now();
+    let before = counted.filter(|(since, _)| now.duration_since(*since) < COLOUR_TIME);
+    let (since, came) = before.unwrap_or((now, 0));
+    *counted = Some((since, MAX_COLOURS.min(came + 1)));
+    came < MAX_COLOURS
+}
+
+pub enum LinkMsg {
+    /// The link sends it only if the device may get it.
+    Send(Packet),
+    /// The device is silent. Ends the link soon if its system does not answer what is sent next.
+    Check,
+    /// Ends the link. Dropping the registry's sender may not be enough: a transfer has one too.
+    Close,
+}
+
+pub enum ClipboardEvent {
+    Incoming {
+        device_id: String,
+        content: String,
+    },
+    IncomingConnect {
+        device_id: String,
+        content: String,
+        timestamp: i64,
+    },
+    IncomingFile {
+        device_id: String,
+        peer_ip: IpAddr,
+        cert_der: Vec<u8>,
+        packet: Packet,
+    },
+    PeerReady(String),
+    PeersChanged,
+}
+
+pub enum FilesEvent {
+    Packet {
+        device_id: String,
+        peer_ip: IpAddr,
+        packet: Packet,
+        /// When it came: before or after files were let go here.
+        at: Instant,
+    },
+    /// The device may not send us files any more, or not get any. Also when it is unpaired.
+    NotAllowed {
+        device_id: String,
+        feature: &'static str,
+    },
+    Renamed,
+    /// It lets files go here, and sends them next.
+    #[cfg(feature = "drag")]
+    Dropped(String),
+}
+
+pub enum KvmEvent {
+    PeerReady {
+        device_id: String,
+        peer_ip: IpAddr,
+        /// `None`: this link has no lane.
+        lane_keys: Option<RawLaneKeys>,
+        /// We may control it, and it lets us.
+        takes_enter: bool,
+        /// Weak: the link ends when the registry drops its sender.
+        tx: WeakUnboundedSender<LinkMsg>,
+        /// Gone as soon as the device may not drive any more. What waits in the queue then counts no more.
+        may: Weak<()>,
+    },
+    /// Also when the device is unpaired. Its link may stay open then, but the lane does not ask for
+    /// each datagram, so it must end.
+    LinkLost {
+        device_id: String,
+        /// It went away by itself. Else this computer took the mouse from it.
+        may_control: bool,
+    },
+    IncomingPacket {
+        device_id: String,
+        packet: Packet,
+        /// When it came. Files that come right after it may be handled earlier.
+        at: Instant,
+        /// Its part of what may wait of this link. Dropped when the packet is done, and then the link reads on.
+        room: Option<OwnedSemaphorePermit>,
+    },
+}
+
+pub struct ActiveLink {
+    pub id: u64,
+    pub tx: UnboundedSender<LinkMsg>,
+    pub addr: SocketAddr,
+    /// The address of this computer that it began with.
+    pub ours: SocketAddr,
+    /// The lists that this link was sent. `None`: they count no more, the device was unpaired, or
+    /// its choice changed while the link was starting.
+    listed: Option<Capabilities>,
+    /// See [`KvmEvent::PeerReady`]. `tx` cannot say it: a transfer of files holds one, too, and the link of an unpaired
+    /// device stays.
+    may_drive: Option<Rc<()>>,
+    /// It sent something although we are not paired, and was told so.
+    told: bool,
+}
+
+impl ActiveLink {
+    /// Nothing can come or go for now: this computer does not have the address.
+    pub fn is_cut(&self) -> bool {
+        netif::is_lost(self.ours)
+    }
+}
+
+pub struct DeviceEntry {
+    pub id: String,
+    pub name: String,
+    pub device_type: String,
+    pub protocol_version: u16,
+    pub paired: bool,
+    pub pairing: PairingMachine,
+    pub link: Option<ActiveLink>,
+    pub peer_addr: Option<SocketAddr>,
+    pub pings_received: u64,
+    pub cert_der: Vec<u8>,
+    pub last_connected: Option<Instant>,
+    pub incoming_capabilities: HashSet<String>,
+    pub outgoing_capabilities: HashSet<String>,
+    /// When the pairing that waits for a yes runs out, there or here. A new link changes nothing
+    /// in it, or a device could make its request last for ever.
+    request_ends: Option<Instant>,
+    /// Its last request was refused for this.
+    clocks_differ: bool,
+    /// Since when its new colours are counted, and how many came. A new link does not start it again.
+    colours: Option<(Instant, u8)>,
+    /// The same for the places.
+    pub(crate) places: Option<(Instant, u8)>,
+    /// Where it stands beside this computer, as it told on this link.
+    pub told: Option<Told>,
+    /// Since when it is counted how often its place here followed that, and how often.
+    pub followed: Option<(Instant, u8)>,
+    /// What the pop-ups about who goes and is back have told.
+    #[cfg(all(feature = "icon", not(target_os = "macos")))]
+    pub arrival: Option<crate::arrivals::Known>,
+}
+
+impl DeviceEntry {
+    /// What a person is told, in the app and by the icon.
+    pub fn is_connected(&self) -> bool {
+        self.link.as_ref().is_some_and(|link| !link.is_cut())
+    }
+}
+
+pub struct LinkMeta {
+    pub id: String,
+    pub name: String,
+    pub device_type: String,
+    pub protocol_version: u16,
+    pub cert_der: Vec<u8>,
+    pub addr: SocketAddr,
+    pub ours: SocketAddr,
+    pub incoming_capabilities: HashSet<String>,
+    pub outgoing_capabilities: HashSet<String>,
+    /// The lists that we sent.
+    pub listed: Capabilities,
+    pub lane_keys: Option<RawLaneKeys>,
+}
+
+pub struct Registry {
+    pub devices: HashMap<String, DeviceEntry>,
+    pub trust: TrustStore,
+    pub changes: Changes,
+    /// Whether another computer drives this one: the clipboard of a Mac is looked at more often then.
+    pub driven: watch::Sender<bool>,
+    pub(crate) features: Rc<Features>,
+    /// Told when a device is unpaired: maybe something needs to run no more.
+    pub unpaired: Rc<Notify>,
+    /// Told when a paired computer has another colour: maybe ours has to change.
+    pub coloured: Rc<Notify>,
+    /// Told when the place of a device may have to follow what it told.
+    pub placed: Rc<Notify>,
+    /// Told when the time for a yes begins or ends: `end_requests` must run.
+    pub pair_timer: Rc<Notify>,
+    /// Gets each paired device that has ended its link, and where it was.
+    ended_tx: Option<UnboundedSender<(String, SocketAddr)>>,
+    pub udp_ip_limiter: RateLimiter<IpAddr>,
+    pub tcp_ip_limiter: RateLimiter<IpAddr>,
+    pub device_id_limiter: RateLimiter<Claim>,
+    pub announced_calls: AnnouncedCalls,
+    /// Our own calls that have not failed.
+    pub our_calls: RateLimiter<Claim>,
+    /// Only calls from the device, and of these not the refused half of two crossed calls. The one
+    /// above also counts our calls to it.
+    pub incoming_id_limiter: RateLimiter<Claim>,
+    pub pair_failures: PairFailures,
+    /// Our requests to be called back that no link has followed: the same limit is good for them.
+    pub call_backs: PairFailures,
+    next_link_id: u64,
+    /// Who may still believe that we are paired, and hears our no at the next link. The ID and the
+    /// certificate, as anybody can come with the ID of another one. Only devices that our user has
+    /// asked or paired, so strangers cannot fill it.
+    may_believe: Vec<(String, Vec<u8>)>,
+    our_spki: Vec<u8>,
+    our_id: String,
+    clipboard_tx: Option<UnboundedSender<ClipboardEvent>>,
+    /// Only while receiving or sending files is on.
+    files_tx: Option<UnboundedSender<FilesEvent>>,
+    kvm_tx: Option<UnboundedSender<KvmEvent>>,
+    #[cfg(feature = "notifications")]
+    pub notifications: Notifications,
+}
+
+/// The address, if `announce_targets` could ever use it. Another one (public, or of Tailscale)
+/// must not replace it.
+fn local_ipv4(addr: SocketAddr) -> Option<Ipv4Addr> {
+    match addr.ip().to_canonical() {
+        IpAddr::V4(ip) if is_local(ip) => Some(ip),
+        _ => None,
+    }
+}
+
+impl Registry {
+    pub fn new(trust: TrustStore, identity: &Identity, features: Rc<Features>) -> Self {
+        let mut devices = HashMap::new();
+        for td in trust.iter() {
+            devices.insert(
+                td.device_id.clone(),
+                DeviceEntry {
+                    id: td.device_id.clone(),
+                    name: td.device_name.clone(),
+                    device_type: td.device_type.clone(),
+                    protocol_version: td.protocol_version,
+                    paired: true,
+                    pairing: PairingMachine::new(true),
+                    link: None,
+                    peer_addr: None,
+                    pings_received: 0,
+                    cert_der: td.cert_der.clone(),
+                    last_connected: None,
+                    incoming_capabilities: HashSet::new(),
+                    outgoing_capabilities: HashSet::new(),
+                    request_ends: None,
+                    clocks_differ: false,
+                    colours: None,
+                    places: None,
+                    told: None,
+                    followed: None,
+                    #[cfg(all(feature = "icon", not(target_os = "macos")))]
+                    arrival: None,
+                },
+            );
+        }
+
+        let changes = Changes::default();
+        Self {
+            devices,
+            trust,
+            #[cfg(feature = "notifications")]
+            notifications: Notifications::new(changes.clone()),
+            changes,
+            driven: watch::Sender::default(),
+            features,
+            unpaired: Rc::default(),
+            coloured: Rc::default(),
+            placed: Rc::default(),
+            pair_timer: Rc::default(),
+            ended_tx: None,
+            udp_ip_limiter: RateLimiter::new(),
+            tcp_ip_limiter: RateLimiter::new(),
+            device_id_limiter: RateLimiter::new(),
+            announced_calls: AnnouncedCalls::default(),
+            our_calls: RateLimiter::new(),
+            incoming_id_limiter: RateLimiter::new(),
+            pair_failures: PairFailures::new(),
+            call_backs: PairFailures::new(),
+            next_link_id: 1,
+            may_believe: Vec::new(),
+            our_spki: identity.spki_der.clone(),
+            our_id: identity.device_id.clone(),
+            clipboard_tx: None,
+            files_tx: None,
+            kvm_tx: None,
+        }
+    }
+
+    /// Whether this device is paired and may use a feature: [`Features::allows`].
+    pub fn allows(&self, device_id: &str, feature: &str) -> bool {
+        let device = self.trust.get(device_id);
+        device.is_some_and(|device| self.features.allows(device, feature))
+    }
+
+    /// Whether we send this device a packet. The link asks this for each one that goes out.
+    pub fn may_send(&self, device_id: &str, packet_type: &str) -> bool {
+        let always = [packet::TYPE_IDENTITY, packet::TYPE_PAIR, packet::TYPE_PING];
+        let device = self.trust.get(device_id);
+        always.contains(&packet_type)
+            || device.is_some_and(|device| {
+                packet_type == packet::TYPE_COLOUR || self.features.may_send(device, packet_type)
+            })
+    }
+
+    /// The lists for whoever has this certificate: only the one in the trust record counts.
+    pub fn capabilities_for(&self, cert_der: &[u8]) -> Capabilities {
+        let id = tls::cert_device_id(cert_der);
+        let device = id.and_then(|id| self.trust.get(&id));
+        let device = device.filter(|device| device.cert_der == cert_der);
+        self.features.capabilities(device)
+    }
+
+    /// The words of these features that a connected device does not allow on its side yet: it takes
+    /// nothing of what we would send for them.
+    pub fn not_there(&self, device_id: &str, ids: &[&str]) -> Vec<&'static str> {
+        let device = self.devices.get(device_id).filter(|d| d.link.is_some());
+        let Some(device) = device else {
+            return Vec::new();
+        };
+        let takes = |id: &&str| {
+            let mut types = features::find(id).into_iter().flat_map(|f| f.outgoing);
+            types.any(|t| device.incoming_capabilities.contains(*t))
+        };
+        let words = features::WORDS.iter().filter(|w| {
+            w.features.iter().any(|id| ids.contains(id)) && !w.features.iter().any(takes)
+        });
+        words.map(|w| w.word).collect()
+    }
+
+    /// Closes the link of a paired device if it was sent other lists than the device should have
+    /// now, and returns its address. What a device may do is fixed for as long as a link lives.
+    pub fn close_outdated_link(&mut self, device_id: &str) -> Option<SocketAddr> {
+        let lists = self.features.capabilities(Some(self.trust.get(device_id)?));
+        let link = self.devices.get(device_id)?.link.as_ref()?;
+        if link.listed.as_ref() == Some(&lists) {
+            return None;
+        }
+        let (id, addr) = (link.id, link.addr);
+        let _ = link.tx.send(LinkMsg::Close);
+        self.end_link(device_id, id, false);
+        Some(addr)
+    }
+
+    /// Ends what still runs for a device that has just lost these features. The rest ends with
+    /// the link.
+    pub fn take_away(&mut self, device_id: &str, lost: &[&'static str]) {
+        #[cfg(feature = "notifications")]
+        if lost.contains(&features::NOTIFICATIONS_RECEIVE) {
+            self.notifications.forget(device_id);
+        }
+        for &feature in lost {
+            if [features::FILES_RECEIVE, features::FILES_SEND].contains(&feature)
+                && let Some(ref tx) = self.files_tx
+            {
+                let _ = tx.send(FilesEvent::NotAllowed {
+                    device_id: device_id.to_owned(),
+                    feature,
+                });
+            }
+        }
+    }
+
+    pub fn set_clipboard_tx(&mut self, tx: UnboundedSender<ClipboardEvent>) {
+        self.clipboard_tx = Some(tx);
+    }
+
+    pub fn set_files_tx(&mut self, tx: Option<UnboundedSender<FilesEvent>>) {
+        self.files_tx = tx;
+    }
+
+    /// Only if this device may use the clipboard. A text that it shares comes as a file does.
+    pub fn put_on_clipboard(&self, device_id: &str, text: &str) {
+        if self.allows(device_id, features::CLIPBOARD)
+            && let Some(ref tx) = self.clipboard_tx
+        {
+            let _ = tx.send(ClipboardEvent::Incoming {
+                device_id: device_id.to_owned(),
+                content: text.to_owned(),
+            });
+        }
+    }
+
+    pub fn set_ended_tx(&mut self, tx: UnboundedSender<(String, SocketAddr)>) {
+        self.ended_tx = Some(tx);
+    }
+
+    pub fn set_kvm_tx(&mut self, tx: UnboundedSender<KvmEvent>) {
+        self.kvm_tx = Some(tx);
+    }
+
+    pub fn has_link(&self, device_id: &str) -> bool {
+        self.devices
+            .get(device_id)
+            .is_some_and(|d| d.link.is_some())
+    }
+
+    /// The link of a device that may get this packet type and takes it.
+    pub fn link_for(&self, device_id: &str, pkt_type: &str) -> Option<&ActiveLink> {
+        let entry = self.devices.get(device_id)?;
+        let takes = entry.incoming_capabilities.contains(pkt_type);
+        let link = entry.link.as_ref().filter(|_| takes)?;
+        self.may_send(device_id, pkt_type).then_some(link)
+    }
+
+    pub fn peer_accepts_packet(&self, device_id: &str, pkt_type: &str) -> bool {
+        self.link_for(device_id, pkt_type).is_some()
+    }
+
+    pub fn has_connected_clipboard_peer(&self) -> bool {
+        let types = [packet::TYPE_CLIPBOARD, packet::TYPE_CLIPBOARD_FILE];
+        let takes_one = |id: &String| types.iter().any(|t| self.peer_accepts_packet(id, t));
+        self.devices.keys().any(takes_one)
+    }
+
+    pub fn capable_peers(
+        &self,
+        pkt_type: &str,
+    ) -> Vec<(String, IpAddr, Vec<u8>, UnboundedSender<LinkMsg>)> {
+        self.devices
+            .values()
+            .filter_map(|entry| {
+                let link = self.link_for(&entry.id, pkt_type)?;
+                Some((
+                    entry.id.clone(),
+                    link.addr.ip().to_canonical(),
+                    entry.cert_der.clone(),
+                    link.tx.clone(),
+                ))
+            })
+            .collect()
+    }
+
+    pub fn send_to_peer_if_capable(&self, device_id: &str, pkt: &Packet) -> bool {
+        self.link_for(device_id, &pkt.packet_type)
+            .is_some_and(|link| link.tx.send(LinkMsg::Send(pkt.clone())).is_ok())
+    }
+
+    pub fn send_to_capable_peers(&self, pkt: &Packet) -> Vec<String> {
+        let ids = self.devices.keys();
+        let sent = ids.filter(|id| self.send_to_peer_if_capable(id, pkt));
+        sent.cloned().collect()
+    }
+
+    pub fn is_trusted_downgrade(&self, device_id: &str, proto_version: u16) -> bool {
+        self.trust
+            .get(device_id)
+            .is_some_and(|td| td.protocol_version > proto_version)
+    }
+
+    fn unpaired_link_count(&self) -> usize {
+        self.devices
+            .values()
+            .filter(|d| !d.paired && d.link.is_some())
+            .count()
+    }
+
+    /// Registers a verified link. Returns `Some((link_id, paired))` if accepted, or `None` if refused.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "first every reason to refuse, then one new state; the order matters"
+    )]
+    pub fn add_link(
+        &mut self,
+        meta: LinkMeta,
+        tx: UnboundedSender<LinkMsg>,
+    ) -> Option<(u64, bool)> {
+        let trusted = self.trust.get(&meta.id).cloned();
+        let is_paired = trusted.is_some();
+
+        if let Some(ref td) = trusted {
+            if td.cert_der != meta.cert_der {
+                warn!("certificate changed for {}, refusing connection", meta.id);
+                return None;
+            }
+            if td.protocol_version > meta.protocol_version {
+                warn!(
+                    "protocol downgrade for {} ({} > {}), refusing connection",
+                    meta.id, td.protocol_version, meta.protocol_version
+                );
+                return None;
+            }
+        }
+
+        if let Some(existing) = self.devices.get(&meta.id)
+            && existing.link.is_some()
+            && existing.cert_der != meta.cert_der
+        {
+            warn!(
+                "refusing replacement link for {} with different certificate",
+                meta.id
+            );
+            return None;
+        }
+
+        let replacing = self.devices.get(&meta.id).is_some_and(|d| d.link.is_some());
+        if !is_paired && !replacing && self.unpaired_link_count() >= MAX_UNPAIRED_LINKS {
+            debug!(
+                "unpaired link limit ({MAX_UNPAIRED_LINKS}) reached, refusing {}",
+                meta.id
+            );
+            return None;
+        }
+
+        self.call_backs.clear(meta.addr.ip());
+        let link_id = self.next_link_id;
+        self.next_link_id += 1;
+
+        if let Some(mut td) = trusted {
+            let renamed = td.device_name != meta.name || td.device_type != meta.device_type;
+            let address = local_ipv4(meta.addr).or(td.last_address);
+            if renamed || td.last_address != address {
+                td.device_name = meta.name.clone();
+                td.device_type = meta.device_type.clone();
+                td.last_address = address;
+                if let Err(e) = self.trust.save(td) {
+                    warn!("failed to update trust record for {}: {e}", meta.id);
+                }
+            }
+            if renamed {
+                self.renamed();
+            }
+        }
+        if !meta.incoming_capabilities.contains(packet::TYPE_COLOUR) {
+            // It went back to an older version, so what it told once holds no more.
+            self.set_own_colour(&meta.id, None);
+        }
+
+        let entry = self
+            .devices
+            .entry(meta.id.clone())
+            .or_insert_with(|| DeviceEntry {
+                id: meta.id.clone(),
+                name: meta.name.clone(),
+                device_type: meta.device_type.clone(),
+                protocol_version: meta.protocol_version,
+                paired: is_paired,
+                pairing: PairingMachine::new(is_paired),
+                link: None,
+                peer_addr: None,
+                pings_received: 0,
+                cert_der: meta.cert_der.clone(),
+                last_connected: None,
+                incoming_capabilities: HashSet::new(),
+                outgoing_capabilities: HashSet::new(),
+                request_ends: None,
+                clocks_differ: false,
+                colours: None,
+                places: None,
+                told: None,
+                followed: None,
+                #[cfg(all(feature = "icon", not(target_os = "macos")))]
+                arrival: None,
+            });
+
+        // Their yes was for the other certificate. Its link is gone, else this one was refused.
+        if !is_paired && entry.cert_der != meta.cert_der {
+            warn!("certificate changed for {}, it is not paired", meta.id);
+            entry.pairing = PairingMachine::new(false);
+            let old = std::mem::take(&mut entry.cert_der);
+            self.may_believe.push((meta.id.clone(), old));
+        }
+        entry.name = meta.name.clone();
+        entry.device_type = meta.device_type.clone();
+        entry.protocol_version = meta.protocol_version;
+        entry.paired = is_paired;
+        let device = (meta.id.clone(), meta.cert_der);
+        entry.cert_der.clone_from(&device.1);
+        entry.peer_addr = Some(meta.addr);
+        entry.last_connected = Some(Instant::now());
+        entry.incoming_capabilities = meta.incoming_capabilities;
+        entry.outgoing_capabilities = meta.outgoing_capabilities;
+
+        let believes = self.may_believe.iter().position(|d| *d == device);
+        if let Some(at) = believes {
+            self.may_believe.swap_remove(at);
+            let _ = tx.send(LinkMsg::Send(Packet::pair_reject()));
+        }
+
+        let weak_tx = tx.downgrade();
+        let may_drive = Rc::new(());
+        let may = Rc::downgrade(&may_drive);
+        // A change while the link was starting: its lane keys fit the choice of now, its lists do
+        // not. So it must end, also if the next change makes these lists right again.
+        let current = self.features.capabilities(self.trust.get(&meta.id));
+        // Dropping the old ActiveLink closes the old sender channel so the old task exits.
+        entry.told = None;
+        entry.link = Some(ActiveLink {
+            id: link_id,
+            tx,
+            addr: meta.addr,
+            ours: meta.ours,
+            listed: (meta.listed == current).then_some(meta.listed),
+            may_drive: Some(may_drive),
+            told: false,
+        });
+
+        self.changes.mark(changes::DEVICES);
+        info!(
+            "connected \"{}\" ({}) at {}:{} paired={}",
+            meta.name,
+            meta.id,
+            meta.addr.ip().to_canonical(),
+            meta.addr.port(),
+            is_paired
+        );
+
+        if is_paired {
+            self.tell_colour(&meta.id);
+            self.tell_place(&meta.id);
+            if let Some(ref tx) = self.clipboard_tx {
+                let _ = tx.send(ClipboardEvent::PeerReady(meta.id.clone()));
+            }
+            #[cfg(feature = "notifications")]
+            self.notifications_ready(&meta.id);
+            // The lane does not ask for each datagram, so only a device that may use it gets keys.
+            let kvm = [features::KVM_RECEIVE, features::KVM_SEND];
+            if kvm.iter().any(|id| self.allows(&meta.id, id))
+                && let Some(ref tx) = self.kvm_tx
+            {
+                let _ = tx.send(KvmEvent::PeerReady {
+                    takes_enter: self.peer_accepts_packet(&meta.id, packet::TYPE_KVM_ENTER),
+                    device_id: meta.id,
+                    peer_ip: meta.addr.ip().to_canonical(),
+                    lane_keys: meta.lane_keys,
+                    tx: weak_tx,
+                    may,
+                });
+            }
+        }
+
+        Some((link_id, is_paired))
+    }
+
+    pub fn paired(&self, device_id: &str) -> Option<&DeviceEntry> {
+        let device = self.devices.get(device_id);
+        // Its yes to us can come before a change there, and ours after it.
+        device.filter(|d| d.paired || d.pairing.state() == PairState::AcceptedByPeer)
+    }
+
+    /// Before [`Self::remove_link`], if it was not we who ended this link.
+    pub fn link_lost(&self, device_id: &str, link_id: u64) {
+        if let Some(link) = self.paired(device_id).and_then(|d| d.link.as_ref())
+            && link.id == link_id
+            && let Some(ref tx) = self.ended_tx
+        {
+            let _ = tx.send((device_id.to_owned(), link.addr));
+        }
+    }
+
+    pub fn remove_link(&mut self, device_id: &str, link_id: u64) {
+        self.end_link(device_id, link_id, true);
+    }
+
+    /// The links that are cut now.
+    pub fn cut_links(&self) -> Vec<u64> {
+        let links = self.devices.values().filter_map(|d| d.link.as_ref());
+        links.filter(|link| link.is_cut()).map(|l| l.id).collect()
+    }
+
+    /// After sleep, or for those that stayed cut. They still look alive here, but the others can have
+    /// given them up long ago, or nothing gets there any more.
+    pub fn end_links(&mut self, is_over: impl Fn(&ActiveLink) -> bool) {
+        let linked = |d: &DeviceEntry| {
+            let link = d.link.as_ref().filter(|link| is_over(link))?;
+            Some((d.id.clone(), link.id))
+        };
+        let links: Vec<_> = self.devices.values().filter_map(linked).collect();
+        for (device_id, link_id) in links {
+            if let Some(link) = &self.devices[&device_id].link {
+                let _ = link.tx.send(LinkMsg::Close);
+            }
+            self.link_lost(&device_id, link_id);
+            self.remove_link(&device_id, link_id);
+        }
+    }
+
+    fn end_link(&mut self, device_id: &str, link_id: u64, by_itself: bool) {
+        let Some(entry) = self.devices.get_mut(device_id) else {
+            return;
+        };
+        if entry.link.as_ref().is_none_or(|l| l.id != link_id) {
+            // Link was already replaced by a newer connection.
+            return;
+        }
+        // Else a device could ask again and again.
+        if entry.pairing.state() == PairState::RequestedByPeer
+            && let Some(address) = entry.peer_addr
+        {
+            let ip = address.ip().to_canonical();
+            self.pair_failures.record(ip, Instant::now());
+        }
+        // Its yes can be on the way.
+        if entry.pairing.state() == PairState::Requested {
+            let device = (entry.id.clone(), entry.cert_der.clone());
+            self.may_believe.push(device);
+        }
+        let waits = entry.pairing.state() == PairState::AcceptedByPeer;
+        entry.link = None;
+        // Our yes, which may still come, saves the address.
+        entry.peer_addr = entry.peer_addr.filter(|_| waits);
+        entry.incoming_capabilities.clear();
+        entry.outgoing_capabilities.clear();
+        entry.pairing.on_disconnect();
+        info!("disconnected \"{}\" ({})", entry.name, entry.id);
+
+        if !entry.paired && !waits {
+            self.devices.remove(device_id);
+        }
+        self.trust.seen(device_id);
+        self.changes.mark(changes::DEVICES);
+        #[cfg(feature = "notifications")]
+        self.notifications.link_lost(device_id);
+        if let Some(ref tx) = self.clipboard_tx {
+            let _ = tx.send(ClipboardEvent::PeersChanged);
+        }
+        if let Some(ref tx) = self.kvm_tx {
+            let _ = tx.send(KvmEvent::LinkLost {
+                device_id: device_id.to_owned(),
+                may_control: by_itself && self.allows(device_id, features::KVM_SEND),
+            });
+        }
+    }
+
+    /// The user tries again, maybe with the clock put right.
+    pub fn forget_clocks(&mut self) {
+        for device in self.devices.values_mut() {
+            device.clocks_differ = false;
+        }
+        self.changes.mark(changes::DEVICES);
+    }
+
+    /// The menus of the file managers show the names.
+    pub fn renamed(&self) {
+        if let Some(tx) = &self.files_tx {
+            let _ = tx.send(FilesEvent::Renamed);
+        }
+    }
+
+    /// The name of a device for people: the user's own one before the one that it gives itself.
+    pub fn shown_name(&self, device_id: &str) -> Option<&str> {
+        let trusted = self.trust.get(device_id).map(TrustedDevice::shown_name);
+        trusted.or_else(|| self.devices.get(device_id).map(|d| d.name.as_str()))
+    }
+
+    /// Also for the links that end with the daemon.
+    pub fn save_last_seen(&mut self) {
+        for device in self.devices.values().filter(|d| d.link.is_some()) {
+            self.trust.seen(&device.id);
+        }
+        self.trust.save_seen();
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "a flat list: one arm for each effect"
+    )]
+    pub fn apply_effects(&mut self, device_id: &str, effects: Vec<PairEffect>) {
+        if !effects.is_empty() {
+            self.changes.mark(changes::DEVICES);
+        }
+        for effect in effects {
+            match effect {
+                PairEffect::Send(pkt) => {
+                    let link = self.devices.get(device_id).and_then(|d| d.link.as_ref());
+                    if let Some(link) = link {
+                        let _ = link.tx.send(LinkMsg::Send(pkt));
+                    } else {
+                        // Only a no can come without a link.
+                        self.devices.remove(device_id);
+                    }
+                }
+                PairEffect::MayBelieve => {
+                    if let Some(d) = self.devices.get(device_id) {
+                        self.may_believe.push((d.id.clone(), d.cert_der.clone()));
+                    }
+                }
+                PairEffect::StartTimer => {
+                    if let Some(entry) = self.devices.get_mut(device_id) {
+                        entry.clocks_differ = false;
+                        entry.request_ends = None;
+                        // Whoever is asked anew, or asks, must not hear the old no later.
+                        let is_it =
+                            |d: &(String, Vec<u8>)| d.0 == entry.id && d.1 == entry.cert_der;
+                        self.may_believe.retain(|d| !is_it(d));
+                        self.pair_timer.notify_one();
+                    }
+                }
+                // The device may do nothing yet, so no module hears of it.
+                PairEffect::SaveTrust => {
+                    // It may have been paired before, and stand here since then.
+                    let follows = self.edge_of(device_id).is_none();
+                    if let Some(entry) = self.devices.get_mut(device_id) {
+                        entry.paired = true;
+                        entry.followed = None;
+                        let dev = TrustedDevice {
+                            device_id: entry.id.clone(),
+                            device_name: entry.name.clone(),
+                            device_type: entry.device_type.clone(),
+                            protocol_version: entry.protocol_version,
+                            cert_pem: der_to_cert_pem(&entry.cert_der),
+                            cert_der: entry.cert_der.clone(),
+                            paired_at: packet::now_secs(),
+                            last_address: entry.peer_addr.and_then(local_ipv4),
+                            allow: Some(Vec::new()),
+                            label: None,
+                            colour: None,
+                            own_colour: None,
+                            last_seen: None,
+                            follows,
+                        };
+                        if let Err(e) = self.trust.save(dev) {
+                            warn!("failed to save trust file for {device_id}: {e}");
+                        }
+                        self.tell_colour(device_id);
+                    }
+                }
+                PairEffect::RemoveTrust => {
+                    if let Some(entry) = self.devices.get_mut(device_id) {
+                        entry.paired = false;
+                        if let Some(ref mut link) = entry.link {
+                            link.listed = None;
+                            link.may_drive = None;
+                        }
+                    }
+                    if let Err(e) = self.trust.remove(device_id) {
+                        warn!("failed to remove trust file for {device_id}: {e}");
+                    }
+                    self.unpaired.notify_one();
+                    self.take_away(
+                        device_id,
+                        &[
+                            features::NOTIFICATIONS_RECEIVE,
+                            features::FILES_RECEIVE,
+                            features::FILES_SEND,
+                        ],
+                    );
+                    if let Some(ref tx) = self.clipboard_tx {
+                        let _ = tx.send(ClipboardEvent::PeersChanged);
+                    }
+                    if let Some(ref tx) = self.kvm_tx {
+                        let _ = tx.send(KvmEvent::LinkLost {
+                            device_id: device_id.to_owned(),
+                            may_control: false,
+                        });
+                    }
+                }
+                PairEffect::RecordFailure => {
+                    if let Some(ip) = self
+                        .devices
+                        .get(device_id)
+                        .and_then(|d| d.peer_addr.map(|a| a.ip().to_canonical()))
+                    {
+                        self.pair_failures.record(ip, Instant::now());
+                    }
+                }
+                PairEffect::ClearFailures => {
+                    if let Some(ip) = self
+                        .devices
+                        .get(device_id)
+                        .and_then(|d| d.peer_addr.map(|a| a.ip().to_canonical()))
+                    {
+                        self.pair_failures.clear(ip);
+                    }
+                }
+                PairEffect::ClocksDiffer => {
+                    if let Some(entry) = self.devices.get_mut(device_id) {
+                        entry.clocks_differ = true;
+                    }
+                }
+                PairEffect::LogInfo(msg) => info!("{msg}"),
+                PairEffect::LogDebug(msg) => debug!("{msg}"),
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm for each kind of packet, and the gate between them"
+    )]
+    pub fn handle_packet(
+        &mut self,
+        device_id: &str,
+        link_id: u64,
+        pkt: Packet,
+        room: Option<OwnedSemaphorePermit>,
+    ) {
+        let Some((name, is_paired, peer_ip, peer_cert_der)) =
+            self.devices.get(device_id).and_then(|d| {
+                if d.link.as_ref().is_none_or(|l| l.id != link_id) {
+                    return None;
+                }
+                Some((
+                    d.name.clone(),
+                    d.paired,
+                    d.peer_addr.map(|a| a.ip().to_canonical()),
+                    d.cert_der.clone(),
+                ))
+            })
+        else {
+            return;
+        };
+
+        match pkt.packet_type.as_str() {
+            packet::TYPE_IDENTITY => {}
+            packet::TYPE_PAIR => {
+                let Some(wants_pair) = pkt.body_bool("pair") else {
+                    debug!("ignoring kdeconnect.pair without boolean 'pair' from {device_id}");
+                    return;
+                };
+                let ts = pkt.body_i64("timestamp");
+                let locked =
+                    peer_ip.is_some_and(|ip| self.pair_failures.locked(ip, Instant::now()));
+                let our_spki = self.our_spki.clone();
+                let peer_spki = tls::cert_spki_der(&peer_cert_der);
+                let effects = match self.devices.get_mut(device_id) {
+                    Some(entry) => entry.pairing.on_pair_packet(
+                        wants_pair,
+                        ts,
+                        packet::now_secs(),
+                        locked,
+                        &our_spki,
+                        &peer_spki,
+                        &name,
+                        device_id,
+                    ),
+                    None => return,
+                };
+                self.apply_effects(device_id, effects);
+            }
+            _ if !is_paired => {
+                debug!(
+                    "dropping packet {} from unpaired device {device_id}",
+                    pkt.packet_type
+                );
+                // It may believe that we are paired. KDE Connect answers the same.
+                if let Some(entry) = self.devices.get_mut(device_id)
+                    && entry.pairing.state() == PairState::NotPaired
+                    && let Some(link) = &mut entry.link
+                    && !std::mem::replace(&mut link.told, true)
+                {
+                    let _ = link.tx.send(LinkMsg::Send(Packet::pair_reject()));
+                }
+            }
+            packet::TYPE_PING => {
+                if let Some(entry) = self.devices.get_mut(device_id) {
+                    entry.pings_received += 1;
+                    self.changes.mark(changes::DEVICES);
+                    info!("ping from \"{}\" ({})", entry.name, entry.id);
+                }
+            }
+            packet::TYPE_COLOUR => self.on_colour(device_id, &pkt),
+            // The gate for all that comes in. Also the packets of a feature that we do not have.
+            other if !self.may_receive(device_id, other) => {
+                debug!("dropping packet {other} from {device_id}: not allowed");
+            }
+            packet::TYPE_KVM_PLACE => self.on_place(device_id, &pkt),
+            packet::TYPE_CLIPBOARD => {
+                if let Some(content) = pkt.body_str("content") {
+                    debug!(
+                        "clipboard: received {} bytes from {device_id}",
+                        content.len()
+                    );
+                    if let Some(ref tx) = self.clipboard_tx {
+                        let _ = tx.send(ClipboardEvent::Incoming {
+                            device_id: device_id.to_owned(),
+                            content: content.to_owned(),
+                        });
+                    }
+                } else {
+                    debug!(
+                        "ignoring kdeconnect.clipboard without string 'content' from {device_id}"
+                    );
+                }
+            }
+            packet::TYPE_CLIPBOARD_CONNECT => {
+                if let Some(content) = pkt.body_str("content") {
+                    let timestamp = pkt.body_i64("timestamp").unwrap_or(0);
+                    debug!(
+                        "clipboard: received connect {} bytes from {device_id}",
+                        content.len()
+                    );
+                    if let Some(ref tx) = self.clipboard_tx {
+                        let _ = tx.send(ClipboardEvent::IncomingConnect {
+                            device_id: device_id.to_owned(),
+                            content: content.to_owned(),
+                            timestamp,
+                        });
+                    }
+                } else {
+                    debug!(
+                        "ignoring kdeconnect.clipboard.connect without string 'content' from {device_id}"
+                    );
+                }
+            }
+            packet::TYPE_CLIPBOARD_FILE => {
+                let Some(peer_ip) = peer_ip else {
+                    return;
+                };
+                debug!("clipboard: received file offer from {device_id}");
+                if let Some(ref tx) = self.clipboard_tx {
+                    let _ = tx.send(ClipboardEvent::IncomingFile {
+                        device_id: device_id.to_owned(),
+                        peer_ip,
+                        cert_der: peer_cert_der,
+                        packet: pkt,
+                    });
+                }
+            }
+            packet::TYPE_SHARE | packet::TYPE_SHARE_UPDATE | packet::TYPE_FOLDER => {
+                if let (Some(tx), Some(peer_ip)) = (&self.files_tx, peer_ip) {
+                    let _ = tx.send(FilesEvent::Packet {
+                        device_id: device_id.to_owned(),
+                        peer_ip,
+                        packet: pkt,
+                        at: Instant::now(),
+                    });
+                } else {
+                    debug!("files: ignoring a packet from {device_id}, files are off");
+                }
+            }
+            #[cfg(feature = "notifications")]
+            packet::TYPE_NOTIFICATION => {
+                let is_phone = self.peer_accepts_packet(device_id, packet::TYPE_NOTIFICATION_REPLY);
+                self.notifications
+                    .on_packet(device_id, peer_ip, peer_cert_der, is_phone, pkt);
+            }
+            other if other.starts_with(packet::KVM_PREFIX) => {
+                #[cfg(feature = "drag")]
+                if other == packet::TYPE_KVM_PING
+                    && pkt.body_i64("files") > Some(0)
+                    && let Some(tx) = &self.files_tx
+                {
+                    let _ = tx.send(FilesEvent::Dropped(device_id.to_owned()));
+                }
+                if let Some(ref tx) = self.kvm_tx {
+                    let _ = tx.send(KvmEvent::IncomingPacket {
+                        device_id: device_id.to_owned(),
+                        packet: pkt,
+                        at: Instant::now(),
+                        room,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Tells a paired device the colour of this computer, if it knows the packet.
+    fn tell_colour(&self, device_id: &str) {
+        let colour = self.features.stored().colour;
+        self.send_to_peer_if_capable(device_id, &colour.packet());
+    }
+
+    fn on_colour(&mut self, device_id: &str, pkt: &Packet) {
+        let Some(own) = Colour::read(&pkt.body) else {
+            debug!("ignoring a colour from {device_id} that we do not know");
+            return;
+        };
+        let is_new = |device: &TrustedDevice| device.own_colour != Some(own);
+        if !self.trust.get(device_id).is_some_and(is_new) {
+            return;
+        }
+        let Some(entry) = self.devices.get_mut(device_id) else {
+            return;
+        };
+        if !counts(&mut entry.colours) {
+            debug!("ignoring a colour from {device_id}: too many");
+            return;
+        }
+        self.set_own_colour(device_id, Some(own));
+        // It may have dropped ours, before its user said yes. What is not new gets no answer, so this ends.
+        self.tell_colour(device_id);
+    }
+
+    /// Keeps what a paired device told, or that it tells none.
+    fn set_own_colour(&mut self, device_id: &str, own: Option<Colour>) {
+        let device = self.trust.get(device_id);
+        let Some(mut device) = device.filter(|d| d.own_colour != own).cloned() else {
+            return;
+        };
+        device.own_colour = own;
+        if let Err(e) = self.trust.keep(device) {
+            warn!("failed to save the colour of {device_id}: {e}");
+        }
+        self.changes.mark(changes::DEVICES);
+        self.coloured.notify_one();
+    }
+
+    /// What this computer takes instead of `ours`, see [`Colour::gives_way`].
+    pub fn other_colour(&self, ours: Colour) -> Option<Colour> {
+        let theirs = self
+            .trust
+            .iter()
+            .filter_map(|device| match device.own_colour {
+                Some(own) => Some((device.device_id.as_str(), own)),
+                None => device.colour.map(colour::here),
+            });
+        ours.gives_way(&self.our_id, &theirs.collect::<Vec<_>>())
+    }
+
+    fn may_receive(&self, device_id: &str, packet_type: &str) -> bool {
+        let device = self.trust.get(device_id);
+        device.is_some_and(|device| self.features.may_receive(device, packet_type))
+    }
+
+    /// The time begins for each pairing that waits for a yes and has none yet, and what is over
+    /// ends: all of them if `limit` is `None`. Returns the first end, to ask again then.
+    pub fn end_requests(&mut self, limit: Option<Duration>) -> Option<Instant> {
+        let now = Instant::now();
+        let (mut over, mut first) = (Vec::new(), None);
+        for d in self.devices.values_mut() {
+            let times = match d.pairing.state() {
+                PairState::NotPaired | PairState::Paired => continue,
+                // Our user has to go to the other computer and back.
+                PairState::AcceptedByPeer => 4,
+                PairState::Requested | PairState::RequestedByPeer => 1,
+            };
+            let ends = limit.map_or(now, |limit| {
+                *d.request_ends.get_or_insert(now + times * limit)
+            });
+            first = Some(first.map_or(ends, |first: Instant| first.min(ends)));
+            if ends <= now {
+                over.push((d.id.clone(), d.pairing.on_timeout()));
+            }
+        }
+        for (id, effects) in over {
+            self.apply_effects(&id, effects);
+        }
+        first
+    }
+
+    pub fn list_devices_json(&self) -> Vec<Value> {
+        let mut items: Vec<&DeviceEntry> = Vec::new();
+        for new in self.devices.values() {
+            // A `sort_by` for this short list would make the program 7 KB larger.
+            let at = items.partition_point(|d| (&d.name, &d.id) < (&new.name, &new.id));
+            items.insert(at, new);
+        }
+        items.into_iter().map(|d| self.device_json(d)).collect()
+    }
+
+    pub fn device_json(&self, d: &DeviceEntry) -> Value {
+        let addr = d
+            .peer_addr
+            .map(|a| format!("{}:{}", a.ip().to_canonical(), a.port()));
+        let mut entry = json!({
+            "id": d.id,
+            "name": d.name,
+            "type": d.device_type,
+            "paired": d.paired,
+            "connected": d.is_connected(),
+            "address": addr,
+            "pair_state": d.pairing.state().as_str(),
+            "verification": d.pairing.pending_code(),
+            "pings_received": d.pings_received,
+        });
+        if d.link.is_some() {
+            let there = features::allowed_there(&d.incoming_capabilities, &d.outgoing_capabilities);
+            entry["theyAllow"] = json!(there);
+            // A phone and KDE Connect cannot. The window says so before somebody chooses one.
+            entry["takesFolders"] = json!(d.incoming_capabilities.contains(packet::TYPE_FOLDER));
+        }
+        let waits = d.pairing.pending_code().and(d.request_ends);
+        if let Some(ends) = waits {
+            entry["expiresIn"] = json!(ends.duration_since(Instant::now()).as_secs());
+        }
+        if d.clocks_differ {
+            entry["why"] = json!("clock");
+        }
+        if let Some(device) = self.trust.get(&d.id) {
+            entry["features"] = self.features.of_device(device);
+            entry["offers"] = json!(self.features.offers(device));
+            entry["label"] = json!(device.label);
+            entry["colour"] = json!(device.shown_colour());
+            if device.own_colour.is_some() {
+                entry["ownColour"] = json!(true);
+            }
+            entry["pairedAt"] = json!(device.paired_at);
+            entry["lastSeen"] = json!(device.last_seen);
+        }
+        entry
+    }
+
+    pub fn our_spki(&self) -> &[u8] {
+        &self.our_spki
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tokio::sync::mpsc::{UnboundedReceiver, error::TryRecvError, unbounded_channel};
+
+    use super::*;
+    use crate::features::FEATURES;
+    use crate::identity;
+    use crate::trust::tests::device;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    /// An address that each computer has, and one of the examples in books, which none has.
+    const HERE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1716);
+    const NOWHERE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 1716);
+
+    /// A linked device that lists every type, and all that hears of its packets.
+    struct Probe {
+        registry: Registry,
+        link: UnboundedReceiver<LinkMsg>,
+        clipboard: UnboundedReceiver<ClipboardEvent>,
+        files: UnboundedReceiver<FilesEvent>,
+        kvm: UnboundedReceiver<KvmEvent>,
+        tmp: tempfile::TempDir,
+    }
+
+    impl Probe {
+        fn new(allow: &[&str]) -> Self {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let ours = identity::load_or_create(&tmp.path().join("a"), &tmp.path().join("b"));
+            let ours = ours.expect("identity");
+            let mut trust = TrustStore::load(tmp.path()).expect("load");
+            trust.keep(device(ID, allow)).expect("save");
+            let mut registry = Registry::new(trust, &ours, Rc::default());
+            let (clipboard_tx, clipboard) = unbounded_channel();
+            registry.set_clipboard_tx(clipboard_tx);
+            let (files_tx, files) = unbounded_channel();
+            registry.set_files_tx(Some(files_tx));
+            let (kvm_tx, kvm) = unbounded_channel();
+            registry.set_kvm_tx(kvm_tx);
+            #[cfg(feature = "notifications")]
+            {
+                let config = tls::build_client_config(ours.cert_der, ours.key_der);
+                let config = config.expect("config");
+                registry.notifications.turn_on(config);
+            }
+            let (tx, link) = unbounded_channel();
+            let types = FEATURES.iter().flat_map(|f| f.outgoing);
+            let meta = LinkMeta {
+                id: ID.to_owned(),
+                name: "Laptop".to_owned(),
+                device_type: "laptop".to_owned(),
+                protocol_version: 8,
+                cert_der: Vec::new(),
+                addr: "127.0.0.1:1716".parse().expect("address"),
+                ours: HERE,
+                incoming_capabilities: types.map(|t| (*t).to_owned()).collect(),
+                outgoing_capabilities: HashSet::new(),
+                listed: registry.capabilities_for(&[]),
+                lane_keys: None,
+            };
+            registry.add_link(meta, tx).expect("accepted");
+            Self {
+                registry,
+                link,
+                clipboard,
+                files,
+                kvm,
+                tmp,
+            }
+        }
+
+        /// How much the modules heard since the last call.
+        fn heard(&mut self) -> usize {
+            fn count<T>(events: &mut UnboundedReceiver<T>) -> usize {
+                let all = std::iter::from_fn(|| match events.try_recv() {
+                    Ok(_) => Some(()),
+                    Err(TryRecvError::Empty) => None,
+                    Err(e) => panic!("{e}"),
+                });
+                all.count()
+            }
+            let all = count(&mut self.clipboard) + count(&mut self.files) + count(&mut self.kvm);
+            #[cfg(feature = "notifications")]
+            let all = {
+                let items = self.registry.notifications.status(false)["items"].clone();
+                self.registry.notifications.forget(ID);
+                all + items.as_array().expect("items").len()
+            };
+            let told = self
+                .registry
+                .devices
+                .get_mut(ID)
+                .and_then(|d| d.told.take());
+            all + usize::from(told.is_some())
+        }
+
+        /// Whether a link ended, and by itself.
+        #[cfg(all(feature = "kvm", feature = "clipboard", target_os = "linux"))]
+        fn lost(&mut self) -> Option<bool> {
+            let events = std::iter::from_fn(|| self.kvm.try_recv().ok());
+            let mut lost = events.filter_map(|event| match event {
+                KvmEvent::LinkLost { may_control, .. } => Some(may_control),
+                _ => None,
+            });
+            lost.next()
+        }
+
+        fn hears(&mut self, packet_type: &str) -> bool {
+            self.heard();
+            // Enough for each module to take it.
+            let body = json!({ "content": "x", "id": "1", "title": "t", "edge": "left" });
+            let body = body.as_object().expect("an object").clone();
+            let link_id = self.registry.devices[ID].link.as_ref().expect("a link").id;
+            let packet = Packet::new(packet_type, body);
+            self.registry.handle_packet(ID, link_id, packet, None);
+            self.heard() > 0
+        }
+    }
+
+    #[test]
+    fn new_colours_are_counted_for_a_minute() {
+        let mut probe = Probe::new(&[]);
+        let link_id = probe.registry.devices[ID].link.as_ref().expect("a link").id;
+        let counts = |probe: &mut Probe, name: &'static str| {
+            let packet = Colour { name, picked: true }.packet();
+            probe.registry.handle_packet(ID, link_id, packet, None);
+            probe.registry.trust.get(ID).expect("paired").shown_colour() == Some(name)
+        };
+        // The same once more is nothing new.
+        assert!((0..100).all(|_| counts(&mut probe, "sky")));
+        for i in 1..MAX_COLOURS {
+            assert!(
+                counts(&mut probe, ["sky", "plum"][usize::from(i % 2)]),
+                "{i}"
+            );
+        }
+        assert!(!counts(&mut probe, "leaf") && !counts(&mut probe, "coral"));
+        // The minute is over.
+        let entry = probe.registry.devices.get_mut(ID).expect("listed");
+        let (since, _) = entry.colours.expect("counted");
+        entry.colours = Some((since.checked_sub(COLOUR_TIME).expect("a time"), MAX_COLOURS));
+        assert!(counts(&mut probe, "leaf") && counts(&mut probe, "coral"));
+
+        // What is picked here for it does not count beside what it tells.
+        let mut device = probe.registry.trust.get(ID).expect("paired").clone();
+        device.colour = Some("sky");
+        probe.registry.trust.keep(device).expect("save");
+        let ours = |name| Colour {
+            name,
+            picked: false,
+        };
+        assert_eq!(probe.registry.other_colour(ours("sky")), None);
+        assert!(probe.registry.other_colour(ours("coral")).is_some());
+    }
+
+    #[test]
+    fn a_place_follows_only_so_often() {
+        for (asks, most, time) in [(false, 6, 60), (true, 3, 600)] {
+            let mut probe = Probe::new(&[features::KVM_SEND]);
+            let mut device = probe.registry.trust.get(ID).expect("paired").clone();
+            device.follows = true;
+            probe.registry.trust.keep(device).expect("save");
+            let now = Instant::now();
+            assert_eq!(
+                probe.registry.next_move(asks, now),
+                Err(None),
+                "nothing was told"
+            );
+            // A build without the mouse neither takes the word nor keeps it.
+            let is_built = cfg!(feature = "kvm");
+            assert_eq!(probe.hears(packet::TYPE_KVM_PLACE), is_built);
+            if !is_built {
+                return;
+            }
+            let told = Told {
+                edge: Some("left"),
+                chosen: true,
+            };
+            probe.registry.devices.get_mut(ID).expect("listed").told = Some(told);
+            for _ in 0..most {
+                assert!(probe.registry.next_move(asks, Instant::now()).is_ok());
+                probe.registry.has_followed(ID, asks);
+            }
+            let later = probe.registry.next_move(asks, Instant::now());
+            let at = later.expect_err("too often").expect("a time");
+            assert!(at >= now + Duration::from_secs(time));
+            assert!(probe.registry.next_move(asks, at).is_ok());
+        }
+    }
+
+    #[test]
+    fn devices_are_listed_by_name_and_then_by_id() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ours = identity::load_or_create(&tmp.path().join("a"), &tmp.path().join("b"));
+        let mut trust = TrustStore::load(tmp.path()).expect("load");
+        for (id, name) in [("4", "b"), ("1", "c"), ("3", "a"), ("2", "b"), ("5", "a")] {
+            let mut device = device(&id.repeat(32), &[]);
+            name.clone_into(&mut device.device_name);
+            trust.keep(device).expect("save");
+        }
+        let registry = Registry::new(trust, &ours.expect("identity"), Rc::default());
+        let list = registry.list_devices_json();
+        let ids = list.iter().map(|d| &d["id"].as_str().expect("an ID")[..1]);
+        assert_eq!(ids.collect::<String>(), "35241");
+    }
+
+    /// Every type of every feature, both ways: with all other features it does not pass, and with
+    /// only its own one it does. A new feature is in here by itself. Only `drag` sends what one that it
+    /// needs may send as well, so it looks at its own right in `Files::send_dragged`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn nothing_passes_that_is_not_allowed() {
+        // Notifications ask the phone again from a task.
+        let local = tokio::task::LocalSet::new();
+        let _in_it = local.enter();
+        for feature in FEATURES.iter().filter(|f| f.built && !f.global) {
+            let id = feature.id;
+            assert!(
+                !feature.incoming.is_empty() || !feature.outgoing.is_empty(),
+                "{id} has no packet types, so the gate cannot hold anything back"
+            );
+            let others = FEATURES.iter().map(|f| f.id).filter(|other| *other != id);
+            let others: Vec<&str> = others.collect();
+            let only: Vec<&str> = feature.needs.iter().copied().chain([id]).collect();
+            for (allow, passes) in [(&[][..], false), (&others, false), (&only, true)] {
+                let mut probe = Probe::new(allow);
+                // Either of the two sends and takes the place.
+                let kvm = [features::KVM_SEND, features::KVM_RECEIVE];
+                let is_kvm = kvm.contains(&id) && kvm.iter().any(|id| allow.contains(id));
+                let is_place = |t: &str| is_kvm && t == packet::TYPE_KVM_PLACE;
+                for packet_type in feature.incoming {
+                    let passes = passes || is_place(packet_type);
+                    let hears = probe.hears(packet_type);
+                    assert_eq!(hears, passes, "{packet_type} in, with {allow:?}");
+                }
+                for packet_type in feature.outgoing {
+                    let is_shared =
+                        id == features::FILES_DRAG && allow.contains(&features::FILES_SEND);
+                    let passes = passes || is_shared || is_place(packet_type);
+                    let may = probe.registry.may_send(ID, packet_type);
+                    assert_eq!(may, passes, "{packet_type} out, with {allow:?}");
+                    // Nobody hears "sent" for what the link would drop.
+                    while probe.link.try_recv().is_ok() {}
+                    let packet = Packet::new(*packet_type, serde_json::Map::new());
+                    let sent = probe.registry.send_to_peer_if_capable(ID, &packet);
+                    assert_eq!((sent, probe.link.try_recv().is_ok()), (passes, passes));
+                    let peers = probe.registry.capable_peers(packet_type).len();
+                    assert_eq!(peers, usize::from(passes));
+                }
+            }
+        }
+        let all: Vec<&str> = FEATURES.iter().map(|f| f.id).collect();
+        let mut probe = Probe::new(&all);
+        for unknown in ["kdeconnect.runcommand.request", "deskweave.kvm.new"] {
+            assert!(!probe.hears(unknown) && !probe.registry.may_send(ID, unknown));
+        }
+
+        // With every right, but the device does not list the type, or is not paired any more.
+        while probe.link.try_recv().is_ok() {}
+        let goes = |probe: &mut Probe, packet_type: &str| {
+            let packet = Packet::new(packet_type, serde_json::Map::new());
+            let sent = probe.registry.send_to_peer_if_capable(ID, &packet);
+            assert_eq!(probe.link.try_recv().is_ok(), sent, "{packet_type}");
+            sent
+        };
+        let built = FEATURES.iter().filter(|f| f.built && !f.global);
+        let types: Vec<&str> = built.flat_map(|f| f.outgoing).copied().collect();
+        for packet_type in &types {
+            assert!(goes(&mut probe, packet_type), "{packet_type}");
+            let entry = probe.registry.devices.get_mut(ID).expect("listed");
+            entry.incoming_capabilities.remove(*packet_type);
+            assert!(!goes(&mut probe, packet_type), "{packet_type} not listed");
+            let entry = probe.registry.devices.get_mut(ID).expect("listed");
+            entry
+                .incoming_capabilities
+                .insert((*packet_type).to_owned());
+        }
+        probe.registry.trust.remove(ID).expect("removed");
+        for packet_type in types {
+            assert!(!goes(&mut probe, packet_type), "{packet_type} not paired");
+        }
+    }
+
+    #[cfg(feature = "kvm")]
+    #[test]
+    fn only_a_device_that_may_use_the_lane_gets_one() {
+        for (allow, has_lane) in [
+            (&["clipboard", "files-receive"][..], false),
+            (&["kvm-receive"], true),
+            (&["kvm-send"], true),
+        ] {
+            let mut probe = Probe::new(allow);
+            let ready = probe.kvm.try_recv();
+            let is_ready = matches!(ready, Ok(KvmEvent::PeerReady { .. }));
+            assert_eq!(is_ready, has_lane, "{allow:?}");
+        }
+    }
+
+    /// Its packets may wait in the queue of the module, so that must know it at once.
+    #[cfg(feature = "kvm")]
+    #[test]
+    fn a_device_may_not_drive_from_the_moment_that_it_is_said() {
+        for unpaired in [false, true] {
+            let mut probe = Probe::new(&["kvm-receive"]);
+            let Ok(KvmEvent::PeerReady { may, tx, .. }) = probe.kvm.try_recv() else {
+                panic!("not ready")
+            };
+            // As a transfer of files does.
+            let _held = tx.upgrade().expect("the link is there");
+            assert_eq!(may.strong_count(), 1);
+            if unpaired {
+                probe
+                    .registry
+                    .apply_effects(ID, vec![PairEffect::RemoveTrust]);
+            } else {
+                probe.registry.trust.keep(device(ID, &[])).expect("save");
+                probe.registry.close_outdated_link(ID);
+            }
+            assert_eq!(may.strong_count(), 0, "unpaired: {unpaired}");
+            assert!(matches!(
+                probe.kvm.try_recv(),
+                Ok(KvmEvent::LinkLost { .. })
+            ));
+        }
+    }
+
+    /// The type passes the gate with `files`, and another device may have the clipboard on.
+    #[test]
+    fn a_shared_text_needs_the_right_to_the_clipboard() {
+        for (allow, passes) in [
+            (&["files-receive"][..], false),
+            (&["files-receive", "clipboard"], cfg!(feature = "clipboard")),
+        ] {
+            let mut probe = Probe::new(allow);
+            let other = device(&"f".repeat(32), &["clipboard"]);
+            probe.registry.trust.keep(other).expect("save");
+            probe.heard();
+            probe.registry.put_on_clipboard(ID, "text");
+            assert_eq!(probe.heard() > 0, passes, "{allow:?}");
+        }
+    }
+
+    /// Its choice is for one certificate. Another one with the same ID learns nothing of it.
+    #[test]
+    fn the_lists_are_for_one_certificate() {
+        let probe = Probe::new(&["clipboard", "files-receive"]);
+        let stranger = probe.registry.features.capabilities(None);
+        let always = [packet::TYPE_PING, packet::TYPE_COLOUR];
+        assert_eq!(stranger.incoming, always);
+        assert_eq!(stranger.outgoing, always);
+        let mut trust = TrustStore::load(probe.tmp.path()).expect("load");
+        let [ours, forged] = [(); 2].map(|()| {
+            let (id, _, cert_pem, _) = identity::generate_self_signed().expect("certificate");
+            let cert = identity::parse_cert_pem(&cert_pem).expect("parse").to_vec();
+            (id, cert)
+        });
+        let mut known = device(&ours.0, &["clipboard", "files-receive"]);
+        known.cert_der = ours.1.clone();
+        trust.keep(known).expect("save");
+        // As if the ID in the forged one were the same.
+        let mut wrong = device(&forged.0, &["clipboard", "files-receive"]);
+        wrong.cert_der = ours.1.clone();
+        trust.keep(wrong).expect("save");
+        let mut registry = probe.registry;
+        registry.trust = trust;
+        let lists = registry.capabilities_for(&ours.1);
+        assert_eq!(
+            lists != stranger,
+            cfg!(any(feature = "clipboard", feature = "files"))
+        );
+        assert!(registry.capabilities_for(&forged.1) == stranger);
+        assert!(registry.capabilities_for(b"no certificate") == stranger);
+    }
+
+    #[test]
+    fn a_connection_saves_the_address_only_if_it_has_changed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ours = identity::load_or_create(&tmp.path().join("a"), &tmp.path().join("b"));
+        let (id, _, cert_pem, _) = identity::generate_self_signed().expect("certificate");
+        let cert_der = identity::parse_cert_pem(&cert_pem).expect("parse").to_vec();
+        let mut trust = TrustStore::load(tmp.path()).expect("load");
+        let phone = TrustedDevice {
+            device_id: id.clone(),
+            device_name: "Phone".to_owned(),
+            device_type: "phone".to_owned(),
+            protocol_version: 8,
+            cert_der: cert_der.clone(),
+            cert_pem,
+            paired_at: 0,
+            last_address: None,
+            allow: None,
+            label: None,
+            colour: None,
+            own_colour: None,
+            last_seen: None,
+            follows: false,
+        };
+        trust.save(phone).expect("save");
+        let mut registry = Registry::new(trust, &ours.expect("identity"), Rc::default());
+        let mut connect = |address: &str| {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let meta = LinkMeta {
+                id: id.clone(),
+                name: "Phone".to_owned(),
+                device_type: "phone".to_owned(),
+                protocol_version: 8,
+                cert_der: cert_der.clone(),
+                addr: format!("{address}:1716").parse().expect("address"),
+                ours: HERE,
+                incoming_capabilities: HashSet::new(),
+                outgoing_capabilities: HashSet::new(),
+                listed: Features::default().capabilities(None),
+                lane_keys: None,
+            };
+            registry.add_link(meta, tx).expect("accepted");
+            let saved = TrustStore::load(tmp.path()).expect("reload");
+            saved.get(&id).and_then(|d| d.last_address)
+        };
+        let [home, work] = [Ipv4Addr::new(10, 0, 0, 7), Ipv4Addr::new(192, 168, 1, 7)];
+        assert_eq!(connect("10.0.0.7"), Some(home));
+        assert_eq!(connect("192.168.1.7"), Some(work));
+        assert_eq!(connect("100.64.0.7"), Some(work), "of Tailscale");
+        assert_eq!(connect("[fd00::7]"), Some(work));
+
+        fs::remove_dir_all(tmp.path().join("trusted")).expect("remove");
+        assert_eq!(connect("192.168.1.7"), None, "written without a change");
+    }
+
+    #[test]
+    fn after_sleep_each_link_is_made_anew() {
+        let mut probe = Probe::new(&[]);
+        let (ended_tx, mut ended) = unbounded_channel();
+        probe.registry.set_ended_tx(ended_tx);
+        probe.registry.end_links(|_| false);
+        assert!(probe.registry.has_link(ID));
+        for _ in 0..2 {
+            probe.registry.end_links(|_| true);
+            assert!(!probe.registry.has_link(ID));
+        }
+        let mut messages = std::iter::from_fn(|| probe.link.try_recv().ok());
+        assert!(messages.any(|message| matches!(message, LinkMsg::Close)));
+        assert!(probe.registry.trust.get(ID).is_some(), "still paired");
+        assert_eq!(ended.try_recv().map(|(id, _)| id), Ok(ID.to_owned()));
+        assert_eq!(ended.try_recv(), Err(TryRecvError::Empty), "called once");
+    }
+
+    #[test]
+    fn without_our_address_a_link_is_cut() {
+        let mut probe = Probe::new(&[]);
+        let is_connected =
+            |registry: &Registry| registry.list_devices_json()[0]["connected"].clone();
+        assert_eq!(probe.registry.cut_links(), [0; 0]);
+        assert_eq!(is_connected(&probe.registry), true);
+        let entry = probe.registry.devices.get_mut(ID).expect("the device");
+        let link = entry.link.as_mut().expect("its link");
+        link.ours = NOWHERE;
+        let id = link.id;
+        assert_eq!(probe.registry.cut_links(), [id]);
+        assert_eq!(is_connected(&probe.registry), false);
+        assert!(probe.registry.has_link(ID), "it may be back in a moment");
+    }
+
+    /// `deny <device> clipboard` while the pointer is there: nobody lost anything.
+    #[cfg(all(feature = "kvm", feature = "clipboard", target_os = "linux"))]
+    #[test]
+    fn a_link_that_ends_for_a_choice_is_not_lost() {
+        let mut probe = Probe::new(&[features::KVM_SEND, features::CLIPBOARD]);
+        let trust = &mut probe.registry.trust;
+        let denied = trust.set_allowed(ID, &[features::CLIPBOARD], false);
+        denied.expect("saved");
+        assert!(probe.registry.close_outdated_link(ID).is_some());
+        assert_eq!(probe.lost(), Some(false));
+
+        let mut probe = Probe::new(&[features::KVM_SEND]);
+        let link = probe.registry.devices[ID].link.as_ref().expect("a link").id;
+        probe.registry.remove_link(ID, link);
+        assert_eq!(probe.lost(), Some(true));
+    }
+}
