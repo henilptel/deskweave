@@ -1,0 +1,33 @@
+name: try
+on:
+  push:
+    branches: ['try/**']
+permissions:
+  contents: read
+jobs:
+  load:
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo rm -f /var/lib/man-db/auto-update
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 xvfb x11-utils x11-xserver-utils dbus-daemon
+      - shell: bash
+        env:
+          DESKWEAVE_TEST_KVM: x11
+        run: |
+          cargo test -p deskweave --test kvm_capture --locked --no-run 2>&1 | tee b.log
+          p=$(sed -n 's|.*Executable.*(\(.*\))|\1|p' b.log)
+          for i in $(seq 12); do (while :; do :; done) & done
+          cd crates/deskweave
+          for i in $(seq 10); do "../../$p" hold_up_the_rest --nocapture --test-threads=1 > r.log 2>&1 && echo "ROUND rest ok" || { echo "ROUND rest BAD"; grep -A3 panicked r.log | cut -c1-300; }; done
+          for t in stood_still still_twice holds_the_driven; do for i in $(seq 20); do "../../$p" $t --nocapture --test-threads=1 > r.log 2>&1 && echo "ROUND $t ok" || { echo "ROUND $t BAD"; grep -A3 panicked r.log | cut -c1-300; }; done; done
+          kill $(jobs -p)
