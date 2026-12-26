@@ -309,7 +309,8 @@ def not_saved(a, id_b, far, linked):
     check("the other computer gets back over the edge", far.push(20, lambda: not driving("B")) or not driving("B"))
 
 
-def main():
+def set_up():
+    """The desktop, and two daemons that are paired: A controls B, and KDE has saved that it may."""
     start("pipewire", ["pipewire"])
     kwin = start_kwin()
     env = dict(WAYLAND_DISPLAY="wayland-try", QT_QUICK_BACKEND="software", KDE_FULL_SESSION="true", KDE_SESSION_VERSION="6")
@@ -336,6 +337,10 @@ def main():
         if saved(a):
             break
     check("the permission is saved", saved(a))
+    return a, b, far, id_a, id_b, linked, env
+
+def main():
+    a, b, far, id_a, id_b, linked, env = set_up()
 
     for _ in range(int(sys.argv[2])):
         for y, down in (90, 200), (650, -200):
@@ -393,4 +398,5 @@ def main():
     not_saved(a, id_b, far, linked)
 
 
-run(main)
+if __name__ == "__main__":
+    run(main)

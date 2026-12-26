@@ -11,6 +11,7 @@ in_fedora() {
   done
   scripts="$(cd "$(dirname "$0")" && pwd)"
   exec docker run --rm --init --privileged --shm-size 1g -v "$(cd "$1" && pwd):/weave:ro" -v "$scripts:/scripts:ro" ${REPO:+-v "$REPO:$REPO:ro"} \
+    ${OUT:+-v "$OUT:$OUT" -e OUT -e SEED -e DESKTOP -e SCRIPT -e MORE} \
     "$image" timeout --kill-after 10 "${LIMIT:-420}" bash "/scripts/$(basename "$0")" inside "${@:2}"
 }
 

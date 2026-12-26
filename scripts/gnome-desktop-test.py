@@ -440,7 +440,8 @@ def two_screens(far):
         far.push(20, lambda: not driving("B"))
 
 
-def main():
+def set_up():
+    """The desktop, and two daemons that are paired: A controls B, and may be controlled."""
     global mouse, VERSION
     subprocess.run(["gsettings", "set", "org.gnome.desktop.input-sources", "sources",
                     "[('xkb', 'us'), ('xkb', 'de'), ('xkb', 'fr'), ('xkb', 'pl')]"], check=True)
@@ -493,6 +494,12 @@ def main():
     allow(a, linked, "allow", id_b, "be-controlled")
     allow(a, linked, "allow", id_b, "control")
     wait("second link", linked)
+    return a, b, id_a, id_b, linked, env
+
+
+def main():
+    a, b, id_a, id_b, linked, env = set_up()
+    files = [f"{DIR}/file {i}.txt" for i in range(100)]
 
     for _ in range(ROUNDS):
         crossed, took = bare()
@@ -541,4 +548,5 @@ def main():
     check("the strip was not given up", not lines("A", "does not say whether a window"))
 
 
-run(main)
+if __name__ == "__main__":
+    run(main)

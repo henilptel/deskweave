@@ -9,7 +9,7 @@ set -euo pipefail
 . "$(dirname "$0")/fedora.sh"
 if [[ $1 != inside ]]; then in_fedora "$1" "${2:-3}"; fi
 install dbus-daemon dbus-tools procps-ng python3 xorg-x11-server-Xvfb libX11 libXtst xorg-x11-server-Xwayland kwin libglvnd-gles libglvnd-egl mesa-libEGL mesa-libgbm mesa-dri-drivers \
-  qt6-qtwayland xdg-desktop-portal xdg-desktop-portal-kde pipewire dejavu-sans-fonts gtk4 python3-gobject gobject-introspection xkeyboard-config
+  qt6-qtwayland xdg-desktop-portal xdg-desktop-portal-kde pipewire dejavu-sans-fonts gtk4 python3-gobject gobject-introspection xkeyboard-config ${MORE:-}
 rpm -q kwin xdg-desktop-portal xdg-desktop-portal-kde
 export HOME=/tmp/home XDG_RUNTIME_DIR=/tmp/run TRY_DIR=/tmp/try XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE
 mkdir -m 700 "$HOME" "$XDG_RUNTIME_DIR" "$TRY_DIR"
@@ -18,7 +18,7 @@ mkdir -p -m 1777 /tmp/.X11-unix
 greeter="$(find /usr/lib* -name kscreenlocker_greet)"
 printf '#!/bin/sh\nwhile [ ! -e /tmp/unlock ]; do sleep 0.1; done\n' > "$greeter"
 status=0
-dbus-run-session -- python3 -Bu /scripts/kde-desktop-test.py /weave "$2" || status=$?
+dbus-run-session -- python3 -Bu "/scripts/${SCRIPT:-kde-desktop-test.py}" /weave "$2" || status=$?
 if [[ $status != 0 ]]; then
   echo "exit code $status"
   tail -n 40 "$TRY_DIR"/*.log
