@@ -3,6 +3,7 @@
 silence. What to do and when comes from a seed alone, so a run can be repeated. It goes on after a failure.
 Started like the test of the desktop it runs on: long-run.py <folder of the programs> <minutes>, with TRY_DIR and
   DESKTOP  x11, gnome or kde       SEED  a number       OUT  a folder for the table, the samples and the logs
+  LEAVE_OUT  what it shall not do, such as `lock`
 The other computer is always an X server without a screen. On Windows (DESKTOP windows, and `psutil` is needed) it is a second
 window station, which has a clipboard of its own but no pointer: only what is copied and sent, and it sleeps for a minute."""
 import csv
@@ -187,6 +188,7 @@ class Gnome:
         if self.it.js("Main.screenShield.locked"):
             self.it.lock(False)
         self.it.mouse = self.it.Mouse()  # GNOME ends it when it locks
+        log("     GNOME:", self.it.js("[Main.sessionMode.currentMode, Main.screenShield.active, Main.screenShield.locked]"), self.it.windows())
 
 
 class Kde:
@@ -443,7 +445,11 @@ class Use:
         time.sleep(1)
         if not is_home:
             raise Failed("locked, and the pointer is not home")
-        self.cross(rng, _)
+        if not comes(self.near.cross, 20):
+            raise Failed("unlocked, and the pointer does not cross for 20 s")
+        time.sleep(0.7)
+        if not self.near.back():
+            raise Failed("the pointer does not come home after the lock")
 
     def offline(self, rng, _):
         """The network is gone without a word, for a minute."""
@@ -483,6 +489,9 @@ def plan(rng, minutes, leaves_out):
     todo += [("file", "A")] * 2 + [("file", "B")] * 2 + [("lock", "-")]
     todo = [it for it in todo if it[0] not in leaves_out]
     longest = minutes * 60 / 15  # 20 minutes in a run of five hours
+    if minutes < 30:  # a short one is there to try each of them
+        for it in rng.sample(once := sorted(set(todo)), len(once)):
+            yield rng.uniform(1, 5), *it
     while True:
         low, high = rng.choices([(1, 20), (30, 180), (300, 1200)], (75, 18, 7))[0]
         yield min(rng.uniform(low, high), longest), *rng.choice(todo)
@@ -504,9 +513,9 @@ def numbers(pid):
     return int(status["VmRSS"].split()[0]), len(os.listdir(at + "/fd")), int(status["Threads"]), wakes, cpu
 
 
-def sample(daemons, ends):
+def sample(daemons, ends, actions):
     """Once a minute. The wake-ups are those since the last time."""
-    began, before = time.monotonic(), {}
+    began, before, count = time.monotonic(), {}, 0
     with open(OUT + "/samples.csv", "w", buffering=1) as f:
         out = csv.writer(f)
         out.writerow("minute daemon memory_kb files threads wakeups cpu_ms".split())
@@ -522,26 +531,33 @@ def sample(daemons, ends):
                 old = before.get(daemon.name, (wakes, cpu))
                 out.writerow([round((time.monotonic() - began) / 60), daemon.name, *row, wakes - old[0], cpu - old[1]])
                 before[daemon.name] = wakes, cpu
+            count += 1
+            if count % 10 == 0 or count == 3:  # a run that is cut off has a table, too
+                table(list(actions), (time.monotonic() - began) / 60)
             if ends.wait(60):
                 return
 
 
 def table(actions, minutes):
+    said = []
+    say = lambda line: said.append("TABLE | " + line)
     failed = [a for a in actions if a["result"] != "ok"]
-    print(f"TABLE | {DESKTOP} | seed {SEED} | {minutes:.0f} min | actions {len(actions)} | failed {len(failed)} | first failure after "
+    say(f"{DESKTOP} | seed {SEED} | {minutes:.0f} min | actions {len(actions)} | failed {len(failed)} | first failure after "
           + (f"{failed[0]['minute']} min: {failed[0]['action']} {failed[0]['side']}, {failed[0]['more']}" if failed else "-"))
     for what in sorted({a["action"] for a in actions}):
         those = [a for a in actions if a["action"] == what]
         good = [float(a["took"]) for a in those if a["result"] == "ok"]
-        print(f"TABLE | {what} | {len(those)} | failed {len(those) - len(good)} | longest good {max(good, default=0):.1f} s")
+        say(f"{what} | {len(those)} | failed {len(those) - len(good)} | longest good {max(good, default=0):.1f} s")
     rows = [r for r in csv.DictReader(open(OUT + "/samples.csv")) if r["memory_kb"] != "gone"]
     for name in "A", "B":
         mine = [r for r in rows if r["daemon"] == name]
         hour = min(mine, key=lambda r: abs(int(r["minute"]) - 60))
         for when, r in ("start", mine[0]), ("1 h", hour), ("end", mine[-1]):
-            print(f"TABLE | {name} {when} (minute {r['minute']}) | {r['memory_kb']} KB | {r['files']} files | {r['threads']} threads"
+            say(f"{name} {when} (minute {r['minute']}) | {r['memory_kb']} KB | {r['files']} files | {r['threads']} threads"
                   f" | {r['wakeups']} wake-ups | {r['cpu_ms']} ms CPU in that minute")
-    desktop_test.sys.stdout.flush()
+    with open(OUT + "/table.part", "w", encoding="utf-8") as f:
+        f.write("\n".join(said) + "\n")
+    os.replace(OUT + "/table.part", OUT + "/table.txt")
 
 
 def main():
@@ -552,7 +568,7 @@ def main():
         one.cli("allow", other, "files")
     use = Use(near, a, b, id_a, id_b)
     wait("link by itself", lambda: time.sleep(0.5) or use.linked(), 90)
-    leaves_out = set(getattr(near, "leaves_out", ()))
+    leaves_out = {*getattr(near, "leaves_out", ()), *os.environ.get("LEAVE_OUT", "").split()}
     if "cross" not in leaves_out:
         wait("the pointer crosses", lambda: near.cross(), 60)
         time.sleep(1)
@@ -569,10 +585,10 @@ def main():
             log("left out: the lock,", e)
     use.tidy()
 
-    ends = threading.Event()
-    sampler = threading.Thread(target=sample, args=((a, b), ends))
+    ends, actions = threading.Event(), []
+    sampler = threading.Thread(target=sample, args=((a, b), ends, actions), daemon=True)
     sampler.start()
-    began, actions, down_since = time.monotonic(), [], None
+    began, down_since = time.monotonic(), None
     each_outage = min(3600, MINUTES * 60 / 2)
     next_outage, rng = each_outage, random.Random(SEED)
     steps = plan(rng, MINUTES, leaves_out)
@@ -584,7 +600,7 @@ def main():
         seed = rng.getrandbits(64)  # what an action takes from its own numbers does not change the plan
         if passed() > next_outage - 1:
             action, side, next_outage = "offline", "-", next_outage + each_outage
-        time.sleep(silence)
+        time.sleep(max(1, min(silence, MINUTES * 60 - passed())))
         at, error = passed(), None
         try:
             getattr(use, action)(random.Random(seed), side)
@@ -617,6 +633,7 @@ def main():
     ends.set()
     sampler.join()
     table(actions, passed() / 60)
+    print(open(OUT + "/table.txt").read(), flush=True)
 
 
 def main_and_logs():
