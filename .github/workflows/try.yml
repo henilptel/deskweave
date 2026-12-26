@@ -1,0 +1,40 @@
+on: { push: { branches: ['try/alonew-*'] } }
+permissions: { contents: read, actions: read }
+jobs:
+  winbuild:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build -p deskweave --release --locked --bins --no-default-features --features mdns,notifications,icon,files,clipboard,kvm
+      - uses: actions/upload-artifact@v4
+        with: { name: winbin, path: "target/release/deskweaved.exe\ntarget/release/deskweave.exe" }
+  win:
+    needs: winbuild
+    runs-on: windows-2025
+    timeout-minutes: 170
+    defaults: { run: { shell: bash } }
+    strategy: { fail-fast: false, matrix: { k: ["newaddr.2,wifi.10,wifi.90 20","other.300 14","other.10,silent.90 20"] } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: winbin, path: bin }
+      - run: python -u rig/win.py ${{ matrix.k }}
+      - if: always()
+        run: tail -n 45 /c/rig/a/log.txt /c/rig/b/log.txt | cut -c1-160
+  turns:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: bin, path: old, run-id: 51919423356, github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@v4
+        with: { name: bin, path: new, run-id: 51955756223, github-token: "${{ github.token }}" }
+      - run: |
+          chmod +x old/* new/*; mkdir im out
+          printf 'FROM ubuntu:24.04\nENV DEBIAN_FRONTEND=noninteractive\nRUN apt-get update -q && apt-get install -yq --no-install-recommends python3 xvfb xclip tcpdump nftables iproute2 procps >/dev/null\n' > im/Dockerfile
+          timeout 600 docker build -q -t rig im
+          for i in 1 2 3 4; do for b in old new; do
+            docker run --rm --init --network none --cap-add NET_ADMIN --cap-add SYS_ADMIN --cap-add NET_RAW --security-opt apparmor=unconfined --security-opt seccomp=unconfined -v $PWD/rig:/r/rig:ro -v $PWD/$b:/r/bin:ro -w /r rig python3 -u rig/rest.py silent.90.none 12 bin > out/$b$i.txt 2>&1 &
+          done; done; wait
+          for b in old new; do echo "== $b"; cat out/$b?.txt | grep '^{'; done; tail -n 12 out/*1.txt | cut -c1-150
