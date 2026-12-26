@@ -61,6 +61,7 @@ def mine(far):
     random.seed(7)
     S = {0: (1280, 720), 1: (1280, 720), 2: (1600, 800)}
     LAYOUTS = {
+        "single": [(0, 0, 0, True)],
         "right, shifted down": [(0, 0, 0, True), (1, 1280, 100, False)],
         "right, shifted up": [(0, 0, 100, True), (1, 1280, 0, False)],
         "left": [(1, 0, 0, False), (0, 1280, 0, True)],
