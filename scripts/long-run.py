@@ -3,7 +3,8 @@
 silence. What to do and when comes from a seed alone, so a run can be repeated. It goes on after a failure.
 Started like the test of the desktop it runs on: long-run.py <folder of the programs> <minutes>, with TRY_DIR and
   DESKTOP  x11, gnome or kde       SEED  a number       OUT  a folder for the table, the samples and the logs
-The other computer is always an X server without a screen."""
+The other computer is always an X server without a screen. On Windows (DESKTOP windows, and `psutil` is needed) it is a second
+window station, which has a clipboard of its own but no pointer: only what is copied and sent, and it sleeps for a minute."""
 import csv
 import ctypes
 import importlib.util
@@ -15,12 +16,15 @@ import struct
 import subprocess
 import threading
 import time
+import types
 import zlib
+from multiprocessing.connection import Client, Listener
 
 import desktop_test
 from desktop_test import BIN, DIR, Daemon, FarMouse, comes, driving, far_screen, lines, log, pair, run, start, wait
 
 DESKTOP, SEED, OUT, MINUTES = os.environ["DESKTOP"], int(os.environ["SEED"]), os.environ["OUT"], float(desktop_test.sys.argv[2])
+IS_WINDOWS = os.name == "nt"
 A_PORT, B_PORT = 1826, 1827
 KEYS = range(30, 39)  # a to l
 FAR = dict(DISPLAY=":77")
@@ -33,6 +37,10 @@ def start_daemon(self):
     other = B_PORT if self.port == A_PORT else A_PORT
     self.env.update(DESKWEAVE_TEST_NO_CLIPBOARD=None, HOME=home, XDG_CONFIG_HOME=None,
                     DESKWEAVE_DISCOVERY_TARGETS=f"127.0.0.1:{other}")
+    if IS_WINDOWS:
+        with open(home + "/config/config.json", "w") as f:
+            json.dump({"deviceName": self.name, "mdns": False, "icon": False, "files": {"folder": os.path.abspath(home + "/Downloads")}}, f)
+        self.env.update(HOME=None)
     usual_start(self)
 
 
@@ -214,6 +222,145 @@ class Kde:
         self.it.lock(False)
 
 
+class WindowsClipboard:
+    """Of the window station that this program is in."""
+
+    def __init__(self):
+        self.user, self.kernel = ctypes.WinDLL("user32", use_last_error=True), ctypes.WinDLL("kernel32", use_last_error=True)
+        for of, name, result, *takes in (
+                (self.user, "GetClipboardData", ctypes.c_void_p, ctypes.c_uint), (self.user, "OpenClipboard", ctypes.c_int, ctypes.c_void_p),
+                (self.user, "SetClipboardData", ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p),
+                (self.kernel, "GlobalAlloc", ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t),
+                (self.kernel, "GlobalLock", ctypes.c_void_p, ctypes.c_void_p), (self.kernel, "GlobalUnlock", ctypes.c_int, ctypes.c_void_p),
+                (self.kernel, "GlobalSize", ctypes.c_size_t, ctypes.c_void_p)):
+            getattr(of, name).restype, getattr(of, name).argtypes = result, takes
+
+    def format(self, kind):
+        return self.user.RegisterClipboardFormatW("PNG") if kind == "image/png" else 13
+
+    def copy(self, data, kind):
+        if kind != "image/png":
+            data = data.decode().encode("utf-16-le") + b"\0\0"
+        memory = self.kernel.GlobalAlloc(2, len(data))
+        ctypes.memmove(self.kernel.GlobalLock(memory), data, len(data))
+        self.kernel.GlobalUnlock(memory)
+        wait("clipboard", lambda: self.user.OpenClipboard(None), 5)
+        self.user.EmptyClipboard()
+        self.user.SetClipboardData(self.format(kind), memory)
+        self.user.CloseClipboard()
+
+    def paste(self, kind):
+        wait("clipboard", lambda: self.user.OpenClipboard(None), 5)
+        try:
+            memory = self.user.GetClipboardData(self.format(kind))
+            if not memory:
+                return b""
+            data = ctypes.string_at(self.kernel.GlobalLock(memory), self.kernel.GlobalSize(memory))
+            self.kernel.GlobalUnlock(memory)
+        finally:
+            self.user.CloseClipboard()
+        if kind == "image/png":
+            return data[:data.rfind(b"IEND") + 8]
+        return data.decode("utf-16-le", "replace").split("\0")[0].encode()
+
+
+def in_the_station():
+    """The other side of `Station`: it starts the daemon there, and copies and pastes."""
+    clipboard, process = WindowsClipboard(), None
+    with Listener(("127.0.0.1", 0)) as listener:
+        with open(f"{DIR}/station.part", "w") as f:
+            f.write(str(listener.address[1]))
+        os.replace(f"{DIR}/station.part", f"{DIR}/station.port")
+        with listener.accept() as asks:
+            try:
+                while True:
+                    what, *args = asks.recv()
+                    try:
+                        if what == "start":
+                            env = {k: v for k, v in {**os.environ, **args[1]}.items() if v is not None}
+                            log_file = open(args[2], "ab")
+                            process = subprocess.Popen(args[0], stdout=log_file, stderr=log_file, env=env)
+                            answer = process.pid
+                        elif what == "poll":
+                            answer = process.poll()
+                        else:
+                            answer = getattr(clipboard, what)(*args)
+                        asks.send((True, answer))
+                    except Exception as e:
+                        asks.send((False, f"{type(e).__name__}: {e}"))
+            except (EOFError, ConnectionError):
+                if process:
+                    process.kill()
+
+
+class Station:
+    def __init__(self):
+        user, kernel = ctypes.WinDLL("user32", use_last_error=True), ctypes.WinDLL("kernel32", use_last_error=True)
+        user.CreateWindowStationW.restype = user.CreateDesktopW.restype = user.GetProcessWindowStation.restype = ctypes.c_void_p
+        user.SetProcessWindowStation.argtypes = [ctypes.c_void_p]
+        usual = user.GetProcessWindowStation()
+        self.station = user.CreateWindowStationW("weave-b", 0, 0x37F, None)
+        if not self.station or not user.SetProcessWindowStation(self.station):
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.desk = user.CreateDesktopW("desk", None, None, 0, 0x10000000, None)
+        user.SetProcessWindowStation(usual)
+        if not self.desk:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.name = "weave-b\\desk"
+        # STARTUPINFOW: its size, and the desktop
+        info = ctypes.create_string_buffer(104)
+        name = ctypes.create_unicode_buffer(self.name)
+        struct.pack_into("I", info, 0, 104)
+        struct.pack_into("Q", info, 16, ctypes.addressof(name))
+        command = subprocess.list2cmdline([desktop_test.sys.executable, os.path.abspath(__file__), BIN, "0", "station"])
+        if not kernel.CreateProcessW(None, ctypes.create_unicode_buffer(command), None, None, False, 0x08000000, None, None, info,
+                                     ctypes.create_string_buffer(24)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        wait("the other window station", lambda: os.path.exists(f"{DIR}/station.port"))
+        self.asks, self.lock = Client(("127.0.0.1", int(open(f"{DIR}/station.port").read()))), threading.Lock()
+
+    def ask(self, *what):
+        with self.lock:
+            self.asks.send(what)
+            good, answer = self.asks.recv()
+        if not good:
+            raise RuntimeError(answer)
+        return answer
+
+    def copy(self, data, kind):
+        self.ask("copy", data, kind)
+
+    def paste(self, kind):
+        return self.ask("paste", kind)
+
+
+class Windows:
+    text = "text"
+    leaves_out = {"cross", "lock"}
+
+    def set_up(self):
+        self.clipboard, station = WindowsClipboard(), Station()
+        self.far_clipboard = station
+        usual = desktop_test.start
+
+        def begin(name, argv, **env):
+            if name != "B":
+                return usual(name, argv, **env)
+            pid = station.ask("start", argv, env, f"{DIR}/{name}.log")
+            return types.SimpleNamespace(pid=pid, poll=lambda: station.ask("poll"), returncode="?")
+        desktop_test.start = begin
+        a, b = Daemon("A", A_PORT), Daemon("B", B_PORT)
+        id_a, id_b, linked = pair(a, b)
+        wait("link", linked)
+        return a, b, id_a, id_b
+
+    def unlock(self):
+        pass
+
+    def back(self):
+        pass
+
+
 def picture(rng):
     side = rng.randint(40, 200)
     rows = b"".join(b"\0" + rng.randbytes(side * 3) for _ in range(side))
@@ -229,8 +376,9 @@ class Failed(Exception):
 class Use:
     def __init__(self, near, a, b, id_a, id_b):
         self.near, self.a, self.b, self.ids = near, a, b, {"A": id_a, "B": id_b}
-        self.far, self.boards = Hand(":77"), {"A": near.clipboard, "B": Clipboard(FAR)}
-        self.kinds = {"A": near.text, "B": "UTF8_STRING"}
+        self.far = None if IS_WINDOWS else Hand(":77")
+        self.boards = {"A": near.clipboard, "B": near.far_clipboard if IS_WINDOWS else Clipboard(FAR)}
+        self.kinds = {"A": near.text, "B": near.text if IS_WINDOWS else "UTF8_STRING"}
 
     def linked(self):
         return self.a.peer("connected") and self.b.peer("connected")
@@ -301,10 +449,18 @@ class Use:
         """The network is gone without a word, for a minute."""
         rule = lambda what: [subprocess.run([*([] if os.getuid() == 0 else ["sudo"]), "iptables", "-w", what, "INPUT", "-i", "lo", "-p", kind,
                                              "-m", "multiport", "--ports", f"{A_PORT},{B_PORT}", "-j", "DROP"], check=True) for kind in ("tcp", "udp")]
-        rule("-I")
-        time.sleep(60)
-        ended = not self.linked()
-        rule("-D")
+        if IS_WINDOWS:  # its firewall lets everything pass that stays on the computer: the other one sleeps instead
+            import psutil
+            other = psutil.Process(self.b.process.pid)
+            other.suspend()
+            time.sleep(60)
+            ended = not self.a.peer("connected")
+            other.resume()
+        else:
+            rule("-I")
+            time.sleep(60)
+            ended = not self.linked()
+            rule("-D")
         began = time.monotonic()
         if not comes(lambda: time.sleep(0.5) or self.linked(), 180):
             raise Failed("no link 180 s after the network is back")
@@ -321,14 +477,31 @@ class Use:
                 log("     tidy:", e)
 
 
-def plan(rng, minutes, with_lock):
+def plan(rng, minutes, leaves_out):
     """(seconds of silence, action, side). Only the seed decides."""
     todo = [("text", "A")] * 6 + [("text", "B")] * 6 + [("picture", "A"), ("picture", "B")] + [("cross", "-")] * 6
-    todo += [("file", "A")] * 2 + [("file", "B")] * 2 + [("lock", "-")] * with_lock
+    todo += [("file", "A")] * 2 + [("file", "B")] * 2 + [("lock", "-")]
+    todo = [it for it in todo if it[0] not in leaves_out]
     longest = minutes * 60 / 15  # 20 minutes in a run of five hours
     while True:
         low, high = rng.choices([(1, 20), (30, 180), (300, 1200)], (75, 18, 7))[0]
         yield min(rng.uniform(low, high), longest), *rng.choice(todo)
+
+
+def numbers(pid):
+    """Memory in KB, files, threads, wake-ups and ms of CPU until now."""
+    if IS_WINDOWS:
+        import psutil
+        p = psutil.Process(pid)
+        cpu = p.cpu_times()
+        return (p.memory_info().rss // 1024, p.num_handles(), p.num_threads(), p.num_ctx_switches().voluntary,
+                round((cpu.user + cpu.system) * 1000))
+    at = f"/proc/{pid}"
+    status = dict(line.split(":\t", 1) for line in open(at + "/status") if ":\t" in line)
+    wakes = sum(int(line.split()[1]) for task in os.listdir(at + "/task")
+                for line in open(f"{at}/task/{task}/status") if line.startswith("voluntary"))
+    cpu = sum(map(int, open(at + "/stat").read().rpartition(")")[2].split()[11:13])) * 10
+    return int(status["VmRSS"].split()[0]), len(os.listdir(at + "/fd")), int(status["Threads"]), wakes, cpu
 
 
 def sample(daemons, ends):
@@ -339,15 +512,10 @@ def sample(daemons, ends):
         out.writerow("minute daemon memory_kb files threads wakeups cpu_ms".split())
         while True:
             for daemon in daemons:
-                at = f"/proc/{daemon.process.pid}"
                 try:
-                    status = dict(line.split(":\t", 1) for line in open(at + "/status") if ":\t" in line)
-                    wakes = sum(int(line.split()[1]) for task in os.listdir(at + "/task")
-                                for line in open(f"{at}/task/{task}/status") if line.startswith("voluntary"))
-                    cpu = sum(map(int, open(at + "/stat").read().rpartition(")")[2].split()[11:13])) * 10
-                    row = int(status["VmRSS"].split()[0]), len(os.listdir(at + "/fd")), int(status["Threads"])
-                except (OSError, KeyError):
-                    row = wakes = cpu = 0
+                    *row, wakes, cpu = numbers(daemon.process.pid)
+                except Exception:  # it has ended
+                    row = None
                 if not row:
                     out.writerow([round((time.monotonic() - began) / 60), daemon.name, "gone"])
                     continue
@@ -377,26 +545,28 @@ def table(actions, minutes):
 
 
 def main():
-    near = dict(x11=X11, gnome=Gnome, kde=Kde)[DESKTOP]()
+    near = dict(x11=X11, gnome=Gnome, kde=Kde, windows=Windows)[DESKTOP]()
     a, b, id_a, id_b = near.set_up()
     for one, other in (a, id_b), (b, id_a):
         one.cli("allow", other, "clipboard")
         one.cli("allow", other, "files")
     use = Use(near, a, b, id_a, id_b)
     wait("link by itself", lambda: time.sleep(0.5) or use.linked(), 90)
-    wait("the pointer crosses", lambda: near.cross(), 60)
-    time.sleep(1)
-    near.back()
+    leaves_out = set(getattr(near, "leaves_out", ()))
+    if "cross" not in leaves_out:
+        wait("the pointer crosses", lambda: near.cross(), 60)
+        time.sleep(1)
+        near.back()
     log("clipboard:", a.cli("clipboard").strip(), "|", b.cli("clipboard").strip())
 
-    with_lock = True
-    try:
-        near.lock()
-        time.sleep(1)
-        near.unlock()
-    except Exception as e:
-        with_lock = False
-        log("left out: the lock,", e)
+    if "lock" not in leaves_out:
+        try:
+            near.lock()
+            time.sleep(1)
+            near.unlock()
+        except Exception as e:
+            leaves_out.add("lock")
+            log("left out: the lock,", e)
     use.tidy()
 
     ends = threading.Event()
@@ -405,7 +575,7 @@ def main():
     began, actions, down_since = time.monotonic(), [], None
     each_outage = min(3600, MINUTES * 60 / 2)
     next_outage, rng = each_outage, random.Random(SEED)
-    steps = plan(rng, MINUTES, with_lock)
+    steps = plan(rng, MINUTES, leaves_out)
     out = csv.DictWriter(open(OUT + "/actions.csv", "w", buffering=1), "number minute silence action side result took more".split())
     out.writeheader()
     passed = lambda: time.monotonic() - began
@@ -459,4 +629,7 @@ def main_and_logs():
 
 
 if __name__ == "__main__":
+    if desktop_test.sys.argv[3:] == ["station"]:
+        in_the_station()
+        desktop_test.sys.exit()
     run(main_and_logs)
