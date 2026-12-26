@@ -1,0 +1,1654 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! What a press, a key and a hand do in each situation, and that everything the state says is really
+//! there. The other drawn tests search for parts by name; here a part that is not found is a failure.
+#[allow(dead_code)] // the example and `drawn.rs` use the rest of it
+mod made_up;
+mod measure;
+
+use deskweave_ui::state::{COLOURS, Known, Open, View, view};
+use deskweave_ui::words::{ICON, ICON_BROKE, JUST_CONNECTED, NO_PANEL};
+use deskweave_ui::{
+    App, Course, Kind, LineKind, Look, Page, Place, Switch, Theme, Tone, show, window,
+};
+use i_slint_backend_testing::mock_elapsed_time;
+use measure::{Case, Rect, SIZES, contrast, near, open, open_this, words_in};
+use slint::platform::Key;
+use slint::{
+    Color, ComponentHandle, LogicalPosition, PhysicalSize, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer,
+};
+use std::{cell::RefCell, collections::HashSet, rc::Rc, time::Duration};
+
+/// High enough that no side has to scroll.
+const HIGH: (u32, u32) = (1060, 1000);
+
+fn each(sizes: &[(u32, u32)], check: impl Fn(&Case)) {
+    for name in made_up::NAMES {
+        for size in sizes {
+            check(&open(name, Theme::Light, *size));
+        }
+    }
+}
+
+impl Case {
+    /// What can be pressed and has words on it.
+    fn buttons(&self) -> Vec<(String, Rect)> {
+        let lists: Vec<_> = self
+            .any("Choice")
+            .iter()
+            .map(|e| e.absolute_position())
+            .collect();
+        self.any("Pressable")
+            .iter()
+            .filter(|e| !lists.contains(&e.absolute_position()))
+            .filter_map(|e| Some((words_in(e)?, Rect::of(e))))
+            .collect()
+    }
+    /// The colours to choose from.
+    fn dots(&self) -> Vec<Rect> {
+        let mut dots: Vec<_> = self.any("Pressable").iter().map(Rect::of).collect();
+        dots.retain(|r| near(r.right - r.x, 28.0) && near(r.bottom - r.y, 28.0));
+        dots.sort_by(|a, b| a.x.total_cmp(&b.x));
+        dots
+    }
+    fn draw(&self) -> Picture {
+        Picture(self.app.window().take_snapshot().unwrap())
+    }
+    /// What lies below such a window is not found.
+    fn scrolls(&self) -> bool {
+        self.h < HIGH.1 as f32 && self.view.page == Page::Side
+    }
+}
+
+struct Picture(SharedPixelBuffer<Rgba8Pixel>);
+
+impl Picture {
+    fn at(&self, x: f32, y: f32) -> [u8; 3] {
+        let p = self.0.as_slice()[y as usize * self.0.width() as usize + x as usize];
+        [p.r, p.g, p.b]
+    }
+    /// How many pixels are to be told from those in the other picture.
+    fn differs(&self, o: &Self) -> usize {
+        let all = self.0.as_slice().iter().zip(o.0.as_slice());
+        all.filter(|(a, b)| a != b && contrast([a.r, a.g, a.b], [b.r, b.g, b.b]) > 1.5)
+            .count()
+    }
+}
+
+fn rgb(c: Color) -> [u8; 3] {
+    [c.red(), c.green(), c.blue()]
+}
+
+/// Every button with words, and what it says when it is pressed. Written out, because whoever mixes up
+/// two of them in `state.rs` would else change the test with it: "No" must never accept a stranger.
+const BUTTONS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "code",
+        &[
+            BACK,
+            ("Yes, the same", "Same mac 9B4F 21C7"),
+            ("No", "Differ "),
+        ],
+    ),
+    (
+        "found",
+        &[BACK, ("Connect", "Connect mac"), ("Look again", "Look ")],
+    ),
+    ("looking", &[BACK, ("Connect a phone instead", "Phone ")]),
+    ("waiting", &[BACK, ("Cancel", "Cancel ")]),
+    (
+        "what",
+        &[
+            BACK,
+            ("Turn on all three", "All mac"),
+            ("Let me choose", "Choose mac"),
+        ],
+    ),
+    (
+        "what-asks",
+        &[
+            BACK,
+            ("Turn on all three", "All mac"),
+            ("Let me choose", "Choose mac"),
+        ],
+    ),
+    (
+        "what-asks-gnome",
+        &[
+            BACK,
+            ("Turn on all three", "All mac"),
+            ("Let me choose", "Choose mac"),
+        ],
+    ),
+    (
+        "where",
+        &[
+            BACK,
+            ("Left", "Place 0"),
+            ("Right", "Place 1"),
+            ("Above", "Place 2"),
+            ("Below", "Place 3"),
+            ("Later", "Choose mac"),
+        ],
+    ),
+    // Only the sides where nobody stands.
+    (
+        "where-taken",
+        &[BACK, ("Right", "Place 1"), ("Later", "Choose mac")],
+    ),
+    ("where-asks", &[BACK, ("Later", "Done ")]),
+    ("there", &[BACK, ("Later", "Done ")]),
+    ("try", &[BACK, ("Skip", "Done ")]),
+    (
+        "try-refused",
+        &[BACK, ("Ask again", "Choice "), ("Later", "Done ")],
+    ),
+    ("try-driven", &[BACK, ("Later", "Done ")]),
+    ("try-older", &[BACK, ("Skip", "Done ")]),
+    (
+        "try-differ",
+        &[BACK, ("Put it on the left", "Place 0"), ("Later", "Done ")],
+    ),
+    ("worked", &[BACK, ("Done", "Done ")]),
+    ("back", &[BACK, ("Done", "Done ")]),
+    ("not-found", &[BACK, ("Try again", "Look "), A_PHONE]),
+    ("port-taken", &[BACK, ("Try again", "Look "), A_PHONE]),
+    ("typed", &[BACK, ("Try again", "Look "), A_PHONE]),
+    ("no-answer", &[BACK, ("Try again", "Look ")]),
+    ("clocks", &[BACK, ("Try again", "Look ")]),
+    (
+        "refused",
+        &[BACK, ("Try again", "Look "), ("Back", "Cancel ")],
+    ),
+    (
+        "asked-typing",
+        &[BACK, ("Look", "Look "), ("Try again", "Look "), A_PHONE],
+    ),
+    (
+        "another-there",
+        &[BACK, ("Look", "Look "), ("Try again", "Look "), A_PHONE],
+    ),
+    (
+        "another-clock",
+        &[BACK, ("Look", "Look "), ("Try again", "Look "), A_PHONE],
+    ),
+    ("old-version", &[("Start again", "Resume ")]),
+    ("differs", &[BACK, ("Try again", "Look ")]),
+    (
+        "add",
+        &[
+            BACK,
+            ("Computer", "Look "),
+            ("Phone", "Phone "),
+            ("Back", "Cancel "),
+        ],
+    ),
+    ("phone-steps", &[BACK, ("Back", "Add ")]),
+    ("map-1", &[("Add a device", "Add ")]),
+    ("map-2", &[]),
+    ("map-3", &[]),
+    ("map-5", &[]),
+    ("moved", &[("Undo", "Undo ")]),
+    ("forgotten", &[("Undo", "Undo ")]),
+    ("pointer-there", &[]),
+    ("driven", &[]),
+    ("driven-settings", DRIVEN),
+    ("scroll-lock", &[]),
+    ("desktop-asks", &[]),
+    ("notes", &[]),
+    ("nobody", &[]),
+    ("paused", &[("Turn on again", "Resume ")]),
+    ("device", &[ALL, SEND, FOLDER, FORGET]),
+    ("device-left", &[ALL, SEND, FOLDER, FORGET_IMAC]),
+    ("phone", &[ALL, SEND, FORGET_PHONE]),
+    (
+        "messages",
+        &[
+            ALL,
+            SEND,
+            ("Open", "Message 9f3c2a7b1d5e6f80"),
+            FORGET_PHONE,
+        ],
+    ),
+    (
+        "message",
+        &[
+            ALL,
+            ("Send", "Answer 9f3c2a7b1d5e6f80 reply"),
+            (
+                "“\u{2068}Mark as read\u{2069}”",
+                "Answer 9f3c2a7b1d5e6f80 1",
+            ),
+            ("“\u{2068}Mute\u{2069}”", "Answer 9f3c2a7b1d5e6f80 2"),
+            ("Remove", "Answer 9f3c2a7b1d5e6f80 dismiss"),
+            ("Back", "Open phone"),
+        ],
+    ),
+    (
+        "message-away",
+        &[
+            ALL,
+            ("Remove", "Answer 9f3c2a7b1d5e6f80 dismiss"),
+            ("Back", "Open phone"),
+        ],
+    ),
+    ("working", &[ALL, SEND, FOLDER, FORGET]),
+    ("half", &[ALL, SEND, FOLDER, FORGET]),
+    ("over-there", &[ALL, SEND, FOLDER, FORGET]),
+    ("sending", &[ALL, ("Stop", "Stop "), FORGET]),
+    ("counting", &[ALL, ("Stop", "Stop "), FORGET]),
+    ("saving", &[ALL, ("Stop", "Stop "), FORGET]),
+    ("empty-files", &[ALL, ("Stop", "Stop "), FORGET]),
+    ("left-out", &[ALL, SEND, FOLDER, FORGET]),
+    (
+        "folder-not-sent",
+        &[ALL, ("Send the rest", "Rest "), SEND, FOLDER, FORGET],
+    ),
+    ("drag", &[]),
+    ("drag-to-nobody", &[]),
+    ("drag-side", &[ALL, SEND, FOLDER, FORGET]),
+    ("no-folders", &[ALL, SEND, FORGET_PHONE]),
+    ("coming", &[ALL, ("Stop", "Stop "), FORGET]),
+    (
+        "not-sent",
+        &[ALL, ("Send the rest", "Rest "), SEND, FOLDER, FORGET],
+    ),
+    (
+        "arrived",
+        &[
+            ALL,
+            ("Show", "Reveal Invoice March.pdf"),
+            SEND,
+            FOLDER,
+            ("Show", "Reveal site.old"),
+            ("Show", "Reveal IMG_2041.jpg"),
+            FORGET,
+        ],
+    ),
+    (
+        "received",
+        &[
+            ALL,
+            SEND,
+            FOLDER,
+            ("Show", "Reveal Invoice March.pdf"),
+            ("Show", "Reveal site.old"),
+            ("Show", "Reveal IMG_2041.jpg"),
+            FORGET,
+        ],
+    ),
+    ("copied", &[ALL, SEND, FOLDER, ("Hide", "Copied "), FORGET]),
+    ("picture", &[ALL, SEND, FOLDER, FORGET]),
+    ("picture-tall", &[ALL, SEND, FOLDER, FORGET]),
+    ("picture-tiny", &[ALL, SEND, FOLDER, FORGET]),
+    ("picture-unseen", &[ALL, SEND, FOLDER, FORGET]),
+    (
+        "problem",
+        &[ALL, ("Turn on", "Choice control on"), SEND, FOLDER, FORGET],
+    ),
+    (
+        "both-differ",
+        &[ALL, ("Put it on the left", "Place 0"), SEND, FOLDER, FORGET],
+    ),
+    ("nothing-on", &[ALL, ("Set it up", "Guide mac"), FORGET]),
+    ("not-here", &[ALL, ("Forget this device", "Forget kitchen")]),
+    (
+        "gone",
+        &[ALL, ("OK", "None "), ("Forget this device", "Forget mac")],
+    ),
+    ("phone-gone", &[ALL, ("Forget this device", "Forget phone")]),
+    ("no-network", &[]),
+    (
+        "no-network-device",
+        &[ALL, ("Forget this device", "Forget mac")],
+    ),
+    ("paused-device", &[ALL, ("Turn on again", "Resume ")]),
+    ("settings", SETTINGS),
+    ("ready-about", SETTINGS),
+    ("ready-nobody", SETTINGS),
+    ("waits-at-edge", SETTINGS),
+    ("ready-asks", SETTINGS),
+    ("no-panel", SETTINGS),
+    (
+        "asked",
+        &[
+            ALL,
+            ("Look", "Look "),
+            ("Change", "Folder "),
+            ("Turn off", "Pause "),
+            ("Quit", "Quit "),
+            ("Done", "Map "),
+            ("Keys and help", "Keys "),
+        ],
+    ),
+    ("keys", &[ALL, ("Back", "Settings ")]),
+    ("edit", EDIT),
+    ("edit-computer", EDIT),
+    (
+        "forget",
+        &[ALL, ("Forget", "ForgetNow mac"), ("Keep it", "Open mac")],
+    ),
+];
+const SETTINGS: &[(&str, &str)] = &[
+    ALL,
+    ("Change", "Folder "),
+    ("Turn off", "Pause "),
+    ("Quit", "Quit "),
+    ("Done", "Map "),
+    ("Keys and help", "Keys "),
+];
+/// Once beside the words that say who uses it, and once in its row.
+const DRIVEN: &[(&str, &str)] = &[
+    ALL,
+    ("Turn off", "Pause "),
+    ("Change", "Folder "),
+    ("Turn off", "Pause "),
+    ("Quit", "Quit "),
+    ("Done", "Map "),
+    ("Keys and help", "Keys "),
+];
+const EDIT: &[(&str, &str)] = &[ALL, ("Done", "Open mac")];
+const FORGET: (&str, &str) = ("Forget this device", "Forget mac");
+const FORGET_IMAC: (&str, &str) = ("Forget this device", "Forget imac");
+const FORGET_PHONE: (&str, &str) = ("Forget this device", "Forget phone");
+const A_PHONE: (&str, &str) = ("Connect a phone instead", "Phone ");
+const SEND: (&str, &str) = ("Send files", "Send ");
+const FOLDER: (&str, &str) = ("Send a folder", "SendFolder ");
+const ALL: (&str, &str) = ("All devices", "Map ");
+const BACK: (&str, &str) = ("All devices", "Cancel ");
+
+#[test]
+fn every_button_says_what_it_does() {
+    let listed: HashSet<_> = BUTTONS.iter().map(|b| b.0).collect();
+    assert_eq!(
+        listed,
+        made_up::NAMES.iter().copied().collect(),
+        "each situation"
+    );
+    for (name, expected) in BUTTONS {
+        for size in SIZES {
+            let c = open(name, Theme::Light, size);
+            let mut found = c.buttons();
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut expected: Vec<_> = expected.iter().collect();
+            expected.sort_by_key(|b| b.0);
+            if c.scrolls() {
+                let mut left: Vec<_> = found.iter().map(|f| &*f.0).collect();
+                let mut is_there = |word| {
+                    left.iter()
+                        .position(|w| *w == word)
+                        .map(|at| left.remove(at))
+                };
+                expected.retain(|b| is_there(b.0).is_some());
+            }
+            assert_eq!(
+                found.iter().map(|b| &*b.0).collect::<Vec<_>>(),
+                expected.iter().map(|b| b.0).collect::<Vec<_>>(),
+                "{}",
+                c.what
+            );
+            // The row at the bottom stands before what scrolls.
+            let bar = c.by_id("Side::bar").first().map_or(c.h, |b| Rect::of(b).y);
+            for ((text, r), (_, says)) in found.into_iter().zip(expected) {
+                if r.bottom <= bar || (r.y >= bar && r.bottom <= c.h) {
+                    assert_eq!(c.press(r.middle()), [*says], "{}: {text}", c.what);
+                } else {
+                    assert!(
+                        size.1 < HIGH.1 && c.app.get_page() == Page::Side,
+                        "{}: {text} is not in sight",
+                        c.what
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_switch_and_icon_says_what_it_does() {
+    each(&[HIGH, (600, HIGH.1)], |c| {
+        let press_all = |kind: &str| -> Vec<String> {
+            let mut all: Vec<_> = c.any(kind).iter().map(Rect::of).collect();
+            all.sort_by(|a, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).unwrap());
+            all.iter().flat_map(|r| c.press(r.middle())).collect()
+        };
+        let lines = c.view.left.lines.iter().chain(&c.view.right.lines);
+        let states: Vec<_> = lines
+            .filter(|l| l.kind == LineKind::Switch)
+            .map(|l| l.state)
+            .collect();
+        let words = match c.name {
+            "phone" | "messages" | "no-folders" => &["notifications", "clipboard", "files"][..],
+            "what" | "what-asks" | "what-asks-gnome" => &["drag"],
+            _ => &["control", "clipboard", "files", "drag", "be-controlled"],
+        };
+        let to = |state: &Switch| if *state == Switch::Off { "on" } else { "off" };
+        let switches = match c.name {
+            "settings" | "ready-about" | "ready-nobody" | "waits-at-edge" | "ready-asks"
+            | "driven-settings" | "no-panel" | "asked" => {
+                ["AtLogin ", "Icon ", "Arrivals ", "SwapControl "]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+            }
+            // Asked on the last page of connecting.
+            "worked" | "back" => vec!["AtLogin ".into()],
+            _ if states.is_empty() => vec![],
+            _ => {
+                assert_eq!(states.len(), words.len(), "{}", c.what);
+                let both = words.iter().zip(&states);
+                both.map(|(word, state)| format!("Choice {word} {}", to(state)))
+                    .collect()
+            }
+        };
+        assert_eq!(press_all("Toggle"), switches, "{}", c.what);
+        let edit = c.view.can_edit.then_some("Edit ");
+        let icons: Vec<&str> = match c.view.page {
+            Page::Pair => vec!["Close "],
+            Page::Map => vec!["Add ", "Settings ", "Close "],
+            Page::Side if c.w > 740.0 => ["Add ", "Settings "]
+                .into_iter()
+                .chain(edit)
+                .chain(["Close "])
+                .collect(),
+            Page::Side => edit.into_iter().chain(["Close "]).collect(),
+        };
+        assert_eq!(press_all("IconButton"), icons, "{}", c.what);
+    });
+}
+
+#[test]
+fn escape_goes_back() {
+    each(&[(1060, 640), (380, 480)], |c| {
+        c.key(Key::Escape);
+        let back = match c.view.page {
+            Page::Map => vec![],
+            Page::Side => vec!["Map "],
+            Page::Pair => vec!["Cancel "], // counts as "the codes differ", never as a yes
+        };
+        assert_eq!(c.heard.take(), back, "{}", c.what);
+    });
+}
+
+/// Goes round with Tab, until it is where it began, and gives a picture of each step.
+fn round(c: &Case) -> Vec<Picture> {
+    let mut seen: Vec<Picture> = vec![];
+    loop {
+        c.key(Key::Tab);
+        let now = c.draw();
+        let again = |first: &Picture| first.0.as_slice() == now.0.as_slice();
+        if seen.first().is_some_and(again) {
+            return seen;
+        }
+        seen.push(now);
+        assert!(seen.len() < 40, "{}: Tab finds no end", c.what);
+    }
+}
+
+/// One situation for each kind of thing that can be reached.
+fn the_keyboard_reaches_and_shows(theme: Theme) {
+    let names = [
+        "add",
+        "code",
+        "map-5",
+        "moved",
+        "forgotten",
+        "sending",
+        "problem",
+        "not-here",
+        "settings",
+        "edit",
+    ];
+    let mut hidden = vec![];
+    for name in names {
+        let c = open(name, theme, HIGH);
+        let count = c.any("Pressable").len() + c.any("Grab").len() + c.any("Field").len();
+        let without = c.draw();
+        let round = round(&c);
+        assert_eq!(round.len(), count, "{}", c.what);
+        for (step, picture) in round.iter().enumerate() {
+            let marked = picture.differs(&without);
+            if marked < 100 {
+                hidden.push(format!("{}: step {} ({marked})", c.what, step + 1));
+            }
+        }
+    }
+    assert!(hidden.is_empty(), "not to be seen: {hidden:#?}");
+}
+#[test]
+fn the_keyboard_reaches_and_shows_everything_in_light() {
+    the_keyboard_reaches_and_shows(Theme::Light);
+}
+#[test]
+fn the_keyboard_reaches_and_shows_everything_in_dark() {
+    the_keyboard_reaches_and_shows(Theme::Dark);
+}
+
+#[test]
+fn a_list_is_chosen_from() {
+    let words = [
+        (Place::Left, "on the left"),
+        (Place::Right, "on the right"),
+        (Place::Above, "above"),
+        (Place::Below, "below"),
+        (Place::Nowhere, "nowhere"),
+    ];
+    let looks = [
+        (Theme::System, "Like the system"),
+        (Theme::Light, "Light"),
+        (Theme::Dark, "Dark"),
+    ];
+    let check = |c: &Case, act: &str, at: usize, count: usize, word: &str| {
+        let list = &c.any("Choice")[0];
+        assert_eq!(words_in(list).unwrap(), word, "{}", c.what);
+        let r = Rect::of(list);
+        for i in 0..count {
+            assert_eq!(c.press(r.middle()), [""; 0], "it only opens the list");
+            let row = r.bottom + 4.0 + 5.0 + 32.0 * i as f32 + 16.0;
+            let heard = c.press(LogicalPosition::new(r.x + 40.0, row));
+            assert_eq!(heard, [format!("{act} {i}")], "{}", c.what);
+        }
+        // An arrow opens it, the next one moves in it, and Enter chooses.
+        let opened = (0..30).any(|_| {
+            c.key(Key::Tab);
+            let before = c.draw().0;
+            c.key(Key::DownArrow);
+            let now = c.draw().0;
+            let pixels = before.as_slice().iter().zip(now.as_slice());
+            pixels.filter(|(a, b)| a != b).count() > 5000 // more than a cursor in a field
+        });
+        assert!(opened, "{}: no arrow opens the list", c.what);
+        c.key(Key::DownArrow);
+        c.key(Key::Return);
+        let next = (at + 1).min(count - 1);
+        assert_eq!(c.heard.take(), [format!("{act} {next}")], "{}", c.what);
+    };
+    for (at, (place, word)) in words.into_iter().enumerate() {
+        let (mut known, open) = made_up::situation("device").unwrap();
+        known.devices[0].place = place;
+        check(
+            &open_this("device", &known, &open, Theme::Light, HIGH),
+            "Place",
+            at,
+            5,
+            word,
+        );
+    }
+    for (at, (theme, word)) in looks.into_iter().enumerate() {
+        let (mut known, open) = made_up::situation("settings").unwrap();
+        known.theme = theme;
+        check(
+            &open_this("settings", &known, &open, Theme::Light, HIGH),
+            "Theme",
+            at,
+            3,
+            word,
+        );
+    }
+}
+
+#[test]
+fn the_colour_that_is_pressed_is_the_one_that_is_meant() {
+    for (chosen, tone) in COLOURS.into_iter().enumerate() {
+        let (mut known, open) = made_up::situation("edit").unwrap();
+        known.devices[0].tone = tone;
+        let c = open_this("edit", &known, &open, Theme::Light, HIGH);
+        let dots = c.dots();
+        assert_eq!(dots.len(), COLOURS.len());
+        let picture = c.draw();
+        for (i, (r, tone)) in dots.iter().zip(COLOURS).enumerate() {
+            assert_eq!(c.press(r.middle()), [format!("Colour {i}")]);
+            let drawn = picture.at(r.middle().x, r.middle().y);
+            assert_eq!(
+                drawn,
+                rgb(c.app.global::<Look>().invoke_shades(tone).dark),
+                "{tone:?}"
+            );
+            let around = [
+                picture.at(r.middle().x, r.y - 2.5),
+                picture.at(r.middle().x, r.y - 6.0),
+            ];
+            assert_eq!(
+                contrast(around[0], around[1]) > 3.0,
+                i == chosen,
+                "the ring around {tone:?}"
+            );
+        }
+    }
+}
+
+/// In the settings of this computer: what another device has is crossed out, and neither the pointer nor the
+/// keyboard gets it.
+#[test]
+fn a_colour_that_is_taken_cannot_be_pressed() {
+    for theme in [Theme::Light, Theme::Dark] {
+        let (mut known, open) = made_up::situation("settings").unwrap();
+        known.tone = Tone::Plum;
+        let draw = |known: &Known| open_this("settings", known, &open, theme, HIGH);
+        known.taken.clear();
+        let all = draw(&known).dots();
+        assert_eq!(all.len(), COLOURS.len());
+        known.taken = vec![Tone::Coral, Tone::Sand, Tone::Slate];
+        let c = draw(&known);
+        assert_eq!(c.dots().len(), 3);
+        let picture = c.draw();
+        for (i, (r, tone)) in all.iter().zip(COLOURS).enumerate() {
+            let is_taken = known.taken.contains(&tone);
+            let expected = if is_taken {
+                vec![]
+            } else {
+                vec![format!("Colour {i}")]
+            };
+            assert_eq!(c.press(r.middle()), expected, "{tone:?}");
+            let shades = c.app.global::<Look>().invoke_shades(tone);
+            let is_full = picture.at(r.middle().x - 8.0, r.middle().y) == rgb(shades.dark);
+            assert_eq!(is_full, !is_taken, "{tone:?} looks as if");
+            let line = picture.at(r.middle().x, r.middle().y);
+            let beside = picture.at(r.middle().x - 8.0, r.middle().y);
+            assert_eq!(
+                contrast(line, beside) > 3.0,
+                is_taken,
+                "{tone:?} is crossed out"
+            );
+        }
+    }
+}
+
+#[test]
+fn everything_stands_where_it_says() {
+    let stands = |me: &Rect, r: &Rect| match () {
+        () if r.right < me.x => Place::Left,
+        () if r.x > me.right => Place::Right,
+        () if r.bottom < me.y => Place::Above,
+        () if r.y > me.bottom => Place::Below,
+        () => Place::Middle,
+    };
+    each(&SIZES, |c| {
+        let screens: Vec<_> = c.by_id("Standing::glass").iter().map(Rect::of).collect();
+        for (s, device) in screens.iter().zip(&c.view.devices) {
+            assert_eq!(
+                stands(&screens[0], s),
+                device.place,
+                "{}: {}",
+                c.what,
+                device.name
+            );
+        }
+        for (name, device) in c.by_id("Standing::name").iter().zip(&c.view.devices) {
+            assert_eq!(name.accessible_label().unwrap(), device.name, "{}", c.what);
+        }
+    });
+    // While one is held, the free places have names.
+    let c = open("map-2", Theme::Light, (1060, 640));
+    let screens: Vec<_> = c.by_id("Standing::glass").iter().map(Rect::of).collect();
+    let position = screens[1].middle();
+    c.down(position);
+    for step in 1..5u8 {
+        c.point(LogicalPosition::new(
+            position.x - f32::from(step) * 10.0,
+            position.y + 40.0,
+        ));
+    }
+    for (place, word) in [
+        (Place::Left, "Left"),
+        (Place::Right, "Right"),
+        (Place::Above, "Above"),
+        (Place::Below, "Below"),
+    ] {
+        let spot = c
+            .any("Words")
+            .into_iter()
+            .find(|e| e.accessible_label().is_some_and(|l| l == word));
+        assert_eq!(stands(&screens[0], &Rect::of(&spot.expect(word))), place);
+    }
+}
+
+/// A Mac cannot control others yet, and without Deskweave nothing can be saved.
+#[test]
+fn where_no_place_can_be_given_nothing_is_pulled_and_there_is_no_plus() {
+    let (known, open) = made_up::situation("map-2").unwrap();
+    let icons = [true, false].map(|can| {
+        let c = open_this("map-2", &known, &open, Theme::Light, (1060, 640));
+        let mut view = view(&known, &open);
+        (view.can_place, view.can_add) = (can, can);
+        show(&c.app, view);
+        let screens: Vec<_> = c.by_id("Standing::glass").iter().map(Rect::of).collect();
+        let (me, other) = (screens[0].middle(), screens[1].middle());
+        // To the other side of this computer, which goes back to the middle of the window meanwhile.
+        let to = LogicalPosition::new(me.x - (other.x - me.x) / 2.0, me.y);
+        c.down(other);
+        for step in 1..=10u8 {
+            let part = f32::from(step) / 10.0;
+            let (x, y) = (to.x - other.x, to.y - other.y);
+            c.point(LogicalPosition::new(other.x + x * part, other.y + y * part));
+        }
+        c.up(to);
+        let sides = ["Left", "Right", "Above", "Below"];
+        let is_place = |heard: &String| sides.iter().any(|side| heard.ends_with(side));
+        assert_eq!(c.heard.take().iter().any(is_place), can);
+        c.any("IconButton").len()
+    });
+    assert_eq!(icons[0], icons[1] + 1);
+}
+
+#[test]
+fn a_dot_says_who_is_here() {
+    for theme in [Theme::Light, Theme::Dark] {
+        for name in ["map-5", "nobody", "problem", "notes"] {
+            let c = open(name, theme, (1060, 640));
+            let picture = c.draw();
+            let look = c.app.global::<Look>();
+            let dots = c.any("Dot");
+            assert_eq!(
+                dots.len(),
+                c.view.devices.len() - 1,
+                "{}: all but this computer",
+                c.what
+            );
+            for (dot, device) in dots.iter().zip(&c.view.devices[1..]) {
+                let r = Rect::of(dot);
+                let middle = picture.at(r.middle().x, r.middle().y);
+                let plain = look.get_plain();
+                let (should, ring) = match (device.needs_you, device.idle, device.here) {
+                    (true, ..) => (plain.main, plain.main),
+                    (_, true, _) => (plain.surface, look.get_here()),
+                    (.., true) => (look.get_here(), look.get_here()),
+                    _ => (plain.surface, plain.second),
+                };
+                assert_eq!(middle, rgb(should), "{}: {}", c.what, device.name);
+                let edge = picture.at(r.x + 0.5, r.middle().y);
+                assert!(
+                    contrast(edge, rgb(ring)) < 1.3,
+                    "{}: {}",
+                    c.what,
+                    device.name
+                );
+                assert!(
+                    contrast(edge, rgb(plain.surface)) > 1.8,
+                    "{}: {}",
+                    c.what,
+                    device.name
+                );
+            }
+        }
+    }
+}
+
+/// The frame of this computer has the colour of who controls it.
+#[test]
+fn a_frame_says_who_controls_it() {
+    for theme in [Theme::Light, Theme::Dark] {
+        for (name, is_used) in [("map-5", false), ("driven", true)] {
+            let c = open(name, theme, (1060, 640));
+            let look = c.app.global::<Look>();
+            let glass = Rect::of(&c.any("Glass")[0]);
+            let should = match is_used {
+                true => look.invoke_shades(c.view.devices[1].tone).dark,
+                false => look.get_bezel(),
+            };
+            let seen = c.draw().at(glass.x + 1.5, glass.middle().y);
+            assert!(contrast(seen, rgb(should)) < 1.05, "{}: {seen:?}", c.what);
+        }
+    }
+}
+
+/// The name of what is open stands on a ground, and the one below the pointer on a weaker one. Around a screen
+/// stands nothing, or it would look as if it had two frames.
+#[test]
+fn what_is_open_has_a_ground_and_no_ring() {
+    for theme in [Theme::Light, Theme::Dark] {
+        for (name, open_one, other) in [
+            ("map-5", None, 1),
+            ("map-5", None, 5),
+            ("device", Some(1), 2),
+            ("driven-settings", Some(0), 1),
+            ("phone", Some(5), 6),
+        ] {
+            let c = open(name, theme, (1060, 640));
+            let devices: Vec<_> = c.view.devices.iter().chain(&c.view.shelf).collect();
+            let is_open = devices.iter().position(|d| d.open);
+            assert_eq!(is_open, open_one, "{}", c.what);
+            let (glasses, grounds) = (c.any("Glass"), c.any("Ground"));
+            assert_eq!(
+                (glasses.len(), grounds.len()),
+                (devices.len(), devices.len())
+            );
+            let surface = rgb(c.app.global::<Look>().get_plain().surface);
+            let far = |i: usize| {
+                let (picture, ground) = (c.draw(), Rect::of(&grounds[i]));
+                contrast(picture.at(ground.x + 2.5, ground.middle().y), surface)
+            };
+            for i in 0..devices.len() {
+                let is_seen = far(i) > 1.25;
+                assert_eq!(is_seen, Some(i) == open_one, "{}: {i} {}", c.what, far(i));
+            }
+            c.point(Rect::of(&glasses[other]).middle());
+            let weak = far(other);
+            assert!(
+                weak > 1.05 && weak < 1.25,
+                "{}: {weak} below the pointer",
+                c.what
+            );
+            assert_eq!(c.by_id("Standing::ring").len(), 0, "{}", c.what);
+            let (picture, glass) = (c.draw(), Rect::of(&glasses[open_one.unwrap_or(other)]));
+            for off in [2.5, 4.5, 8.5] {
+                let beside = picture.at(glass.x - off, glass.middle().y);
+                assert!(
+                    contrast(beside, surface) < 1.02,
+                    "{}: {off} px beside it",
+                    c.what
+                );
+            }
+        }
+    }
+}
+
+/// The line of the sign goes through the middle of the screen.
+#[test]
+fn a_sign_says_who_is_gone() {
+    for theme in [Theme::Light, Theme::Dark] {
+        for (name, size, gone) in [
+            ("gone", (1060, 640), 3),
+            ("no-network", (1060, 640), 6),
+            ("no-network", (380, 480), 6),
+            ("paused", (1060, 640), 0),
+        ] {
+            let c = open(name, theme, size);
+            let picture = c.draw();
+            let dark = rgb(c.app.global::<Look>().get_glass_off());
+            let glasses = c.any("Glass");
+            let devices: Vec<_> = c.view.devices.iter().chain(&c.view.shelf).collect();
+            assert_eq!(glasses.len(), devices.len(), "{}", c.what);
+            assert_eq!(devices.iter().filter(|d| d.gone).count(), gone, "{name}");
+            for (glass, device) in glasses.iter().zip(devices).filter(|(_, d)| !d.here) {
+                let middle = Rect::of(glass).middle();
+                let far = contrast(picture.at(middle.x, middle.y), dark);
+                let is_drawn = if device.gone { far > 1.8 } else { far == 1.0 };
+                assert!(is_drawn, "{}: {}: {far}", c.what, device.name);
+                // In the middle, with room around it, and large enough to be seen.
+                let inside = Rect::of(glass);
+                let signs = c.any("Icon").into_iter().map(|e| Rect::of(&e));
+                let sign =
+                    signs.filter(|s| near(s.middle().x, middle.x) && near(s.middle().y, middle.y));
+                let sizes: Vec<_> = sign.map(|s| s.right - s.x).collect();
+                assert_eq!(sizes.len(), usize::from(device.gone), "{}", c.what);
+                let room = (inside.right - inside.x).min(inside.bottom - inside.y);
+                assert!(
+                    sizes
+                        .iter()
+                        .all(|s| (15.0..=30.0).contains(s) && *s < 0.8 * room),
+                    "{sizes:?} in {room}"
+                );
+            }
+        }
+    }
+}
+
+/// No icon without a hint.
+#[test]
+fn an_icon_has_a_hint() {
+    for name in ["device", "map-1", "code"] {
+        let c = open(name, Theme::Light, (1060, 640));
+        let icons = c.any("IconButton");
+        assert!(!icons.is_empty());
+        for icon in &icons {
+            c.point(LogicalPosition::new(300.0, 28.0));
+            mock_elapsed_time(Duration::from_secs(3));
+            c.point(Rect::of(icon).middle());
+            let before = c.draw();
+            mock_elapsed_time(Duration::from_secs(3));
+            let marked = c.draw().differs(&before);
+            assert!(
+                marked > 400,
+                "{}: no hint at {:?} ({marked})",
+                c.what,
+                Rect::of(icon)
+            );
+        }
+    }
+}
+
+#[test]
+fn the_first_and_the_smallest_window() {
+    // The settings scroll, "Done" does not: it is there in every window, and nothing lies on it.
+    for size in [(1060, 672), (380, 480)] {
+        let c = open("settings", Theme::Light, size);
+        let at = |c: &Case, word| {
+            let all = c.buttons().into_iter();
+            all.filter(|b| b.0 == word).map(|b| b.1).next_back()
+        };
+        let bar = Rect::of(&c.by_id("Side::bar")[0]);
+        for (word, says) in [("Done", "Map "), ("Keys and help", "Keys ")] {
+            let r = at(&c, word).expect("in sight");
+            assert!(r.y > bar.y && r.bottom < c.h, "{}: {word}", c.what);
+            assert_eq!(c.press(r.middle()), [says]);
+        }
+        // The Tab key brings the last setting above it, with the ring around it.
+        let is_seen = |c: &Case| at(c, "Quit").is_some_and(|r| r.bottom + 4.0 <= bar.y);
+        assert!(!is_seen(&c), "{}: this one has to scroll", c.what);
+        let steps = (0..30)
+            .take_while(|_| !is_seen(&c))
+            .map(|_| c.key(Key::Tab));
+        assert!(steps.count() < 30, "{}: never came to the end", c.what);
+        assert_eq!(c.press(at(&c, "Quit").unwrap().middle()), ["Quit "]);
+    }
+    let app = window().unwrap();
+    show(&app, View::default());
+    app.show().unwrap();
+    assert_eq!(app.window().size(), PhysicalSize::new(1060, 672));
+    let inner = i_slint_core::window::WindowInner::from_pub(app.window()).component();
+    let least = |way| {
+        let tree = i_slint_core::item_tree::ItemTreeRc::borrow_pin(&inner);
+        tree.as_ref().layout_info(way).min
+    };
+    use i_slint_core::items::Orientation::{Horizontal, Vertical};
+    assert_eq!((least(Horizontal), least(Vertical)), (380.0, 480.0));
+    for (room, expected) in [(432.0, 432.0), (1032.0, 480.0)] {
+        app.set_room(room);
+        assert_eq!(least(Vertical), expected);
+    }
+}
+
+/// The middle of the ribbon in its world, drawn from the numbers of the design: beside this computer, above it, on a phone.
+fn beside(x: f32) -> (f32, f32) {
+    let x0 = x + 132.5;
+    (
+        x,
+        23.0 * (x0 / 92.0 + 0.5).sin() + 6.0 * (x0 / 41.0).sin() - 1.5,
+    )
+}
+fn upright(y: f32) -> (f32, f32) {
+    (24.0 * (y / 58.0 + 0.35).sin(), y)
+}
+fn on_a_phone(y: f32) -> (f32, f32) {
+    (25.0 * ((y + 150.0) / 48.0 + 0.4).sin(), y)
+}
+
+/// Follows each of the five bands through `inside`, where it can be seen, and compares its colour in the
+/// middle and close to both of its edges. The world has its
+/// middle at `zero`, and one step of it is `scale` large. How many places were looked at.
+#[allow(clippy::too_many_arguments)] // one place for all kinds of ribbon
+fn follow(
+    at: impl Fn(f32, f32) -> [u8; 3],
+    line: fn(f32) -> (f32, f32),
+    band: f32,
+    dim: f32,
+    tones: [[u8; 3]; 4],
+    (inside, zero, scale): (Rect, (f32, f32), f32),
+    is_seen: impl Fn((f32, f32), (f32, f32)) -> bool,
+    what: &str,
+) -> usize {
+    let mut seen = 0;
+    // An edge is one pixel soft, a pixel is no point, and a screen may lie between two pixels.
+    let close = (0.45 - 2.2 / (band * scale)).max(0.0);
+    for step in -200..200i16 {
+        let along = f32::from(step) * 3.0;
+        let ((x, y), before, after) = (line(along), line(along - 0.5), line(along + 0.5));
+        let (dx, dy) = (after.0 - before.0, after.1 - before.1);
+        let long = dx.hypot(dy);
+        for n in 0..15usize {
+            let (i, side) = (n / 3, (n % 3) as f32 - 1.0);
+            let light = [0.98, 0.74, 0.54, 0.82, 0.62][i];
+            let off = (i as f32 - 2.0 + side * close) * band;
+            let (x, y) = (x - dy / long * off, y + dx / long * off);
+            let (px, py) = (zero.0 + x * scale, zero.1 + y * scale);
+            let is_inside =
+                px > inside.x && px < inside.right && py > inside.y && py < inside.bottom;
+            if !is_inside || !is_seen((x, y), (px, py)) {
+                continue;
+            }
+            let k = light * dim * 3.0;
+            let (a, b) = (tones[k as usize], tones[k as usize + 1]);
+            let is = at(px, py);
+            for c in 0..3 {
+                let (a, b) = (f32::from(a[c]), f32::from(b[c]));
+                let should = a + (b - a) * k.fract();
+                assert!(
+                    (f32::from(is[c]) - should).abs() < 2.0,
+                    "{what}: band {i} at {x} {y} is {is:?}"
+                );
+            }
+            seen += 1;
+        }
+    }
+    seen
+}
+
+fn tones(app: &App, tone: Tone) -> [[u8; 3]; 4] {
+    let s = app.global::<Look>().invoke_shades(tone);
+    [s.darkest, s.dark, s.light, s.lightest].map(rgb)
+}
+
+/// One ribbon: it leaves one screen and goes on in the next, as far away as that really stands.
+#[test]
+fn the_ribbon_goes_on_in_the_next_screen() {
+    use Place::{Above, Below, Left, Right};
+    for places in [
+        &[][..],
+        &[Right],
+        &[Left],
+        &[Above],
+        &[Below],
+        &[Right, Below],
+        &[Left, Right, Above, Below],
+    ] {
+        for size in &SIZES[..4] {
+            let (mut known, open) = made_up::situation("map-5").unwrap();
+            known.devices.retain(|d| places.contains(&d.place));
+            known.devices.iter_mut().for_each(|d| d.here = true);
+            let c = open_this("map-5", &known, &open, Theme::Light, *size);
+            let what = format!("{}: {places:?}", c.what);
+            let picture = c.draw();
+            let glasses = c.any("Glass");
+            assert_eq!(glasses.len(), 1 + places.len());
+            let here = Rect::of(&glasses[0]);
+            let zero = (here.middle().x, here.middle().y);
+            let scale =
+                ((here.right - here.x - 4.0) / 265.0).max((here.bottom - here.y - 4.0) / 163.0);
+            let pointer = Rect::of(&c.any("Pointer")[0]);
+            let clear = |(x, y): (f32, f32)| {
+                x < pointer.x - 1.0
+                    || x > pointer.right + 1.0
+                    || y < pointer.y - 1.0
+                    || y > pointer.bottom + 1.0
+            };
+            for (glass, device) in glasses.iter().zip(&c.view.devices) {
+                let r = Rect::of(glass);
+                // The frame lies on it, and its corners are round.
+                let inside = Rect {
+                    x: r.x + 6.0,
+                    y: r.y + 6.0,
+                    right: r.right - 6.0,
+                    bottom: r.bottom - 6.0,
+                };
+                let tones = tones(&c.app, device.tone);
+                let is_here = device.place == Place::Middle;
+                let has = |some: &[Place]| places.iter().any(|p| some.contains(p));
+                let is_beside = match device.place {
+                    Place::Middle => has(&[Left, Right]) || places.is_empty(),
+                    place => [Left, Right].contains(&place),
+                };
+                let is_upright = if is_here {
+                    has(&[Above, Below])
+                } else {
+                    !is_beside
+                };
+                let at = |x, y| picture.at(x, y);
+                if is_beside {
+                    let n = follow(
+                        at,
+                        beside,
+                        17.5,
+                        1.0,
+                        tones,
+                        (inside, zero, scale),
+                        |_, p| clear(p),
+                        &what,
+                    );
+                    assert!(n > 200, "{what}: {n} places beside");
+                }
+                if is_upright {
+                    let dim = if is_beside { 0.84 } else { 1.0 };
+                    let clear = |(x, y): (f32, f32), p| {
+                        clear(p) && (!is_beside || (y - beside(x).1).abs() > 70.0)
+                    };
+                    let n = follow(
+                        at,
+                        upright,
+                        17.5,
+                        dim,
+                        tones,
+                        (inside, zero, scale),
+                        clear,
+                        &what,
+                    );
+                    assert!(
+                        n > if is_beside { 5 } else { 100 },
+                        "{what}: {n} places upright"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// From one half into the other. That one of them is a phone, nobody knows here, so it is the same.
+#[test]
+fn the_ribbon_goes_through_both_halves() {
+    for size in SIZES {
+        let c = open("found", Theme::Light, size);
+        let picture = c.draw();
+        let pointers: Vec<_> = c.any("Pointer").iter().map(Rect::of).collect();
+        for (id, tone) in [
+            ("Pair::left-art", c.view.left.said.tone),
+            ("Pair::right-art", c.view.right.said.tone),
+        ] {
+            let art = Rect::of(&c.by_id(id)[0]);
+            let scale = (art.bottom - art.y) / 166.0;
+            let zero = (c.w / 2.0, art.middle().y);
+            let clear = |_, (x, y): (f32, f32)| {
+                pointers.iter().all(|p| {
+                    x < p.x - 1.0 || x > p.right + 1.0 || y < p.y - 1.0 || y > p.bottom + 1.0
+                })
+            };
+            let inside = Rect {
+                x: art.x + 1.0,
+                right: art.right - 1.0,
+                ..art
+            };
+            let tones = tones(&c.app, tone);
+            let at = |x, y| picture.at(x, y);
+            let n = follow(
+                at,
+                beside,
+                17.5,
+                1.0,
+                tones,
+                (inside, zero, scale),
+                clear,
+                &c.what,
+            );
+            assert!(n > 200, "{}: {id}: {n} places", c.what);
+        }
+    }
+}
+
+/// A phone has a picture of its own, and that is what lies in the list.
+#[test]
+fn a_phone_has_its_own_ribbon() {
+    let c = open("map-5", Theme::Light, (1060, 640));
+    let shades = c.app.global::<Look>().invoke_shades(Tone::Sky);
+    let draw = |w, h, scale: f32| {
+        let (wide, high) = (w as f32 / scale, h as f32 / scale);
+        let pictures = c.app.global::<deskweave_ui::Pictures>();
+        let (x, y) = (-wide / 2.0, -high / 2.0);
+        let image = pictures.invoke_ribbon(shades.clone(), w, h, x, y, wide, high, Course::Phone);
+        image.to_rgb8().unwrap()
+    };
+    let at = |p: &SharedPixelBuffer<Rgb8Pixel>, x: f32, y: f32| {
+        let p = p.as_slice()[y as usize * p.width() as usize + x as usize];
+        [p.r, p.g, p.b]
+    };
+    let large = draw(300, 600, 2.0);
+    let all = Rect {
+        x: 0.0,
+        y: 0.0,
+        right: 300.0,
+        bottom: 600.0,
+    };
+    let world = (all, (150.0, 300.0), 2.0);
+    let tones = tones(&c.app, Tone::Sky);
+    let n = follow(
+        |x, y| at(&large, x, y),
+        on_a_phone,
+        15.0,
+        1.0,
+        tones,
+        world,
+        |_, _| true,
+        "large",
+    );
+    assert!(n > 400, "{n} places");
+
+    let phone = c.view.devices.len();
+    assert_eq!(c.view.shelf[0].kind, Kind::Phone);
+    let r = Rect::of(&c.any("Glass")[phone]);
+    let small = draw(17, 39, 0.13);
+    let picture = c.draw();
+    for y in 5..34u8 {
+        for x in 3..14u8 {
+            let (x, y) = (f32::from(x), f32::from(y));
+            assert_eq!(
+                picture.at(r.x + 2.0 + x, r.y + 2.0 + y),
+                at(&small, x, y),
+                "{x} {y}"
+            );
+        }
+    }
+}
+
+/// The ribbon stands out from its ground by a soft shadow. On the light grey of who is not found yet it is no
+/// harder than on the colours.
+#[test]
+fn the_shadow_is_as_soft_on_every_ground() {
+    let c = open("found", Theme::Light, (1060, 640));
+    let pictures = c.app.global::<deskweave_ui::Pictures>();
+    let depth = |tone| {
+        let shades = c.app.global::<Look>().invoke_shades(tone);
+        let size = (1060, 960, -132.5, -120.0, 265.0, 240.0);
+        let (w, h, x, y, wide, high) = size;
+        let image = pictures.invoke_ribbon(shades, w, h, x, y, wide, high, Course::Beside);
+        let image = image.to_rgb8().unwrap();
+        // Where the ribbon is level: right below it, and where the shadow has ended.
+        let below = beside(-46.0).1 + 2.5 * 17.5;
+        let at = |more: f32| {
+            let (x, y) = ((-46.0 - x) * 4.0, (below + more - y) * 4.0);
+            let p = image.as_slice()[y as usize * w as usize + x as usize];
+            [p.r, p.g, p.b]
+        };
+        contrast(at(1.0), at(19.0))
+    };
+    let colours = COLOURS.map(depth);
+    let (least, most) = colours
+        .iter()
+        .fold((f32::MAX, 0.0), |(a, b), c| (c.min(a), c.max(b)));
+    assert!(least > 1.2, "a shadow is seen on each: {colours:?}");
+    let grey = depth(Tone::None);
+    assert!((1.2..=most).contains(&grey), "{grey}, and {colours:?}");
+}
+
+/// Its name is read over any other screen, and is where it was before.
+#[test]
+fn who_is_pulled_keeps_a_name_that_can_be_read() {
+    for theme in [Theme::Light, Theme::Dark] {
+        for name in [
+            "Mac",
+            "A computer with a really long name, longer than its screen",
+        ] {
+            let (mut known, _) = made_up::situation("sending").unwrap();
+            known.devices.iter_mut().for_each(|d| d.here = true);
+            known.devices[0].name = name.into();
+            // The side is closed: only then has a long name more room than its screen.
+            let c = open_this("sending", &known, &Open::Map, theme, (1060, 640));
+            c.draw();
+            let glasses: Vec<_> = c.any("Glass").iter().map(Rect::of).collect();
+            let named = |c: &Case| {
+                let mut all = c.by_id("Standing::name").into_iter();
+                let mine = all.rfind(|e| e.accessible_label().is_some_and(|l| l == name));
+                Rect::of(&mine.expect("its name"))
+            };
+            let (from, before) = (glasses[1].middle(), named(&c));
+            c.down(from);
+            let plain = rgb(c.app.global::<Look>().get_plain().surface);
+            // Over this computer, and those to the left, above and below.
+            for i in [0, 2, 3, 4] {
+                let (to, half) = (glasses[i].middle(), glasses[i].bottom - glasses[i].y);
+                // So high that its name lies on the middle of that screen.
+                let to = LogicalPosition::new(to.x, to.y - half * 0.6 - 10.0);
+                c.point(to);
+                let now = named(&c);
+                let (x, y) = (to.x - from.x, to.y - from.y);
+                assert!(
+                    near(now.x - x, before.x) && near(now.y - y, before.y),
+                    "{now:?} {before:?}"
+                );
+                assert!(near(now.right - x, before.right), "{now:?} {before:?}");
+                let picture = c.draw();
+                let line = Rect::of(c.by_id("Standing::line").last().expect("the time left"));
+                let rows = [
+                    (now.x - 17.0, now.y - 1.0, now.right + 4.0),
+                    (now.x - 17.0, now.bottom + 1.0, now.right + 4.0),
+                    (line.x, line.bottom + 1.0, line.right),
+                ];
+                for (left, y, right) in rows {
+                    for x in left as i32..right as i32 {
+                        let is = picture.at(x as f32, y);
+                        let far = contrast(is, plain);
+                        assert!(far < 1.02, "{}: {i}: {is:?} at {x} {y}", c.what);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The picture stands still: nobody asks for it while nothing changes, and the same one is not drawn twice.
+#[test]
+fn no_ribbon_is_drawn_again() {
+    let c = open("sending", Theme::Light, (1060, 640));
+    let pictures = c.app.global::<deskweave_ui::Pictures>();
+    let draw_at = |tone, x, runs| {
+        let shades = c.app.global::<Look>().invoke_shades(tone);
+        let image = pictures.invoke_ribbon(shades, 90, 60, x, 0.0, 90.0, 60.0, runs);
+        image.to_rgb8().unwrap()
+    };
+    let draw = |runs| draw_at(Tone::Sky, 0.0, runs);
+    let place = |p: &SharedPixelBuffer<Rgb8Pixel>| p.as_bytes().as_ptr();
+    let (one, two) = (draw(Course::Both), draw(Course::Both));
+    assert_eq!(place(&one), place(&two), "it is kept");
+    let others = [
+        draw(Course::Beside),
+        draw_at(Tone::Coral, 0.0, Course::Both),
+        draw_at(Tone::Sky, 40.0, Course::Both),
+    ];
+    for other in others {
+        assert_ne!(one.as_bytes(), other.as_bytes(), "another is another");
+    }
+    // Only the last few are kept. `one` still has its memory, so a new one lies elsewhere.
+    for x in 1..=12 {
+        draw_at(Tone::Sky, x as f32, Course::Both);
+    }
+    assert_ne!(place(&one), place(&draw(Course::Both)), "the oldest goes");
+
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let list = asked.clone();
+    pictures.on_ribbon(move |shades, w, h, x, y, wide, high, runs| {
+        let this = format!("{shades:?} {w} {h} {x} {y} {wide} {high} {runs:?}");
+        list.borrow_mut().push(this);
+        slint::Image::from_rgb8(SharedPixelBuffer::new(w as u32, h as u32))
+    });
+    c.app.window().set_size(PhysicalSize::new(1400, 860));
+    c.draw();
+    let all = asked.take();
+    assert!(!all.is_empty());
+    // A file goes on, the pointer moves, and the same is said again.
+    let (mut known, open) = made_up::situation("sending").unwrap();
+    let from = Rect::of(&c.any("Glass")[1]).middle();
+    for part in [0.5, 0.6, 0.7] {
+        known.sending = Some(made_up::sending(part));
+        show(&c.app, view(&known, &open));
+        c.point(from);
+        mock_elapsed_time(Duration::from_millis(300));
+        c.draw();
+    }
+    assert_eq!(asked.take(), [""; 0], "while a file goes on");
+    // Who is pulled takes the picture along that it has: asked for once more, but not drawn again.
+    c.down(from);
+    for i in 1..20u8 {
+        c.point(LogicalPosition::new(from.x + 10.0 * f32::from(i), from.y));
+        c.draw();
+    }
+    let pulled = asked.take();
+    assert_eq!(pulled.len(), 1, "{pulled:?}");
+    assert!(all.contains(&pulled[0]), "{pulled:?} is not in {all:?}");
+}
+
+#[test]
+fn only_a_switch_that_works_moves_by_itself() {
+    let moves = |l: &deskweave_ui::Line| matches!(l.state, Switch::Working | Switch::Stopping);
+    let check = |c: &Case| {
+        c.draw();
+        let working = c.view.right.lines.iter().any(moves);
+        assert_eq!(
+            c.app.window().has_active_animations(),
+            working,
+            "{}",
+            c.what
+        );
+    };
+    each(&[(1060, 640)], check);
+    let (mut known, open) = made_up::situation("working").unwrap();
+    known.devices[0].choices[0].1 = Switch::Stopping;
+    let c = open_this("stopping", &known, &open, Theme::Light, (1060, 640));
+    check(&c);
+    assert_eq!(c.view.right.lines[0].text, "Turning off");
+}
+
+/// Without this, a part that got another name would let every check of it pass.
+#[test]
+fn every_part_is_found() {
+    let high = [(760, 1000), (600, 1000), (380, 1000)];
+    each(&[&SIZES[..], &high].concat(), |c| {
+        let v = &c.view;
+        let count = |kind: &str| c.any(kind).len();
+        let both = |has: fn(&deskweave_ui::state::Part) -> usize| has(&v.left) + has(&v.right);
+        let groups = |p: &deskweave_ui::state::Part| {
+            [&p.lines, &p.received, &p.arrived, &p.copied, &p.messages].map(Vec::len)
+        };
+        let lines = groups(&v.left).into_iter().chain(groups(&v.right));
+        if c.scrolls() {
+            assert!(count("LineView") <= lines.sum(), "{}", c.what);
+        } else {
+            assert_eq!(
+                count("LineView"),
+                lines.clone().sum::<usize>(),
+                "{}",
+                c.what
+            );
+            let all = lines.filter(|n| *n > 0).count();
+            assert_eq!(count("Lines"), all, "{}", c.what);
+        }
+        assert_eq!(count("FileView"), both(|p| p.files.len()), "{}", c.what);
+        let problem = both(|p| usize::from(!p.said.problem.title.is_empty()));
+        assert_eq!(count("ProblemView"), problem, "{}", c.what);
+        let map = v.page == Page::Map || v.page == Page::Side && c.w > 740.0;
+        let screens = if map { v.devices.len() } else { 0 };
+        assert_eq!(c.by_id("Standing::glass").len(), screens, "{}", c.what);
+        assert_eq!(c.by_id("Standing::name").len(), screens, "{}", c.what);
+        // In the lowest window the message takes the place of the phones.
+        let shelf = map && !(c.h <= 480.0 && !v.said.is_empty());
+        let shelf = if shelf { v.shelf.len() } else { 0 };
+        assert_eq!(count("Glass"), screens + shelf, "{}", c.what);
+        let bar = usize::from(!v.bar.text.is_empty() || !v.bar.title.is_empty());
+        assert_eq!(c.by_id("App::says").len(), bar, "{}", c.what);
+        let is_copied = |text: &str| {
+            let (copied, messages) = (&v.right.copied, &v.right.messages);
+            copied.iter().chain(messages).any(|l| l.text == text)
+        };
+        // Everything that is said is drawn, whole.
+        let texts: HashSet<String> = c
+            .any("Words")
+            .iter()
+            .filter_map(|e| {
+                let text = e.accessible_label()?.to_string();
+                let about = e.accessible_description()?;
+                assert!(
+                    // Of a copied text and of a message the first lines are enough.
+                    text.is_empty() || !about.contains("low") || is_copied(&text),
+                    "{}: “{text}” has no room for its lines",
+                    c.what
+                );
+                Some(text)
+            })
+            .collect();
+        // What lies below the visible part of the side is not in the search.
+        if v.page == Page::Side && c.h < HIGH.1 as f32 {
+            return;
+        }
+        for part in [&v.left, &v.right] {
+            let s = &part.said;
+            // In a narrow window a half without words of its own is only a picture. Its name stands in the other one.
+            let title = if s.only_name && c.w <= 740.0 && v.page == Page::Pair {
+                ""
+            } else {
+                s.title.as_str()
+            };
+            let lines = part
+                .lines
+                .iter()
+                .flat_map(|l| [l.name.as_str(), l.text.as_str()]);
+            let left = if part.files.is_empty() {
+                ""
+            } else if !s.running.is_empty() {
+                s.running.as_str()
+            } else {
+                &v.remains
+            };
+            let own = [
+                title,
+                &s.from,
+                &s.text,
+                &s.code,
+                left,
+                &s.problem.title,
+                &s.problem.text,
+            ];
+            for text in own.into_iter().chain(lines).filter(|t| !t.is_empty()) {
+                assert!(texts.contains(text), "{}: “{text}” is not there", c.what);
+            }
+        }
+    });
+}
+
+#[test]
+fn buttons_stand_on_the_margin_too() {
+    each(&SIZES, |c| {
+        let (m, v) = (c.m, &c.view);
+        let half = if c.w <= 740.0 { 0.0 } else { c.w / 2.0 };
+        let areas = match v.page {
+            Page::Map => vec![],
+            Page::Side => vec![(&v.right, c.side(), c.w)],
+            Page::Pair if half == 0.0 => vec![(&v.left, 0.0, c.w), (&v.right, 0.0, c.w)],
+            Page::Pair => vec![(&v.left, 0.0, half), (&v.right, half, c.w)],
+        };
+        let buttons = c.buttons();
+        for (part, from, to) in areas {
+            let of = |text: &str| {
+                buttons
+                    .iter()
+                    .find(|b| b.0 == text && b.1.x >= from)
+                    .map(|b| b.1)
+            };
+            if !part.said.send.text.is_empty() {
+                let r = of(&part.said.send.text).unwrap();
+                let last = of(&part.said.send_folder.text).unwrap_or(r);
+                assert!(
+                    near(r.x, from + m) && near(last.right, to - m),
+                    "{}: {r:?}",
+                    c.what
+                );
+            }
+            if !part.files.is_empty() {
+                assert!(
+                    near(of(&part.said.stop.text).unwrap().right, to - m),
+                    "{}: Stop",
+                    c.what
+                );
+            }
+            let row: Vec<_> = part.presses.iter().filter_map(|p| of(&p.text)).collect();
+            assert!(row.len() == part.presses.len() || c.scrolls(), "{}", c.what);
+            for (i, r) in row.iter().enumerate() {
+                let first = i == 0 || row[i - 1].y < r.y;
+                let last = i + 1 == row.len() || row[i + 1].y > r.y;
+                assert!(
+                    !first || near(r.x, from + m),
+                    "{}: a button begins at {}",
+                    c.what,
+                    r.x
+                );
+                let to_the_end = last && v.page == Page::Side;
+                assert!(
+                    !to_the_end || near(r.right, to - m),
+                    "{}: a button ends at {}",
+                    c.what,
+                    r.right
+                );
+            }
+        }
+    });
+}
+
+/// In every step, not only where both halves have buttons.
+#[test]
+fn headings_and_buttons_of_both_halves_stand_in_line() {
+    for size in SIZES.into_iter().filter(|s| s.0 > 740) {
+        for name in made_up::NAMES {
+            let c = open(name, Theme::Light, size);
+            if c.view.page != Page::Pair {
+                continue;
+            }
+            let above = [BACK.0, &c.view.bar.press.text];
+            let spots = &c.view.right.spots;
+            let not_at_the_top = |b: &(String, Rect)| {
+                !above.contains(&&*b.0) && spots.iter().all(|s| s.press.text != b.0)
+            };
+            let titles = c.by_id("PartView::title");
+            assert_eq!(titles.len(), 2, "{}", c.what);
+            assert_eq!(
+                Rect::of(&titles[0]).y,
+                Rect::of(&titles[1]).y,
+                "{}: headings",
+                c.what
+            );
+            for (text, r) in c.buttons().into_iter().filter(not_at_the_top) {
+                assert!(
+                    near(r.bottom, c.h - c.m),
+                    "{}: {text} ends at {}",
+                    c.what,
+                    r.bottom
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_settings_say_if_nothing_shows_the_icon() {
+    for (name, broke, text) in [
+        ("settings", false, "Shows where your pointer is"),
+        ("no-panel", false, NO_PANEL),
+        ("no-panel", true, ICON_BROKE),
+    ] {
+        let (mut known, open) = made_up::situation(name).unwrap();
+        known.icon_broke = broke;
+        let lines = view(&known, &open).right.lines;
+        let icon = lines.iter().find(|l| l.name == ICON);
+        assert_eq!(icon.unwrap().text, text);
+    }
+}
+
+/// The sentence at the top, and what stands at a switch that does not simply say on or off.
+#[test]
+fn how_things_are_is_said() {
+    for (name, text, first_switch) in [
+        (
+            "device",
+            "Move past the right edge of this screen to get there.",
+            "Go past the right edge",
+        ),
+        (
+            "device-left",
+            "Move past the left edge of this screen to get there.",
+            "Go past the left edge",
+        ),
+        (
+            "over-there",
+            "You control it now. Move past the left edge to go back, or press Right Alt twice.",
+            "Go past the right edge",
+        ),
+        ("working", JUST_CONNECTED, "Turning on"),
+        (
+            "half",
+            JUST_CONNECTED,
+            "Waits until the \u{2068}MacBook\u{2069} allows it, too",
+        ),
+        (
+            "nothing-on",
+            "Connected. Turn on what you want to use.",
+            "Use yours on it",
+        ),
+        ("sending", "Gets your files.", "Go past the right edge"),
+        ("problem", JUST_CONNECTED, "Use yours on it"),
+    ] {
+        let (known, open) = made_up::situation(name).unwrap();
+        let right = view(&known, &open).right;
+        // A Mac has the same key under another name.
+        let is_mac = cfg!(target_os = "macos");
+        let key = if is_mac { "Right Option" } else { "Right Alt" };
+        assert_eq!(
+            (right.said.text.as_str(), right.lines[0].text.as_str()),
+            (text.replace("Right Alt", key).as_str(), first_switch),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn how_much_is_sent_is_drawn() {
+    let (known, open) = made_up::situation("sending").unwrap();
+    let c = open_this("sending", &known, &open, Theme::Light, HIGH);
+    let screen = Rect::of(&c.by_id("Standing::glass")[1]);
+    let sent = |part: f32| {
+        let mut known = known.clone();
+        known.sending = Some(made_up::sending(part));
+        show(&c.app, view(&known, &open));
+        c.draw()
+    };
+    let white = |p: &Picture| {
+        let across = |y| (screen.x as u16..screen.right as u16).map(move |x| (f32::from(x), y));
+        let all = (screen.y as u16..screen.bottom as u16).flat_map(|y| across(f32::from(y)));
+        all.filter(|&(x, y)| p.at(x, y) == [255; 3]).count() as f32
+    };
+    let [none, some, more] = [0.0, 0.25, 0.75].map(sent);
+    let (some_white, more_white) = (white(&some) - white(&none), white(&more) - white(&none));
+    assert!(some_white > 40.0, "on the map: {some_white}");
+    let times = more_white / some_white;
+    assert!((2.5..3.5).contains(&times), "on the map: {times}");
+    let file = Rect::of(&c.any("FileView")[0]);
+    let y = file.y + 4.0; // above its name
+    let filled = (file.x as u16..file.right as u16)
+        .filter(|&x| some.at(f32::from(x), y) != none.at(f32::from(x), y))
+        .count() as f32;
+    // The first is 48 MB of 53.8.
+    let should = 0.25 * 53.8 / 48.0 * (file.right - file.x);
+    assert!((filled - should).abs() < 6.0, "{filled} of {should}");
+}
