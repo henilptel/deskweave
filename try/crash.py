@@ -471,12 +471,21 @@ class Ei:
         self.ei.ei_configure_name(self.ctx, b"plain")
         assert self.ei.ei_setup_backend_fd(self.ctx, fds.get(0)) == 0
         self.seen = []
-        threading.Thread(target=self.work, daemon=True).start()
+        self.service, self.kind, self.over = service, kind, False
+        self.thread = threading.Thread(target=self.work, daemon=True)
+        self.thread.start()
         time.sleep(1)
         res("plain", kind, "events", self.seen)
 
+    def close(self):
+        """As a program that ends its session in order."""
+        self.over = True
+        self.thread.join()
+        self.ei.ei_unref(self.ctx)
+        call(self.service, self.session, self.service + ".Session", "Close" if self.kind == "capture" else "Stop")
+
     def work(self):
-        while True:
+        while not self.over:
             self.ei.ei_dispatch(self.ctx)
             while event := self.ei.ei_get_event(self.ctx):
                 kind = self.ei.ei_event_get_type(self.p(event))
@@ -518,6 +527,13 @@ def main():
         Ei("capture")
     if VARIANT.startswith("ei-both"):
         Ei("send"); Ei("capture")
+    if VARIANT.startswith("ended-send"):
+        for _ in range(5):
+            Ei("send").close()
+    if VARIANT.startswith("ended-capture"):
+        for _ in range(5 if "many" in VARIANT else 1):
+            Ei("capture").close()
+    fresh = Ei("capture") if VARIANT.startswith(("anew", "ended-capture-open")) else None
     if weave:
         env_b = far_side()
         mouse = Mouse()
@@ -532,10 +548,14 @@ def main():
         time.sleep(1); wait("link", lambda: soft(linked), 30)
         time.sleep(1)
         log(a.cli("kvm"))
+        if "toggled" in VARIANT:
+            for _ in range(3):
+                a.cli("deny", id_b, "control"); time.sleep(1)
+                allow(a, "allow", id_b, "control"); time.sleep(1)
     start("window", [sys.executable, __file__, "window", "window"], **env, GDK_BACKEND="wayland")
     time.sleep(2)
     started_at = time.monotonic()
-    asked = 0
+    asked = crossed = 0
     for n in range(60):
         at = n % len(ids)
         try:
@@ -545,6 +565,23 @@ def main():
             questions = [w for w in windows() if w[0] != "window" and w[3] > 100]
         except (GLib.Error, RuntimeError) as e:
             break
+        if fresh and VARIANT.startswith("anew") and at in (0, 3):
+            try:
+                fresh.close()
+                fresh = Ei("capture")
+            except (GLib.Error, RuntimeError):
+                break
+        if weave and not questions and "controlled" not in VARIANT:
+            try:
+                mouse.to(WIDTH // 2, HEIGHT // 2)
+                time.sleep(0.2)
+                mouse.push()
+                crossed += comes(driving, 3)
+                go_home()
+                mouse.to(WIDTH // 2, HEIGHT // 2)
+                time.sleep(0.8)
+            except (GLib.Error, RuntimeError) as e:
+                log("crossing:", e)
         if questions:
             asked += 1
             if "ignore" in VARIANT:
@@ -557,7 +594,7 @@ def main():
                     break
     time.sleep(1)
     code = shell.poll()
-    res(VARIANT, "| changes", n + 1, "| questions", asked, "|", "ALIVE" if code is None else f"CRASHED, exit code {code}", f"after {time.monotonic() - started_at:.0f} s")
+    res(VARIANT, "| changes", n + 1, "| questions", asked, "| crossed", crossed, "|", "ALIVE" if code is None else f"CRASHED, exit code {code}", f"after {time.monotonic() - started_at:.0f} s")
     for name in ("shell", "A"):
         if os.path.exists(f"{DIR}/{name}.log"):
             text = [l for l in open(f"{DIR}/{name}.log", errors="replace").read().split("\n") if l.strip() and not l.startswith((">", "Warning", "The XKEY", "Errors from"))]

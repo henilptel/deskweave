@@ -15,16 +15,12 @@ jobs:
         with: {name: letters-bin, path: "target/interop/deskweave*", retention-days: 1}
   crash:
     needs: build
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04]
-        variant: [none4, ei-send4, ei-send3, ei-capture4, ei-both4, weave-controlled4, weave-capture4, weave-both4, weave-both4-ignore, weave-both3, old-weave-both4]
-        include:
-          - {os: ubuntu-26.04, variant: ei-both4}
-          - {os: ubuntu-26.04, variant: weave-both4}
+        variant: [weave-both4, weave-both4 b, weave-both4 c, weave-capture4, weave-toggled4, weave-toggled4 b, weave-toggled4 c, ended-capture4, ended-capture-many4, ended-capture-many4 b, ended-capture-open4, ended-capture-open4 b, ended-send4, anew4, anew4 b, project]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
@@ -37,11 +33,12 @@ jobs:
       - run: chmod +x bin/* && ls bin && bin/deskweave --version
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends gnome-shell xwayland xvfb dbus procps python3-gi gir1.2-gtk-4.0 xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber dconf-gsettings-backend libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core openbox x11-xkb-utils libxtst6 libei1 gdb > /dev/null
+          sudo apt-get install -y -qq --no-install-recommends gnome-shell xwayland xvfb dbus procps python3-gi gir1.2-gtk-4.0 xdg-desktop-portal-gnome xdg-desktop-portal-gtk pipewire wireplumber dconf-gsettings-backend libgl1-mesa-dri adwaita-icon-theme fonts-dejavu-core openbox x11-xkb-utils libxtst6 libei1 gdb libeis1 > /dev/null
           dpkg -l | grep -E 'mutter|libei|gnome-shell' | awk '{print $2, $3}'
       - run: |
           mkdir -p /tmp/cores; chmod 1777 /tmp/cores; sudo sysctl -w kernel.core_pattern=/tmp/cores/%e.%p; ulimit -c unlimited
-          SCRIPT=crash VARIANT=${{ matrix.variant }} LIMIT=1200 try/gnome.sh bin 1 || true
+          if [ '${{ matrix.variant }}' = project ]; then scripts/gnome-desktop-test.sh bin && echo RES project PASSED || echo RES project FAILED; exit; fi
+          SCRIPT=crash VARIANT='${{ matrix.variant }}' LIMIT=1200 try/gnome.sh bin 1 || true
           ls -la /tmp/cores
       - run: |
           for c in $(ls /tmp/cores/*gnome-shell* 2>/dev/null | head -1); do

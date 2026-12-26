@@ -985,8 +985,12 @@ impl Portal {
                 };
                 [Some(Event::Keyboard(modifiers)), None]
             }
-            // GNOME 46 says nothing else when a screen comes or goes. On 50 new barriers do it, too.
-            EiEvent::DeviceRemoved(_) if !self.again => {
+            // GNOME 46 says nothing else when a screen comes or goes. On 50 new barriers do it, too. A keyboard alone goes
+            // with each new keymap, and comes again. The session must stay then: 46 and 47 still tell one that has ended
+            // of the next keymap, and crash.
+            EiEvent::DeviceRemoved(e)
+                if !self.again && e.device.has_capability(DeviceCapability::Pointer) =>
+            {
                 self.set(false);
                 return Ok(());
             }
@@ -1091,6 +1095,7 @@ pub(super) mod tests {
         barriers: Vec<(u32, Line)>,
         given_back: Vec<(u32, (f64, f64))>,
         pointer: Option<(eis::Context, request::Device)>,
+        keyboard: Option<request::Device>,
         /// The other end of the input has been closed.
         let_go: bool,
         /// The input says goodbye when it is let go.
@@ -1490,6 +1495,10 @@ pub(super) mod tests {
                         let device = bind.seat.add_device(Some("all"), kind, can, |_| {});
                         device.resumed();
                         self.world.borrow_mut().pointer = Some((context.clone(), device));
+                        let can = DeviceCapability::Keyboard.into();
+                        let keyboard = bind.seat.add_device(Some("keys"), kind, can, |_| {});
+                        keyboard.resumed();
+                        self.world.borrow_mut().keyboard = Some(keyboard);
                     }
                 }
                 let _ = context.flush();
@@ -1619,6 +1628,7 @@ pub(super) mod tests {
             barriers: Vec::new(),
             given_back: Vec::new(),
             pointer: None,
+            keyboard: None,
             let_go: false,
             says_end: false,
             stuck: false,
@@ -2718,12 +2728,17 @@ pub(super) mod tests {
             desk.says("Deactivated", 1, (0.0, 0.0)).await;
             assert_eq!(soon(portal.next()).await, Ok(Told::Lost));
             assert_eq!(soon(portal.next()).await, Ok(Told::Anew));
-            {
+            let removes = |keyboard: bool| {
                 let world = desk.world.borrow();
-                let (context, device) = world.pointer.as_ref().expect("a pointer");
-                device.remove();
+                let (context, pointer) = world.pointer.as_ref().expect("a pointer");
+                let keys = world.keyboard.as_ref().expect("a keyboard");
+                if keyboard { keys } else { pointer }.remove();
                 context.flush().expect("flush");
-            }
+            };
+            // Another keymap.
+            removes(true);
+            assert!(timeout(ms(50), portal.next()).await.is_err());
+            removes(false);
             assert_eq!(soon(portal.next()).await, Ok(Told::Anew));
             desk.asked("GetZones", 1).await;
         });
