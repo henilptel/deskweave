@@ -240,6 +240,8 @@ pub struct Setup {
     is_untold: bool,
     /// After the end: what is on at one of the two only goes off.
     leaves: bool,
+    /// But not what somebody here has changed by hand.
+    hand: Rights,
     /// The app here has shown the end.
     is_seen: bool,
     /// More is on, or the other one is done, and nobody has told the person yet.
@@ -261,6 +263,7 @@ impl Setup {
             ended: None,
             is_untold: false,
             leaves: false,
+            hand: 0,
             is_seen: false,
             has_more: false,
         }
@@ -278,8 +281,7 @@ impl Setup {
     fn end(&mut self, why: &'static str) {
         self.ended = Some(why);
         self.is_untold = true;
-        // Whoever changed a right by hand has decided, and nothing here takes that back.
-        self.leaves = why != CHANGED;
+        self.leaves = true;
     }
 
     fn way(&self) -> Way {
@@ -336,7 +338,7 @@ impl Setup {
             "end" => one_of(body.get("why"), &[DONE, OVER, CHANGED]).map(|why| {
                 self.end(why);
                 self.has_more |= why == DONE;
-                (self.is_untold, self.leaves) = (false, true);
+                self.is_untold = false;
             }),
             _ => None,
         };
@@ -463,7 +465,7 @@ impl Setup {
             may = 0;
         }
         let has = those(|right| features::has(device, right));
-        [has & !stays, stays & !has & may]
+        [has & !stays & !self.hand, stays & !has & may]
     }
 
     /// The person has read the page before the question that is next. Returns the rights that it is about.
@@ -601,12 +603,12 @@ impl Registry {
         self.setup_changed();
     }
 
-    /// Somebody here, or the emergency keys, changes what these devices may do.
-    pub(crate) fn changed_by_hand(&mut self, devices: &[String]) {
+    /// Somebody here, or the emergency keys, changes these rights of these devices. Nothing takes that back.
+    pub(crate) fn changed_by_hand(&mut self, devices: &[String], ids: &[&str]) {
         for device in devices.iter().filter(|_| HAS) {
             self.end_setup(device, CHANGED);
             if let Some(setup) = self.setup(device) {
-                setup.leaves = false;
+                setup.hand |= those(|right| ids.contains(&right));
             }
         }
     }
@@ -1386,6 +1388,25 @@ mod tests {
     }
 
     #[test]
+    fn a_hand_leaves_nothing_on_that_still_waits() {
+        // The desktop of the first one has not been asked yet, so it does not control.
+        let mut two = Two::new([GNOME, QUIET], [&[]; 2]);
+        two.choose(0, &["control", "clipboard", "files"], "both");
+        assert!(two.has(1, KVM_SEND) && !two.has(0, KVM_RECEIVE));
+        let registry = &mut two.0[1].registry;
+        registry.changed_by_hand(&[IDS[0].to_owned()], &[FILES_SEND]);
+        let denied = registry.trust.set_allowed(IDS[0], &[FILES_SEND], false);
+        denied.expect("save");
+        two.run();
+        let copies = ["clipboard", CLIPBOARD_IMAGES];
+        assert_eq!(two.rights(1), [&copies[..], &[FILES_RECEIVE]].concat());
+        assert_eq!(
+            two.rights(0),
+            [&copies[..], &[FILES_RECEIVE, FILES_SEND]].concat()
+        );
+    }
+
+    #[test]
     fn who_takes_it_chooses() {
         let mut two = Two::new([QUIET; 2], [&[]; 2]);
         let take = |two: &mut Two, i: usize| {
@@ -1609,9 +1630,9 @@ mod tests {
             two.choose(0, &["control", "files"], "both");
             // As `set_allowed` does it.
             let registry = &mut two.0[i].registry;
-            registry.changed_by_hand(&[OTHER.to_owned()]);
-            registry.changed_by_hand(&[IDS[1 - i].to_owned()]);
             let right = if on { KVM_SEND } else { FILES_SEND };
+            registry.changed_by_hand(&[OTHER.to_owned()], &[right]);
+            registry.changed_by_hand(&[IDS[1 - i].to_owned()], &[right]);
             registry
                 .trust
                 .set_allowed(IDS[1 - i], &[right], on)
@@ -1641,7 +1662,7 @@ mod tests {
         }
         // Before this side did anything about it.
         let registry = &mut two.0[1].registry;
-        registry.changed_by_hand(&[IDS[0].to_owned()]);
+        registry.changed_by_hand(&[IDS[0].to_owned()], &[KVM_SEND]);
         registry
             .trust
             .set_allowed(IDS[0], &[KVM_SEND], true)

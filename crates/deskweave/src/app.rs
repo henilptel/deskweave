@@ -263,7 +263,7 @@ pub async fn set_allowed(
     ids: &[&'static str],
     on: bool,
 ) -> Result<Option<Reason>, Refusal> {
-    (app.link_ctx.registry.borrow_mut()).changed_by_hand(devices);
+    (app.link_ctx.registry.borrow_mut()).changed_by_hand(devices, ids);
     allow(app, devices, ids, on, &|_| true).await
 }
 
