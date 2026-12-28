@@ -1,0 +1,36 @@
+name: try
+on: { push: { branches: ['try/**'] } }
+permissions: { contents: read }
+env:
+  # A cache download can hang. After this time a job goes on without it; the default is 10 minutes.
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+  # Give up on a request that hangs after 10 s and ask again. By default one that finds no DNS server
+  # takes 30 s, and a job on a Mac lost 97 s that way.
+  CARGO_HTTP_TIMEOUT: 10
+  CARGO_NET_RETRY: 10
+  # What works on Windows so far. scripts/ci_plan.py knows which files the others need.
+  WINDOWS_FEATURES: mdns,notifications,icon,files,clipboard,kvm
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain || rustup show active-toolchain || rustup show active-toolchain
+      - run: sudo apt-get update -q && sudo apt-get install -yq xvfb xdotool libfontconfig-dev libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 dbus-daemon
+        if: ${{ !cancelled() }}
+      - run: cargo clippy -p deskweave-media -p deskweave-core --all-targets --locked -- -D warnings
+        if: ${{ !cancelled() }}
+      - run: cargo clippy -p deskweave --all-targets --locked --features screen -- -D warnings
+        if: ${{ !cancelled() }}
+      - run: cargo test -p deskweave-media --test session --locked -- on_x11 real
+        if: ${{ !cancelled() }}
+        env: { DESKWEAVE_TEST_SCREEN: x11 }
+      - run: cargo clippy -p deskweave-ui --all-targets --locked -- -D warnings
+        if: ${{ !cancelled() }}
+      - run: cargo build -p deskweave --features screen --profile drawn --locked
+        if: ${{ !cancelled() }}
+      - run: cargo test -p deskweave-ui -p deskweave-core --profile drawn --locked --no-fail-fast
+        if: ${{ !cancelled() }}
+        env: { DESKWEAVED: "${{ github.workspace }}/target/drawn/deskweaved" }
