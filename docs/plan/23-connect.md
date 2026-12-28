@@ -26,34 +26,36 @@ Between two computers with Weave there is no request and no yes any more: typing
 
 **Every try counts** from the moment `go` is sent: any end other than `paired` is a wrong one and makes a new number, whether by `end` with any reason, by time, by a broken connection or because a page was closed on either side.
 
-**The check.** Neither side ever sends the number, or anything from which it can be worked out while it still counts. It follows the known way of entering a passkey in Bluetooth LE (Secure Connections, "Passkey Entry"), over the TLS connection that is there already:
+**The check.** Neither side ever sends the number, or anything from which it can be worked out, also not after a wrong try. This is what a PAKE is for: both sides work out the same secret only if they have the same number, and one try tells an attacker no more than whether ONE number was right. We take **CPace** as the CFRG of the IRTF describes it, with `ristretto255` and SHA-512, over the TLS connection that is there already.
 
-- `ctx` = SHA-256 of `weave number 1`, the public key (SPKI) of the one that shows, the public key of the one that types, the 32 random bytes of the one that shows and those of the one that types. Each field has its length in front, four bytes, the greatest first. Two equal keys, or two equal random values, end the try before it begins.
-- The number is 14 bits, the highest first. For each of them, `round` 0 to 13:
-  1. the showing one sends `C = HMAC-SHA-256(key = N, ctx, role, round, bit)` with 32 fresh random bytes `N`; `role` is one byte, 1 shows, 2 types; `round` and `bit` are one byte each;
-  2. the typing one sends its own `C`;
-  3. **the showing one opens first**: it sends its `N`. The typing one works out `C` for the bit that it has itself, with the role of the other one, and compares;
-  4. only if that fits it opens its own `N`, and the showing one checks in the same way.
-
-  The first thing that does not fit ends the try on both sides. Only the side whose number dies with the try may open first: so somebody who only says that it shows a number learns nothing from the one that types, and somebody who only types learns at most one bit of a number that is good for nothing any more.
-- After the last bit the showing one saves and sends `end` with `paired`; the typing one saves when it hears that. If saving fails on one side, it says so and the pairing ends on both. Who believes alone that both are paired hears `pair: false`, as today.
-- The public keys are those of the TLS connection. Somebody in between has other keys, so another `ctx`, and has to say each bit before seeing it.
+- `curve25519-dalek` does the arithmetic (`ristretto255` only); SHA-512, HMAC and random bytes come from `ring`. What is ours are the few lines of CPace between them, in a file of their own, checked with the test vectors of the document.
+- The password is the four digits. The session is the 32 random bytes of the one that types, then those of the one that shows. The channel is the text `weave number 1`, the public key (SPKI) of the one that shows, and that of the one that types. Lengths in front as the document does it. Two equal keys end the try before it begins.
+- Four packets:
+  1. `try`: the one that types sends its random bytes.
+  2. `go`: the one that shows sends its random bytes and its point.
+  3. `answer`: the one that types sends its point and a proof, HMAC-SHA-256 with a key from the secret, over its role and all that was sent.
+  4. The one that shows compares the proof. If it is right, it saves and sends `end` with `paired` and its own proof. The one that types saves only after comparing that one.
+- A point that is not one, or the neutral one, ends the try. All values are compared in constant time, and wiped after use where the library can do it.
+- If saving fails on one side, it says so and the pairing ends on both. Who believes alone that both are paired hears `pair: false`, as today.
+- The public keys are those of the TLS connection. Somebody in between has other keys, so another secret on each side.
 - A try has 10 s in all.
-- What is not expected, comes twice or in another order ends the try. All values are exactly 64 small hex characters. A body has at most 512 bytes, checked before it is read. These packets are the only new ones that are taken before a pairing.
+- What is not expected, comes twice or in another order ends the try. A `try` for one that does not show a number is answered with `closed` and does not count. All values are exactly 64 small hex characters. A body has at most 512 bytes, checked before it is read. These packets are the only new ones that are taken before a pairing.
 - A number that is not four digits is refused before a try, in the app and in the service.
 - `docs/protocol.md` gets one worked example with all values, and a test that works it out.
 
-The chance of somebody without the number is about 1 in 10,000 for each try, at most 2 in 10,000 for one that stands between both.
+The chance of somebody without the number is 1 in 10,000 for each try, and 2 in 10,000 for one that stands between both, as it has one try on each side.
 
-HMAC and SHA-256 come from `ring`, compared with `ring::hmac::verify`. No new library.
+A comparison bit by bit with HMAC alone, as Bluetooth LE does it, was looked at first: each wrong try shows a part of the number, so the chance is several times as large, and grows when a person types the same number again.
 
 | Packet | Body |
 |---|---|
-| `deskweave.number.ready` | `state`: `looks`, `shows`, `types`, `stopped` (after three wrong ones) or `away` |
-| `deskweave.number.try` | `random`; from the typing one |
-| `deskweave.number.go` | `random`; from the showing one |
-| `deskweave.number.bit` | `round`: 0 to 13, and `commit` or `open` |
-| `deskweave.number.end` | `why`: `paired`, `wrong`, `busy`, `closed`, `not_saved` |
+| `deskweave.number.ready` | `state`: `looks`, `shows`, `types`, `stopped` (after three wrong ones), or `away` (the page is closed, or this computer was put aside) |
+| `deskweave.number.try` | `random` |
+| `deskweave.number.go` | `random`, `point` |
+| `deskweave.number.answer` | `point`, `proof` |
+| `deskweave.number.end` | `why`: `paired` (with `proof`), `wrong`, `busy`, `closed`, `not_saved` |
+
+All but `away` count as ready. One that is `stopped` still counts as the one that shows.
 
 **Control socket:** `number` with `do`:
 
@@ -66,7 +68,7 @@ HMAC and SHA-256 come from `ring`, compared with `ring::hmac::verify`. No new li
 | `type` | `id`, `number` | answers when the try is over: `paired`, or refused with `wrong`, `busy`, `gone`, `closed` |
 | `aside` | `id` | "Not this one" |
 
-`devices` gets `number`: `null` while the page is closed, else `{ "shows": "4827" or null, "wrong": 0..3, "stopped": null, "here" or an id, "from": [ids of those that show one] }`. Each device that is linked and not paired says whether it is `ready`, also while the page is closed here: "Your desk" offers it, no more. The number is never in a log, and never in the answer to anybody but the program of this user, as everything on this socket.
+`devices` gets `number`: `null` while the page is closed, else `{ "shows": "4827" or null, "wrong": 0..3, "stopped": null, "here" or an id, "from": [ids of those that show one] }`. Each device that is linked and not paired says whether it is `ready` (yes or no), also while the page is closed here: "Your desk" offers it, no more. The number is never in a log, and never in the answer to anybody but the program of this user, as everything on this socket.
 
 ## 23b: One computer sets up both
 
@@ -85,14 +87,14 @@ After the number both know that a person sits at both. For the next **10 minutes
   | `files` | it sends files |
 
 - It never changes another device, a switch for all, a lock of the administrator, "Always" for the screen, the folder for files, a name, a colour or a pairing. The place goes only through its own packet. No packet makes this computer ask its system something: only `setup ask` here does.
-- It goes on without the page, because the person may have closed the app on the one computer while sitting at the other. Then a pop-up says what is shared now.
+- It goes on without the page, because the person may have closed the app on the one computer while sitting at the other. Then a pop-up names the device and says what is shared, each time something is added.
 - **It ends** with "Done" on either computer, with 10 minutes since the number, with a restart, with unpairing, with another certificate for this ID, or when somebody changes a right for that device by hand. It begins only after a number, never after `kdeconnect.pair`. After its end a `choice` is refused with `over`. Then each side decides for itself again, on the page of the device.
 - A changed right ends the link for a moment. So the one that asks tells everything again at each new link; the same choice twice changes nothing.
 - If the connection breaks it goes on within the 10 minutes when it is back. After them: "Not finished".
 
 | Packet | Body |
 |---|---|
-| `deskweave.setup.take` | `turn`: number |
+| `deskweave.setup.take` | `turn`: number, the first is 1 |
 | `deskweave.setup.choice` | `things`: list, `way` |
 | `deskweave.setup.is` | `on`: list, `way`, `locked`: list, `cannot`: list, `asks`: `accessibility`, `controlled`, `controls`, or empty |
 | `deskweave.setup.page` | `page`: `share`, `system`, `place`, `go`, `over`, `back`; from the one that asks, so that the other one shows the page that belongs to it |
@@ -123,7 +125,7 @@ Both ribbons are worked out from tables and one piece of 52 x 52 in grey, cut in
 
 ## Is it done?
 
-- Two services in the tests: the right number pairs both; a wrong one pairs none and there is a new number; three wrong ones stop it, then each press is good for one; every kind of end counts; the one that types opens nothing before the other one was right; somebody in between with own keys is never paired; the way of `kdeconnect.pair` is closed between two that know the number, and for one that hides it there is no yes in the app; each packet twice, missing, in another order, too long; the page closed in the middle; the connection lost at each step.
+- Two services in the tests: the right number pairs both; a wrong one pairs none and there is a new number; three wrong ones stop it, then each press is good for one; every kind of end counts; the test vectors of CPace; points that are none; somebody in between with own keys is never paired; the way of `kdeconnect.pair` is closed between two that know the number, and for one that hides it there is no yes in the app; each packet twice, missing, in another order, too long; the page closed in the middle; the connection lost at each step.
 - A `choice` without a number before, after 10 minutes, from the one that does not ask, for a locked right: nothing changes.
 - The whole walk in the app with two services, on Linux, Windows and a Mac.
 - Before and after: size of service and app, memory, processor at rest and while the ribbons move.
