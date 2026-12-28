@@ -280,8 +280,8 @@ gives the other one, by the names of `docs/features.md`. `both` is `to` and `fro
   them is locked, the thing is locked.
 - **`asks`** is what the system there still wants to know from the person: on a Mac the permission for Accessibility, on GNOME and KDE that it is `controlled`, and
   then that it `controls`. As long as its page has not been read there, that right stays off, and the thing is not in `on`. No packet makes a system ask. `refused`: it said no.
-- **The end:** "Done" on either computer (`done`), 10 minutes (`over`, each by its own clock), or a right for this device that a hand or the emergency keys change on either computer
-  (`changed`). A restart and unpairing end it without a word. What is not on at both then goes off at both, apart from what the hand has changed. A
+- **The end:** "Done" on either computer (`done`), 10 minutes (`over`, each by its own clock), a right for this device that a hand changes on either
+  computer, the emergency keys, or "turn everything off" (`changed`). A restart and unpairing end it without a word. What is not on at both then goes off at both, apart from what the hand has changed. A
   `take`, `page` or `choice` after that, or without a number before, is answered with `end` and `over`.
 - **A right that changes ends the link,** as always. At each new link both tell again what they told, also an end that could not be told. The
   same once more changes nothing.

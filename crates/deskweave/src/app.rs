@@ -331,6 +331,8 @@ pub async fn set_paused(app: &Rc<AppState>, paused: bool) -> Result<Option<Reaso
         config
     };
     if paused {
+        // Who turns everything off does not want more of it by the choice of another computer.
+        (app.link_ctx.registry.borrow_mut()).changed_by_hand(&devices, &[]);
         app.unpausing.set(false);
     } else {
         app.unpausing.set(true);

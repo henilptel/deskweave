@@ -235,6 +235,22 @@ fn a_hand_on_one_side_ends_it_for_both() {
     assert_eq!(two.rights()[1], ["clipboard", "clipboard-images"]);
 }
 
+#[test]
+fn turning_everything_off_ends_it() {
+    let two = Two::new(DaemonOptions::default(), DaemonOptions::default());
+    two.choose(&["files"], "both");
+    two.until_on(&["files"]);
+    assert!(two.1.run_cli(&["pause", "on"]).status.success());
+    two.until("the end", || {
+        two.setups().iter().all(|setup| setup["ended"] == "changed")
+    });
+    let more = json!({ "things": ["control", "files"], "way": "both" });
+    let refused = does(&two.0, &two.1.device_id, "choose", more);
+    assert_eq!(refused, Err(Some("over".to_owned())));
+    assert!(two.1.run_cli(&["pause", "off"]).status.success());
+    assert_eq!(two.rights()[1], ["files-receive", "files-send"]);
+}
+
 fn locks(what: &str) -> (tempfile::TempDir, DaemonOptions) {
     let tmp = DaemonGuard::new_temp();
     let policy: PathBuf = tmp.path().join("policy.json");
