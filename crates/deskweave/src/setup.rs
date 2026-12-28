@@ -297,6 +297,20 @@ impl Setup {
         on(self.here.filter(|here| here.way == self.way())) & on(self.there())
     }
 
+    /// This one, without what is not in the newer one, too. What the newer one gives does not count.
+    fn less(&self, newer: &Self) -> Self {
+        let mut less = self.clone();
+        if let (Some(old), Some(new)) = (&mut less.chosen, newer.chosen) {
+            old.0 &= if old.1 == new.1 { new.0 } else { 0 };
+        }
+        if let (Some(old), Some(new)) = (&mut less.there, newer.there) {
+            old.on &= if old.way == new.way { new.on } else { 0 };
+            old.locked |= new.locked;
+            old.cannot |= new.cannot;
+        }
+        less
+    }
+
     fn take(&mut self) -> bool {
         let is_new = !self.asks_here;
         if is_new {
@@ -622,9 +636,13 @@ impl Registry {
         if setup == *before {
             return;
         }
-        if !counts(&mut entry.setups) {
-            debug!("ignoring a setup packet from {device}: too many");
-            return;
+        // The end comes once, and has to arrive.
+        if what != "end" && !counts(&mut entry.setups) {
+            debug!("too many setup packets from {device}: this one only takes away");
+            setup = before.less(&setup);
+            if setup == *before {
+                return;
+            }
         }
         // Ours may have come before the other one had saved the pairing.
         let again = setup
@@ -1325,6 +1343,27 @@ mod tests {
             two.sends(0, "choice", &json!({ "things": things, "way": "both" }));
         }
         assert!(two.0[1].changes <= 30, "{}", two.0[1].changes);
+    }
+
+    #[test]
+    fn what_is_taken_away_and_the_end_always_count() {
+        let mut two = Two::new([QUIET; 2], [&[]; 2]);
+        let mut things: [&[&str]; 2] = [&["control", "files"], &["control"]];
+        for _ in 0..20 {
+            two.choose(0, things[0], "both");
+            things.reverse();
+        }
+        assert_ne!(two.setup(0).chosen, two.setup(1).chosen, "too many");
+        // A page that comes now does not count, and more does not come on.
+        two.sends(0, "page", &json!({ "page": "go" }));
+        assert_eq!(two.setup(1).page, PAGES[0]);
+        two.choose(0, &["clipboard"], "both");
+        assert!(two.rights(0).is_empty() && two.rights(1).is_empty());
+
+        two.0[0].registry.end_setup(IDS[1], DONE);
+        two.run();
+        assert_eq!(two.json(1)["ended"], DONE);
+        assert!(two.rights(0).is_empty() && two.rights(1).is_empty());
     }
 
     #[test]

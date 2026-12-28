@@ -285,7 +285,8 @@ gives the other one, by the names of `docs/features.md`. `both` is `to` and `fro
   `take`, `page` or `choice` after that, or without a number before, is answered with `end` and `over`.
 - **A right that changes ends the link,** as always. At each new link both tell again what they told, also an end that could not be told. The
   same once more changes nothing.
-- They are in no list: only a computer that was paired by the number gets one. A packet with anything else in it is ignored as a whole. At most 30 that say something new count in 60 s.
+- They are in no list: only a computer that was paired by the number gets one. A packet with anything else in it is ignored as a whole. At most 30 that say something new count in 60 s. After
+  that they still take away, but give nothing, and `end` always counts.
 
 ### Payload transfers
 
