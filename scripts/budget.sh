@@ -48,12 +48,14 @@ if [[ "$OS" == "Linux" ]]; then
   MAX_RSS_KIB=7168
   MAX_ANON_KIB=768
   if [[ -n "$KIND" ]]; then
-    MAX_DAEMON_BYTES=2117632
+    # 2117632 until plan 23a: the number is checked with a PAKE, which needs the arithmetic of a curve.
+    MAX_DAEMON_BYTES=2150400
     MAX_RSS_KIB=4608
     MAX_ANON_KIB=384
   fi
 elif [[ "$OS" == "Darwin" ]]; then
-  MAX_DAEMON_BYTES=2617344
+  # 2617344 until plan 23a, for the same reason.
+  MAX_DAEMON_BYTES=2650112
   MAX_RSS_KIB=6144
   # The icon in the menu bar needs the part of macOS for menus: 4.5 to 5 MB of its own (footprint), the rest is shared.
   MAX_ICON_BYTES=360448
