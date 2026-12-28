@@ -104,7 +104,7 @@ After the number both know that a person sits at both. For the next **10 minutes
 
 `asks` is sent again whenever it changes, so the waiting page goes on by itself. The place uses the packet that is there (`deskweave.kvm.place`). The system is only asked after its page was read: `setup ask` starts it.
 
-The setup packets are listed as the colour is, and taken only from a paired computer.
+The setup packets are in no list: `deskweave.number` is the sign that a computer knows them. They are taken only from a paired computer.
 
 **Control socket:** `setup` with `do`: `take`, `choose` (`things`, `way`), `page`, `ask`, `done`, and always `id`. Each device in `devices` gets `setup`: `null`, or `{ "asks_here": bool, "page", "on", "way", "locked", "cannot", "here", "there", "seconds": left }`, all seen from the computer that reads it. `here` and `there` are `{ "asks", "desktop": "gnome", "kde" or "other", "refused": bool }`.
 

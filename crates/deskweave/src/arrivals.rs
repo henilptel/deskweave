@@ -35,6 +35,9 @@ pub struct News {
     /// several, it is never the one that does.
     #[cfg(target_os = "linux")]
     pub job: u64,
+    /// It has a button that opens the app.
+    #[cfg(target_os = "linux")]
+    pub opens: bool,
     /// Whose files.
     #[cfg(target_os = "linux")]
     pub device: String,
@@ -242,10 +245,21 @@ impl Arrivals {
                 #[cfg(target_os = "linux")]
                 job: 0,
                 #[cfg(target_os = "linux")]
+                opens: false,
+                #[cfg(target_os = "linux")]
                 device: String::new(),
             };
         }
         self.next = if next == Time::MAX { 0 } else { next };
+    }
+}
+
+impl Arrivals {
+    /// It comes now.
+    pub fn say(&mut self, now: Time, news: News) {
+        let number = 1 + LAST.fetch_add(1, Relaxed);
+        (self.last, self.news) = (now, News { number, ..news });
+        self.was_files = true;
     }
 }
 
@@ -255,13 +269,6 @@ impl Arrivals {
     /// When the next one may come.
     pub fn free_at(&self) -> Time {
         self.last + self.away * 2 / 3
-    }
-
-    /// It comes now.
-    pub fn say(&mut self, now: Time, news: News) {
-        let number = 1 + LAST.fetch_add(1, Relaxed);
-        (self.last, self.news) = (now, News { number, ..news });
-        self.was_files = true;
     }
 
     /// The last one was about files, and now a computer has its turn: else who sends all the time keeps that away.

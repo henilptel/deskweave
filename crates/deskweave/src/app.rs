@@ -256,14 +256,26 @@ async fn apply_settings(app: &AppState, also: &[&str], turns_on: bool) -> Option
     warning
 }
 
-/// Lets paired devices use features, or takes them away: saves it, tells the modules, and gives
-/// each device a new link if it has to learn other lists. Returns what the user should know.
-/// During a pause it is only saved.
+/// What a person here, or the emergency keys, changes: that also ends choosing for both computers. See [`allow`].
 pub async fn set_allowed(
     app: &Rc<AppState>,
     devices: &[String],
     ids: &[&'static str],
     on: bool,
+) -> Result<Option<Reason>, Refusal> {
+    (app.link_ctx.registry.borrow_mut()).changed_by_hand(devices);
+    allow(app, devices, ids, on, &|_| true).await
+}
+
+/// Lets paired devices use features, or takes them away: saves it, tells the modules, and gives
+/// each device a new link if it has to learn other lists. Returns what the user should know.
+/// During a pause it is only saved. `still`: asked in the step in which it begins to count.
+pub async fn allow(
+    app: &Rc<AppState>,
+    devices: &[String],
+    ids: &[&'static str],
+    on: bool,
+    still: &dyn Fn(&mut Registry) -> bool,
 ) -> Result<Option<Reason>, Refusal> {
     let gone = || Refusal(ErrorCode::NotFound, "device is not paired".to_owned(), None);
     if on {
@@ -288,10 +300,11 @@ pub async fn set_allowed(
     }
     let change = |registry: &mut Registry| {
         let mut savings = Vec::new();
+        let still = still(registry);
         for device in devices {
             if on {
-                registry.trust.answer(device, ids, true);
-            } else {
+                registry.trust.answer(device, ids, still);
+            } else if still {
                 savings.extend(registry.trust.deny(device, ids));
             }
         }

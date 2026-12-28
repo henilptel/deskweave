@@ -247,6 +247,46 @@ Accepted only from paired devices.
 - **A change does not end the link.** The name is different: it is in the identity, so a new one counts from the next start.
 - **The same colour twice:** of two paired computers one gives way, see "Colours" in `docs/plan/06-window.md`.
 
+### Setup packets (`deskweave.setup.*`)
+
+For 10 minutes after a pairing by the number, one of the two computers may choose for both what they share (`setup.rs`). A person sits
+at both then: one has just read the number, the other one has typed it.
+
+| Type | Body | From |
+|---|---|---|
+| `deskweave.setup.take` | `turn`: number | the one that chooses from now on |
+| `deskweave.setup.page` | `page`: `share`, `system`, `place`, `go`, `over` or `back` | the one that chooses: the other one shows the page that belongs to it |
+| `deskweave.setup.choice` | `things`: list of `control`, `screen`, `clipboard`, `files`; `way`: `both`, `to` or `from` | the one that chooses |
+| `deskweave.setup.is` | `way`; `on`, `locked` and `cannot`: lists of the same words; `asks`: `accessibility`, `controlled`, `controls` or empty; `refused`: boolean; `desktop`: `gnome`, `kde` or `other` | both, at the start and whenever it changes |
+| `deskweave.setup.end` | `why`: `done`, `over` or `changed` | both |
+
+**`to` is that the sender acts on the other one:** it controls it, asks to see its screen, and sends it files. These are the rights that each side
+gives the other one, by the names of `docs/features.md`. `both` is `to` and `from` together. Until the clipboard has a right for each way, it goes `both` ways or `cannot`.
+
+| Thing | `to`, at the sender | `to`, at the receiver | `from`, at the sender | `from`, at the receiver |
+|---|---|---|---|---|
+| `control` | `kvm-send` | `kvm-receive` | `kvm-receive` | `kvm-send` |
+| `screen` | `screen-show` | `screen-look` | `screen-look` | `screen-show` |
+| `files` | `files-send` | `files-receive` | `files-receive` | `files-send` |
+
+`clipboard` with `both` is `clipboard` and `clipboard-images` at both.
+
+- **Who chooses:** first the one where the number was typed. `turn` begins with 0 there and goes up by one each time the other one takes it, so the first `take` has 1.
+  A `take` with a lower turn, or one that jumps, is ignored. If both have taken it at the same turn, the greater device ID has it. A `choice` or a
+  `page` from the other one is ignored.
+- **A choice** is the whole of it: what it does not name goes off. The receiver changes its own rights for the sender, and no others: no other device, no
+  switch for all, no lock of the administrator, not "always" for the screen. The sender turns on only what is `on` there, so nothing is on at one side only.
+- **`locked`** is what an administrator turned off, **`cannot`** what this computer is not able to do, both for the `way`. If a way needs two rights and one of
+  them is locked, the thing is locked.
+- **`asks`** is what the system there still wants to know from the person: on a Mac the permission for Accessibility, on GNOME and KDE that it is `controlled`, and
+  then that it `controls`. As long as its page has not been read there, that right stays off, and the thing is not in `on`. No packet makes a system ask. `refused`: it said no.
+- **The end:** "Done" on either computer (`done`), 10 minutes (`over`, each by its own clock), or a right for this device that a hand or the emergency keys change on either computer
+  (`changed`). A restart and unpairing end it without a word. What is not on at both then goes off at both, apart from what the hand has changed. A
+  `take`, `page` or `choice` after that, or without a number before, is answered with `end` and `over`.
+- **A right that changes ends the link,** as always. At each new link both tell again what they told, also an end that could not be told. The
+  same once more changes nothing.
+- They are in no list: only a computer that was paired by the number gets one. A packet with anything else in it is ignored as a whole. At most 30 that say something new count in 60 s.
+
 ### Payload transfers
 
 Large data that does not fit in a JSON packet uses KDE Connect's separate TLS payload channel

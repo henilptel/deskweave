@@ -172,6 +172,8 @@ fn look_who_is_here(app: &AppState, view: Option<&mut icon::View>, away: Duratio
     let registry = &mut *app.link_ctx.registry.borrow_mut();
     // Off, too, while everything is. When it is on again, what was before is no news.
     let is_on = app.applied.borrow().arrivals;
+    let has_app = app.tray.is_in_front.get() && app.window.borrow().strong_count() > 0;
+    let added = registry.setup_added(has_app || !is_on || view.is_none());
     if view.is_none() || !is_on {
         (registry.devices.values_mut()).for_each(|device| device.arrival = None);
     }
@@ -204,7 +206,7 @@ fn look_who_is_here(app: &AppState, view: Option<&mut icon::View>, away: Duratio
     #[cfg(feature = "files")]
     {
         // The pop-up about the pointer waits for nobody.
-        if !arrivals.is_lost(&lost) && !is_next {
+        if !arrivals.is_lost(&lost) && !is_next && added.is_none() {
             let from = arrivals.at(arrivals.free_at());
             match crate::files_say::news(app, registry, away, from) {
                 Ok(Some(news)) => {
@@ -228,6 +230,19 @@ fn look_who_is_here(app: &AppState, view: Option<&mut icon::View>, away: Duratio
         is_computer.then_some((&*device.id, name, is_here, &mut device.arrival))
     });
     arrivals.look(now, &mut computers, &lost, &files_first);
+    if let Some((name, words)) = added {
+        // Somebody at the other computer has done that. It goes before all that comes in the same moment.
+        arrivals.say(
+            now,
+            arrivals::News {
+                title: format!("\u{201c}{name}\u{201d} is connected"),
+                body: words,
+                #[cfg(target_os = "linux")]
+                opens: view.window,
+                ..arrivals::News::default()
+            },
+        );
+    }
     view.arrivals = arrivals.news.clone();
     view.again = view.again.into_iter().chain(arrivals.next()).min();
     #[cfg(feature = "files")]
