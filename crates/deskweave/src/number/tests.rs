@@ -586,6 +586,26 @@ fn not_this_one_holds_over_a_new_link_until_the_page_closes() {
     assert_eq!(net.a.aside.last().map(String::as_str), Some("0049"));
 }
 
+/// A computer that sees its own key in the one that types, or that has put it aside, takes no try.
+#[test]
+fn its_own_key_or_one_put_aside_hears_closed() {
+    let mut net = Net::new();
+    net.seen_by_a = KEY_A;
+    let number = net.shown();
+    net.types(number).expect("a try");
+    assert_eq!(net.heard_b.answers, [Err("closed")]);
+    assert_eq!(net.a.wrong, 0);
+
+    let mut net = Net::new();
+    let number = net.shown();
+    let fx = net.a.aside(B, net.now);
+    net.by_a(fx);
+    net.b.peers[0].state = State::Shows;
+    net.types(number).expect("a try");
+    assert_eq!(net.heard_b.answers, [Err("closed")]);
+    assert_eq!(net.a.wrong, 0);
+}
+
 /// One that says `stopped` hides nobody that shows a number.
 #[test]
 fn a_stopped_one_counts_only_while_nobody_shows() {

@@ -1744,6 +1744,21 @@ mod tests {
         assert!(matches!(sent, LinkMsg::Send(p) if p.packet_type == packet::TYPE_PAIR));
     }
 
+    /// It knows the number if it names it in one of its two lists.
+    #[test]
+    fn who_names_the_number_in_one_list_knows_it() {
+        assert!(!DeviceEntry::new(ID, &[], false).names_number());
+        for incoming in [true, false] {
+            let mut entry = DeviceEntry::new(ID, &[], false);
+            let list = match incoming {
+                true => &mut entry.incoming_capabilities,
+                false => &mut entry.outgoing_capabilities,
+            };
+            list.insert(number::CAPABILITY.to_owned());
+            assert!(entry.names_number(), "{incoming}");
+        }
+    }
+
     #[test]
     fn a_pairing_by_the_number_is_told_once_it_is_saved() {
         let mut probe = Probe::new(&[]);
