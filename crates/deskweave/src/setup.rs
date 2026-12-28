@@ -418,9 +418,11 @@ impl Setup {
         let chosen = self.chosen.map_or(0, |chosen| chosen.0) & !(locked | cannot);
         let missing = those(|right| !features::has(device, right)) & way.rights() & !IMAGES;
         let asks = self.asks(features, system);
+        // Its right is on by then, or the system would not ask. But nothing works before the yes.
+        let waits = if asks.is_empty() { 0 } else { CONTROL };
         Is {
             way,
-            on: chosen & !things_of(missing),
+            on: chosen & !things_of(missing) & !waits,
             locked,
             cannot,
             asks,
@@ -1404,6 +1406,28 @@ mod tests {
             two.rights(0),
             [&copies[..], &[FILES_RECEIVE, FILES_SEND]].concat()
         );
+    }
+
+    #[test]
+    fn what_the_system_has_not_allowed_is_not_on_and_does_not_stay() {
+        for (system, answers) in [
+            (GNOME, [Answer::Refused, Answer::Waits]),
+            (GNOME, [Answer::Waits; 2]),
+            (MAC, [Answer::Waits; 2]),
+        ] {
+            let mut two = Two::new([QUIET, system], [&[]; 2]);
+            two.choose(0, &["control", "files"], "to");
+            assert!(!two.ask(1).is_empty(), "the page was read");
+            two.answers(1, answers);
+            assert!(two.has(1, KVM_RECEIVE), "else the system would not ask");
+            for i in [0, 1] {
+                assert_eq!(two.on(i), json!(["files"]));
+            }
+            two.0[0].registry.end_setup(IDS[1], DONE);
+            two.run();
+            assert_eq!(two.rights(0), [FILES_SEND]);
+            assert_eq!(two.rights(1), [FILES_RECEIVE]);
+        }
     }
 
     #[test]
