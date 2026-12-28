@@ -396,7 +396,8 @@ fn the_page_closed_or_the_connection_lost_in_the_middle_counts() {
         } else {
             drop(page);
             peer.until(number::END);
-            assert_eq!(peer.answers, [Err("closed")]);
+            // Its proof was made: after that an end is told as `wrong`.
+            assert_eq!(peer.answers, [Err("wrong")]);
             let _page = daemon.number_page(false);
             assert_eq!(wrong_ones(&daemon), 1, "closed");
         }
@@ -686,4 +687,56 @@ fn a_page_that_is_held_needs_no_words() {
     // Longer than a silent connection may stay.
     std::thread::sleep(Duration::from_secs(31));
     assert!(!daemon.number().is_null());
+}
+
+/// One that only says that it shows has our proof, and then answers `busy`, or a `try` of its own: the service says `wrong`, so that
+/// the app does not type again by itself.
+#[test]
+fn after_our_proof_the_service_says_wrong_whatever_comes() {
+    let daemon = start("Alpha");
+    let _page = daemon.number_page(false);
+    let mut peer = knowing(&daemon, "c");
+    let fx = peer.machine.show();
+    peer.carry(fx);
+    let id = peer.peer.id.clone();
+    wait_until("it shows there", || daemon.number()["from"] == json!([id]));
+    until_some("the service types", || {
+        let packets = peer.peer.packets.lock().expect("packets");
+        let types =
+            |p: &Packet| p.packet_type == number::READY && p.body_str("state") == Some("types");
+        packets.iter().any(types).then_some(())
+    });
+    peer.take();
+    let instead = [
+        number::end("busy", None),
+        number::end("closed", None),
+        packet(number::TRY, json!({ "random": "1".repeat(64) })),
+    ];
+    for instead in instead {
+        let typed = daemon.ipc_ask(
+            "number",
+            json!({ "do": "type", "id": id, "number": "1234" }),
+        );
+        for go in peer.hold(number::TRY) {
+            peer.peer.send(&go);
+        }
+        // Its machine would answer; this one checks its guess and says something else.
+        let _guess = peer.hold(number::ANSWER);
+        peer.peer.send(&instead);
+        let mut line = Vec::new();
+        std::io::BufRead::read_until(&mut std::io::BufReader::new(typed), b'\n', &mut line)
+            .expect("its answer");
+        let answer = deskweave_core::ipc::decode_response(&line).expect("decode");
+        assert_eq!(why(&answer).as_deref(), Some("wrong"), "{instead:?}");
+        peer.take();
+        // A fresh machine, which knows already that the service types.
+        peer.anew();
+        let types = number::ready(number::State::Types);
+        let fx = (peer.machine).packet(&peer.daemon, &types, &peer.theirs, Instant::now());
+        peer.carry(fx);
+        let fx = peer.machine.show();
+        peer.carry(fx);
+    }
+    // Three typed wrong: the service stops for it.
+    assert_eq!(daemon.number()["stopped"], json!(id));
 }

@@ -576,7 +576,9 @@ impl Number {
             }
             _ if !is_its_try => {}
             END if let Some(why) = ENDS.iter().find(|why| packet.body_str("why") == Some(why)) => {
-                self.end_try(why, now, &mut out);
+                // After our proof it counts, whatever they say: then it is never told as "try again" or "nothing happened".
+                let is_free = self.is_asking() || !matches!(*why, "busy" | "closed");
+                self.end_try(if is_free { why } else { "wrong" }, now, &mut out);
             }
             _ => self.step(id, packet, now, &mut out),
         }

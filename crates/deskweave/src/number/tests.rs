@@ -826,3 +826,30 @@ fn show_it_here_and_the_number_end_with_the_page() {
     net.by_a(fx);
     assert!(net.a.shown.is_some());
 }
+
+/// After our proof every end counts, and `busy` or `closed` from the other one is told as `wrong`: else the app would type again
+/// by itself, and one typed number would be more than one guess.
+#[test]
+fn after_our_proof_busy_or_closed_is_told_as_wrong() {
+    for word in ["busy", "closed"] {
+        let mut net = Net::new();
+        let number = net.shown();
+        net.hold = Some(ANSWER);
+        net.types(number).expect("a try");
+        let fx = net.b.packet(A, &end(word, None), KEY_A, net.now);
+        net.by_b(fx);
+        assert_eq!(net.heard_b.answers, [Err("wrong")], "{word}");
+        assert_eq!(net.b.peers[0].typed_wrong, 1, "{word}");
+    }
+    // While nothing came back, they are told as they are, and nothing counts.
+    for word in ["busy", "closed"] {
+        let mut net = Net::new();
+        let number = net.shown();
+        net.hold = Some(TRY);
+        net.types(number).expect("a try");
+        let fx = net.b.packet(A, &end(word, None), KEY_A, net.now);
+        net.by_b(fx);
+        assert_eq!(net.heard_b.answers, [Err(word)], "{word}");
+        assert_eq!(net.b.peers[0].typed_wrong, 0, "{word}");
+    }
+}
