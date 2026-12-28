@@ -557,7 +557,9 @@ impl Number {
                     peer.typed_wrong = 0;
                 }
                 if is_its_try && state == State::Away {
-                    self.end_try("closed", now, &mut out);
+                    // After our proof, as an `end`: it counts, and it is told as `wrong`.
+                    let why = if self.is_asking() { "closed" } else { "wrong" };
+                    self.end_try(why, now, &mut out);
                 }
                 self.settle(&mut out);
             }
