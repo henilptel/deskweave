@@ -701,6 +701,12 @@ pub async fn switch_global(
 /// The emergency keys turned controlling off, and it stays off: no device may be controlled.
 #[cfg(feature = "kvm")]
 async fn after_emergency(app: &Rc<AppState>) {
+    {
+        // Also the one of a computer that may not be controlled yet: it could turn that on later.
+        let mut registry = app.link_ctx.registry.borrow_mut();
+        let all: Vec<String> = registry.trust.iter().map(|d| d.device_id.clone()).collect();
+        registry.changed_by_hand(&all, &[features::KVM_SEND]);
+    }
     let devices: Vec<(String, String)> = {
         let registry = app.link_ctx.registry.borrow();
         let devices = registry.trust.iter();
