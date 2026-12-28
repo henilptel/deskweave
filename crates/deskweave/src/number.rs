@@ -96,6 +96,8 @@ struct Peer {
     hidden: bool,
     /// It takes part only while not paired. What it tells is kept: a pairing can end while the link lives.
     paired: bool,
+    /// Our wrong tries with its number, as the one that types.
+    typed_wrong: u8,
 }
 
 enum Step {
@@ -129,9 +131,6 @@ pub struct Number {
     wrong: u8,
     may: u8,
     stopped_at: Option<Instant>,
-    /// Our wrong tries as the one that types, and with whom the last one was.
-    typed_wrong: u8,
-    typed_with: Option<String>,
     /// Linked, and they name the number.
     peers: Vec<Peer>,
     /// "Not this one", until the page here closes: also after a new link.
@@ -219,8 +218,6 @@ impl Number {
             wrong: 0,
             may: TRIES,
             stopped_at: None,
-            typed_wrong: 0,
-            typed_with: None,
             peers: Vec::new(),
             aside: Vec::new(),
             told: State::Away,
@@ -303,8 +300,9 @@ impl Number {
         let from: Vec<&str> = from.map(|p| p.id.as_str()).collect();
         let stopped = if self.is_stopped() {
             Some("here")
-        } else if self.typed_wrong >= TRIES {
-            self.typed_with.as_deref()
+        } else if let Some(peer) = self.ready().find(|p| p.typed_wrong >= TRIES) {
+            // Typed wrong here three times: for this one it is as if that one had stopped.
+            Some(peer.id.as_str())
         } else if from.is_empty() {
             // Only while nobody shows: else anybody could hide the one that does.
             let stopped = self.ready().find(|p| p.state == State::Stopped);
@@ -324,7 +322,7 @@ impl Number {
     pub fn open(&mut self, show: bool) -> Vec<Do> {
         let mut out = Vec::new();
         if !self.is_open() {
-            self.typed_wrong = 0;
+            self.peers.iter_mut().for_each(|p| p.typed_wrong = 0);
         }
         self.holders += 1;
         self.pressed |= show;
@@ -410,7 +408,11 @@ impl Number {
         if self.running.is_some() {
             return Err("busy");
         }
-        if self.typed_wrong >= TRIES {
+        if self
+            .peers
+            .iter()
+            .any(|p| p.id == id && p.typed_wrong >= TRIES)
+        {
             return Err("stopped");
         }
         let shows = self.ready().any(|p| p.id == id && p.state == State::Shows);
@@ -444,6 +446,7 @@ impl Number {
                 state: State::Away,
                 hidden: false,
                 paired,
+                typed_wrong: 0,
             }),
         }
         let is_aside = self.aside.iter().any(|aside| aside == id);
@@ -487,10 +490,11 @@ impl Number {
                 self.stopped_at = Some(now);
             }
         } else {
-            if matches!(t.step, Step::Answered(_)) {
-                self.typed_wrong = (self.typed_wrong + 1).min(TRIES);
+            if matches!(t.step, Step::Answered(_))
+                && let Some(peer) = self.peers.iter_mut().find(|p| p.id == t.peer)
+            {
+                peer.typed_wrong = (peer.typed_wrong + 1).min(TRIES);
             }
-            self.typed_with = Some(t.peer);
             out.push(Do::Answer(Err(why)));
         }
         self.settle(out);
@@ -508,8 +512,8 @@ impl Number {
         self.running = None;
         (self.wrong, self.may, self.stopped_at) = (0, TRIES, None);
         self.shown = None;
-        (self.typed_wrong, self.typed_with) = (0, None);
         for peer in &mut self.peers {
+            peer.typed_wrong = 0;
             peer.paired |= peer.id == id;
         }
         out.push(Do::Paired {
@@ -540,8 +544,8 @@ impl Number {
                     peer.state == State::Stopped && !matches!(state, State::Stopped | State::Away);
                 peer.state = state;
                 peer.hidden &= state != State::Away;
-                if new && self.typed_with.as_deref() == Some(id) {
-                    self.typed_wrong = 0;
+                if new {
+                    peer.typed_wrong = 0;
                 }
                 if is_its_try && state == State::Away {
                     self.end_try("closed", now, &mut out);

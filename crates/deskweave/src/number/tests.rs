@@ -180,7 +180,7 @@ fn a_wrong_number_pairs_none_and_uses_the_number_up() {
     assert_eq!(net.is_paired(), (false, false));
     assert_eq!(net.heard_b.answers, [Err("wrong")]);
     assert_eq!(net.a.view()["wrong"], 1);
-    assert_eq!(net.b.typed_wrong, 1);
+    assert_eq!(net.b.peers[0].typed_wrong, 1);
     assert!(net.a.shown.is_some(), "a new one");
     assert!(net.a.running.is_none() && net.b.running.is_none());
 }
@@ -199,7 +199,7 @@ fn three_wrong_ones_stop_it_and_then_each_press_is_good_for_one() {
     assert_eq!(net.b.view()["stopped"], A);
     assert_eq!(net.types(1234), Err("stopped"));
     // A stopped one takes none: a `try` that comes anyway hears `closed`, and counts for nobody.
-    net.b.typed_wrong = 0;
+    net.b.peers[0].typed_wrong = 0;
     net.b.peers[0].state = State::Shows;
     net.types(1234).expect("a try");
     assert_eq!(net.heard_b.answers.last(), Some(&Err("closed")));
@@ -208,7 +208,7 @@ fn three_wrong_ones_stop_it_and_then_each_press_is_good_for_one() {
     // Within ten minutes, one try for each press.
     let fx = net.a.new_number(net.now);
     net.by_a(fx);
-    assert_eq!(net.b.typed_wrong, 0, "a new number after the stop");
+    assert_eq!(net.b.peers[0].typed_wrong, 0, "a new number after the stop");
     let number = net.shown();
     net.types((number + 1) % 10_000).expect("a try");
     assert_eq!(net.a.told, State::Stopped);
@@ -225,18 +225,21 @@ fn three_wrong_ones_stop_it_and_then_each_press_is_good_for_one() {
     let number = net.shown();
     net.types(number).expect("a try");
     assert_eq!(net.is_paired(), (true, true));
-    assert_eq!((net.a.wrong, net.a.may, net.b.typed_wrong), (0, TRIES, 0));
+    assert_eq!(
+        (net.a.wrong, net.a.may, net.b.peers[0].typed_wrong),
+        (0, TRIES, 0)
+    );
 }
 
 #[test]
 fn the_typing_side_starts_anew_with_its_page() {
     let mut net = Net::new();
-    net.b.typed_wrong = TRIES;
+    net.b.peers[0].typed_wrong = TRIES;
     let fx = net.b.close(net.now);
     net.by_b(fx);
     let fx = net.b.open(false);
     net.by_b(fx);
-    assert_eq!(net.b.typed_wrong, 0);
+    assert_eq!(net.b.peers[0].typed_wrong, 0);
 }
 
 /// Every end after `go` counts as a wrong one, and makes a new number.
@@ -398,7 +401,7 @@ fn a_point_that_is_none_or_neutral_ends_it_before_the_typing_one_proves_anything
         );
         assert!(net.b.running.is_none());
         // It proved nothing, so it does not count here.
-        assert_eq!(net.b.typed_wrong, 0);
+        assert_eq!(net.b.peers[0].typed_wrong, 0);
     }
 }
 
@@ -442,6 +445,7 @@ fn a_second_try_hears_busy_and_changes_nothing_for_the_first() {
         state: State::Shows,
         hidden: false,
         paired: false,
+        typed_wrong: 0,
     });
     c.holders = 1;
     let fx = c.type_number(A, number, KEY_A, net.now).expect("a try");
@@ -664,4 +668,23 @@ fn after_a_pairing_has_ended_on_the_link_the_number_pairs_again() {
     let number = net.shown();
     net.types(number).expect("a try");
     assert_eq!(net.is_paired(), (true, true));
+}
+
+/// Wrong ones typed here count for the one that showed them only.
+#[test]
+fn wrong_ones_typed_here_count_for_each_device() {
+    let mut net = Net::new();
+    drop(net.b.linked(C, false));
+    drop(
+        net.b
+            .packet(C, &ready(State::Shows), b"the key of c", net.now),
+    );
+    for _ in 0..3 {
+        let number = net.shown();
+        net.types((number + 1) % 10_000).expect("a try");
+    }
+    assert_eq!(net.types(1234), Err("stopped"));
+    assert_eq!(net.b.view()["stopped"], A);
+    let fx = net.b.type_number(C, 1234, b"the key of c", net.now);
+    assert!(fx.is_ok(), "C is another one");
 }
