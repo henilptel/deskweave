@@ -23,6 +23,10 @@ use crate::trust::TrustedDevice;
 const TIME: Duration = Duration::from_secs(600);
 /// So often somebody looks while the system asks. macOS tells nobody that a permission was given.
 const LOOK: Duration = Duration::from_secs(1);
+/// So long after the number both still tell each other what is on, also after the end: so that it is the same at both.
+const KEPT: Duration = Duration::from_secs(1200);
+/// However many packets come: not more often than this.
+const PACE: Duration = Duration::from_millis(100);
 
 /// Whether there is anything to choose in this build. Else the program has nothing of this.
 pub const HAS: bool = cfg!(any(
@@ -165,6 +169,8 @@ enum Answer {
     Open,
     Waits,
     Refused,
+    /// The desktop has nothing that could ask.
+    Cannot,
 }
 
 /// What the system of this computer still wants to know from the person here.
@@ -235,14 +241,14 @@ pub struct Setup {
     read: [bool; 2],
     /// The system has answered.
     answered: [bool; 2],
+    /// What the desktop here has no answer for.
+    broken: Rights,
+    /// It has turned on as much as it may in a minute, and goes on later.
+    is_held: bool,
     ended: Option<&'static str>,
-    /// The other one has not heard of the end yet.
-    is_untold: bool,
-    /// After the end: what is on at one of the two only goes off.
-    leaves: bool,
-    /// But not what somebody here has changed by hand.
+    /// Somebody here has changed them by hand. Nothing takes that back.
     hand: Rights,
-    /// The app here has shown the end.
+    /// "Done" was pressed here. It ends as soon as both have done the last choice.
     is_seen: bool,
     /// More is on, or the other one is done, and nobody has told the person yet.
     has_more: bool,
@@ -260,9 +266,9 @@ impl Setup {
             there: None,
             read: [false; 2],
             answered: [false; 2],
+            broken: 0,
+            is_held: false,
             ended: None,
-            is_untold: false,
-            leaves: false,
             hand: 0,
             is_seen: false,
             has_more: false,
@@ -276,12 +282,6 @@ impl Setup {
     /// Also right if nobody has looked at the clock since.
     fn is_running(&self) -> bool {
         self.is_open() && self.since.elapsed() < TIME
-    }
-
-    fn end(&mut self, why: &'static str) {
-        self.ended = Some(why);
-        self.is_untold = true;
-        self.leaves = true;
     }
 
     fn way(&self) -> Way {
@@ -299,18 +299,24 @@ impl Setup {
         on(self.here.filter(|here| here.way == self.way())) & on(self.there())
     }
 
-    /// This one, without what is not in the newer one, too. What the newer one gives does not count.
-    fn less(&self, newer: &Self) -> Self {
-        let mut less = self.clone();
-        if let (Some(old), Some(new)) = (&mut less.chosen, newer.chosen) {
-            old.0 &= if old.1 == new.1 { new.0 } else { 0 };
-        }
-        if let (Some(old), Some(new)) = (&mut less.there, newer.there) {
-            old.on &= if old.way == new.way { new.on } else { 0 };
-            old.locked |= new.locked;
-            old.cannot |= new.cannot;
-        }
-        less
+    /// Whether one of the two has not done the last choice yet. A question of the system is no reason to wait.
+    fn waits(&self) -> bool {
+        let Some((set, way)) = self.chosen else {
+            return self.waits_for_choice();
+        };
+        let here = self.here.filter(|here| here.way == way);
+        let (Some(here), Some(there)) = (here, self.there()) else {
+            return true;
+        };
+        let asks = !here.asks.is_empty() || !there.asks.is_empty();
+        let no = here.locked | here.cannot | there.locked | there.cannot;
+        let known = if asks { !CONTROL } else { Set::MAX };
+        ((here.on ^ set & !no) | (there.on ^ set & !no)) & known != 0
+    }
+
+    /// The other one has taken it, and its own choice is still on the way. Until then all stays as it is.
+    fn waits_for_choice(&self) -> bool {
+        self.chosen.is_none() && self.here.is_some_and(|here| here.on != 0)
     }
 
     fn take(&mut self) -> bool {
@@ -318,6 +324,8 @@ impl Setup {
         if is_new {
             self.asks_here = true;
             self.turn += 1;
+            // The other one forgets its choice for this one, so there has to be one.
+            self.chosen.get_or_insert((0, Way::Both));
         }
         is_new
     }
@@ -336,9 +344,8 @@ impl Setup {
             "page" => one_of(body.get("page"), &PAGES).map(|page| self.page = page),
             "is" => Is::read(body).map(|is| self.there = Some(is)),
             "end" => one_of(body.get("why"), &[DONE, OVER, CHANGED]).map(|why| {
-                self.end(why);
+                self.ended = Some(why);
                 self.has_more |= why == DONE;
-                self.is_untold = false;
             }),
             _ => None,
         };
@@ -352,18 +359,21 @@ impl Setup {
             return None;
         }
         // At the same turn both have taken it.
-        if turn > self.turn || !is_greater {
+        if (turn > self.turn || !is_greater) && self.asks_here {
             self.asks_here = false;
+            // What was chosen here did not count there any more.
+            self.chosen = None;
         }
         self.turn = turn;
         Some(())
     }
 
     /// The things that an administrator locks here, and those that this computer cannot do.
-    fn split(way: Way, features: &Features) -> (Set, Set) {
+    fn split(&self, way: Way, features: &Features) -> (Set, Set) {
         let needs = way.rights() & !IMAGES;
         let locked = those(|right| features.usable(right).is_err_and(|e| e.2.is_some()));
         let cannot = those(|right| features.usable(right).is_err_and(|e| e.2.is_none()));
+        let cannot = cannot | self.broken;
         let one_way = if way == Way::Both { 0 } else { CLIPBOARD };
         let locked = things_of(locked & needs) & !one_way;
         (locked, (things_of(cannot & needs) | one_way) & !locked)
@@ -374,13 +384,13 @@ impl Setup {
         let Some((set, way)) = self.chosen else {
             return 0;
         };
-        let (locked, cannot) = Self::split(way, features);
+        let (locked, cannot) = self.split(way, features);
         let there = self.there().map_or(0, |there| there.locked | there.cannot);
         set & !(locked | cannot | there)
     }
 
     /// Whether this question of the system has to come yet: for to be controlled (0), or to control (1).
-    fn waits(&self, i: usize, system: &System) -> bool {
+    fn has_question(&self, i: usize, system: &System) -> bool {
         system.answers[i] != Answer::Open && !self.answered[i]
     }
 
@@ -390,8 +400,8 @@ impl Setup {
             return "";
         }
         let way = self.way();
-        let controlled = way != Way::To && self.waits(0, system);
-        let controls = way != Way::From && self.waits(1, system);
+        let controlled = way != Way::To && self.has_question(0, system);
+        let controls = way != Way::From && self.has_question(1, system);
         if system.is_mac {
             return if controlled || controls {
                 ACCESSIBILITY
@@ -414,12 +424,17 @@ impl Setup {
     /// What this computer says of itself now.
     fn is(&self, features: &Features, device: &TrustedDevice, system: &System) -> Is {
         let way = self.way();
-        let (locked, cannot) = Self::split(way, features);
+        let (locked, cannot) = self.split(way, features);
         let chosen = self.chosen.map_or(0, |chosen| chosen.0) & !(locked | cannot);
         let missing = those(|right| !features::has(device, right)) & way.rights() & !IMAGES;
+        // What a hand did here is no reason for the other one to change anything.
+        let missing = missing & !self.hand;
         let asks = self.asks(features, system);
-        // Its right is on by then, or the system would not ask. But nothing works before the yes.
-        let waits = if asks.is_empty() { 0 } else { CONTROL };
+        // Its right is on by then, or the system would not ask. But nothing works before the yes. Who chooses lets the other
+        // one in before that is asked there.
+        let there = self.there().filter(|_| self.asks_here);
+        let is_asked = !asks.is_empty() || there.is_some_and(|there| !there.asks.is_empty());
+        let waits = if is_asked { CONTROL } else { 0 };
         Is {
             way,
             on: chosen & !things_of(missing) & !waits,
@@ -437,7 +452,9 @@ impl Setup {
 
     /// The rights that have to go off now, and those that have to go on.
     fn wants(&self, features: &Features, device: &TrustedDevice, system: &System) -> [Rights; 2] {
-        let Some((set, way)) = self.chosen else {
+        // After the end a choice that never came is none.
+        let none = (!self.is_open()).then_some((0, Way::Both));
+        let Some((set, way)) = self.chosen.or(none) else {
             return [0; 2];
         };
         // At the end each side keeps the chosen things that both have, and nothing goes on any more. The last choice may
@@ -456,10 +473,12 @@ impl Setup {
             // It goes on only where it is on there, too.
             may = rights_for(self.there().map_or(0, |there| there.on));
             // The desktop asks this one before the other computer is at its own question, and only after its page.
-            may |= Rights::from(self.waits(0, system) && !system.is_mac);
+            may |= Rights::from(self.has_question(0, system) && !system.is_mac);
+            // And the desktop there asks whether it may control only if it may control this one.
+            may |= Rights::from(self.there().is_some_and(|there| there.asks == CONTROLS));
         }
         for i in [0, 1] {
-            if self.waits(i, system) && !self.read[i] {
+            if self.has_question(i, system) && !self.read[i] {
                 may &= !(1 << i);
             }
         }
@@ -510,13 +529,14 @@ impl Setup {
         json!({
             "asks_here": self.asks_here,
             "page": self.page,
-            "on": names(self.shared()),
+            "on": names(self.shared() & !things_of(self.hand)),
             "way": self.way().name(),
             "locked": locked,
             "cannot": names(both(|is| is.cannot)),
             "here": side(self.here),
             "there": side(self.there),
             "seconds": if self.is_open() { left.as_secs() } else { 0 },
+            "waits": self.is_open() && self.waits(),
             "ended": self.ended,
         })
     }
@@ -559,6 +579,9 @@ impl Registry {
         let Some(setup) = self.setup(device).map(|setup| setup.clone()) else {
             return;
         };
+        if setup.since.elapsed() >= KEPT {
+            return;
+        }
         if setup.asks_here && setup.is_open() {
             if setup.turn > 0 {
                 self.tell_setup(device, "take", &json!({ "turn": setup.turn }));
@@ -568,10 +591,12 @@ impl Registry {
                 self.tell_choice(device, chosen);
             }
         }
-        if let Some(here) = setup.here.filter(|_| setup.is_open()) {
+        if let Some(here) = setup.here {
             self.tell_setup(device, "is", &here.json());
         }
-        self.tell_the_end(device);
+        if let Some(why) = setup.ended {
+            self.tell_setup(device, "end", &json!({ "why": why }));
+        }
     }
 
     fn tell_choice(&self, device: &str, (set, way): (Set, Way)) {
@@ -579,29 +604,13 @@ impl Registry {
         self.tell_setup(device, "choice", &body);
     }
 
-    /// If it has ended and the other one does not know it. With what was on here at the end, so that both keep the same.
-    fn tell_the_end(&mut self, device: &str) {
-        let Some(setup) = self.setup(device).filter(|s| s.is_untold) else {
-            return;
-        };
-        let (here, why) = (setup.here, setup.ended.unwrap_or(OVER));
-        if let Some(here) = here {
-            self.tell_setup(device, "is", &here.json());
-        }
-        let is_told = self.tell_setup(device, "end", &json!({ "why": why }));
-        if let Some(setup) = self.setup(device) {
-            setup.is_untold = !is_told;
-        }
-        self.setup_changed();
-    }
-
     fn end_setup(&mut self, device: &str, why: &'static str) {
         let Some(setup) = self.setup(device).filter(|s| s.is_open()) else {
             return;
         };
-        setup.end(why);
+        setup.ended = Some(why);
         info!("choosing for both ends with {device}: {why}");
-        self.tell_the_end(device);
+        self.tell_setup(device, "end", &json!({ "why": why }));
         self.setup_changed();
     }
 
@@ -621,12 +630,17 @@ impl Registry {
         }
         let is_greater = self.our_id.as_str() > device;
         let what = pkt.packet_type.trim_start_matches(SETUP_PREFIX);
+        let is_saving = self.new_pairings.has(device);
         let Some(entry) = self.devices.get_mut(device) else {
             return;
         };
-        let setup = entry.setup.as_deref().filter(|setup| setup.is_running());
-        let Some(before) = setup else {
-            let wants_answer = ["take", "choice", "page"].contains(&what);
+        // What is on there counts after the end, too, and then takes away only.
+        let counts_late = |s: &Setup| what == "is" && s.since.elapsed() < KEPT;
+        let setup = entry.setup.as_deref();
+        let Some(before) = setup.filter(|s| s.is_running() || counts_late(s)) else {
+            // Who tells what is on believes that it is open.
+            let is_unknown = what == "is" && setup.is_none() && !is_saving;
+            let wants_answer = is_unknown || ["take", "choice", "page"].contains(&what);
             if wants_answer && counts(&mut entry.setups) {
                 self.tell_setup(device, "end", &json!({ "why": OVER }));
             }
@@ -639,14 +653,6 @@ impl Registry {
         }
         if setup == *before {
             return;
-        }
-        // The end comes once, and has to arrive.
-        if what != "end" && !counts(&mut entry.setups) {
-            debug!("too many setup packets from {device}: this one only takes away");
-            setup = before.less(&setup);
-            if setup == *before {
-                return;
-            }
         }
         // Ours may have come before the other one had saved the pairing.
         let again = setup
@@ -665,18 +671,21 @@ impl Registry {
         if self.setup(device).is_some_and(is_over) {
             self.end_setup(device, OVER);
         }
-        let features = Rc::clone(&self.features);
-        let trusted = self.trust.get(device).cloned();
-        let (Some(trusted), Some(setup)) = (trusted, self.setup(device)) else {
+        let (Some(trusted), Some(entry)) = (self.trust.get(device), self.devices.get_mut(device))
+        else {
             return Default::default();
         };
-        for (is_answered, answer) in setup.answered.iter_mut().zip(system.answers) {
-            *is_answered |= answer == Answer::Open;
+        let Some(setup) = entry.setup.as_deref_mut() else {
+            return Default::default();
+        };
+        for (i, answer) in system.answers.into_iter().enumerate() {
+            setup.answered[i] |= answer == Answer::Open;
+            setup.broken |= Rights::from(answer == Answer::Cannot && !setup.answered[i]) << i;
         }
-        if setup.is_open() || setup.leaves {
-            return setup.wants(&features, &trusted, system);
-        }
-        Default::default()
+        let [off, on] = setup.wants(&self.features, trusted, system);
+        // The last choice always counts, but nobody lets this computer turn on and off all the time.
+        setup.is_held = on != 0 && !counts(&mut entry.setups);
+        [off, if setup.is_held { 0 } else { on }]
     }
 
     /// Tells what is so now. Returns when to look again.
@@ -684,16 +693,29 @@ impl Registry {
         let features = Rc::clone(&self.features);
         let trusted = self.trust.get(device).cloned()?;
         let setup = self.setup(device)?;
-        if !setup.is_open() {
-            setup.leaves = false;
-            if setup.is_seen && !setup.is_untold {
+        let is_open = setup.is_open();
+        let end = setup.since + if is_open { TIME } else { KEPT };
+        if !is_open && end <= Instant::now() {
+            if setup.is_seen {
                 self.devices.get_mut(device)?.setup = None;
             }
             return None;
         }
-        let is = setup.is(&features, &trusted, system);
-        let end = setup.since + TIME;
-        let next = match !is.asks.is_empty() && setup.read != [false; 2] {
+        if is_open && setup.waits_for_choice() {
+            return Some(end);
+        }
+        let rights = rights_for(setup.agreed(&features)) & setup.way().rights();
+        for i in [0, 1] {
+            // No packet makes a system ask: when it is chosen again, the page comes again, too.
+            setup.read[i] &= rights >> i & 1 != 0;
+        }
+        let mut is = setup.is(&features, &trusted, system);
+        if !is_open {
+            // Then it only gets less, and both become quiet.
+            let before = setup.here.filter(|here| here.way == is.way);
+            is.on &= before.map_or(0, |here| here.on);
+        }
+        let next = match setup.is_held || !is.asks.is_empty() && setup.read != [false; 2] {
             true => end.min(Instant::now() + LOOK),
             false => end,
         };
@@ -702,9 +724,12 @@ impl Registry {
             // The same thing the other way is news, too.
             let before = before.filter(|before| before.way == is.way);
             let on = before.map_or(0, |is| is.on);
-            setup.has_more |= is.on & !on != 0;
+            setup.has_more |= is_open && is.on & !on != 0;
             self.tell_setup(device, "is", &is.json());
             self.setup_changed();
+        }
+        if self.setup(device).is_some_and(|s| s.is_seen && !s.waits()) {
+            self.end_setup(device, DONE);
         }
         Some(next)
     }
@@ -796,16 +821,24 @@ async fn system(app: &AppState) -> System {
         && let Some(status) = kvm.status().await
     {
         system.desktop = desktop;
-        let ways = [("backend", "why"), ("capture", "captureWhy")];
-        for (i, (open, why)) in ways.into_iter().enumerate() {
-            system.answers[i] = match &status[why] {
-                _ if saved[i] || status[open] != "none" => Answer::Open,
-                why if why == "portal_refused" => Answer::Refused,
-                _ => Answer::Waits,
-            };
-        }
+        system.answers = answers(&status, saved);
     }
     system
+}
+
+/// What the desktop has answered: whether this computer is controlled, and whether it controls. `saved`: for good.
+#[cfg(all(target_os = "linux", feature = "kvm-portal"))]
+fn answers(status: &Value, saved: [bool; 2]) -> [Answer; 2] {
+    let answer = |i: usize, open: &str, why: &str| match &status[why] {
+        _ if saved[i] || status[open] != "none" => Answer::Open,
+        why if why == "portal_refused" => Answer::Refused,
+        why if why == "not_possible" => Answer::Cannot,
+        _ => Answer::Waits,
+    };
+    [
+        answer(0, "backend", "why"),
+        answer(1, "capture", "captureWhy"),
+    ]
 }
 
 /// Does what the open setups want. Returns when to look again.
@@ -813,10 +846,7 @@ async fn step(app: &Rc<AppState>) -> Option<Instant> {
     let registry = &app.link_ctx.registry;
     let ids: Vec<String> = {
         let registry = registry.borrow();
-        let has_one = registry.devices.values().filter(|d| {
-            let setup = d.setup.as_deref();
-            setup.is_some_and(|s| s.is_open() || s.leaves || s.is_seen && !s.is_untold)
-        });
+        let has_one = registry.devices.values().filter(|d| d.setup.is_some());
         has_one.map(|d| d.id.clone()).collect()
     };
     if ids.is_empty() {
@@ -830,9 +860,9 @@ async fn step(app: &Rc<AppState>) -> Option<Instant> {
             if rights == 0 {
                 continue;
             }
-            // Somebody may end it while this waits for the disk.
+            // Somebody may end it, or change the same by hand, while this waits for the disk.
             let still = |registry: &mut Registry| {
-                let may = |s: &mut Setup| s.is_running() || !on && (s.is_open() || s.leaves);
+                let may = |s: &mut Setup| s.hand & rights == 0 && (s.is_running() || !on);
                 registry.setup(&id).is_some_and(may)
             };
             let rights = pick(&RIGHTS, rights);
@@ -872,8 +902,8 @@ impl Registry {
         match what {
             "take" => {
                 if setup.take() {
-                    let turn = setup.turn;
-                    self.tell_setup(id, what, &json!({ "turn": turn }));
+                    // With what is chosen now: the other one has forgotten its own.
+                    self.tell_setup_again(id);
                 }
             }
             "choose" => {
@@ -894,9 +924,9 @@ impl Registry {
                 }
             }
             DONE => {
-                self.end_setup(id, DONE);
-                if let Some(setup) = self.setup(id) {
-                    setup.is_seen = true;
+                setup.is_seen = true;
+                if !setup.waits() {
+                    self.end_setup(id, DONE);
                 }
             }
             _ => return Err(bad("do")),
@@ -936,6 +966,9 @@ pub async fn follow(app: Rc<AppState>) {
     let news = Rc::clone(&app.link_ctx.registry.borrow().setup_news);
     loop {
         let next = step(&app).await;
+        if next.is_some() {
+            wait_deadline(Some(Instant::now() + PACE)).await;
+        }
         tokio::select! {
             () = news.notified() => {}
             () = wait_deadline(next) => {}
@@ -1126,20 +1159,38 @@ mod tests {
             panic!("they never become quiet");
         }
 
+        /// What a person does there. Returns the rights that the system asks about.
+        fn does(&mut self, i: usize, what: &str, more: Value) -> Result<Rights, Refusal> {
+            let mut args = more;
+            (args["id"], args["do"]) = (json!(IDS[1 - i]), json!(what));
+            let args = args.as_object().expect("an object");
+            self.0[i].registry.does_setup(args)
+        }
+
         fn choose(&mut self, i: usize, words: &[&str], way: &str) {
-            let set = read_things(Some(&json!(words))).expect("things");
-            let way = Way::read(Some(&json!(way))).expect("a way");
-            self.change(i, |setup| setup.chosen = Some((set, way)));
-            self.0[i].registry.tell_choice(IDS[1 - i], (set, way));
+            let choice = json!({ "things": words, "way": way });
+            assert_eq!(self.does(i, "choose", choice).ok(), Some(0));
             self.run();
         }
 
         /// The person has read the page.
         fn ask(&mut self, i: usize) -> Vec<&'static str> {
-            let mut about = 0;
-            self.change(i, |setup| about = setup.reads());
+            let about = self.does(i, "ask", json!({ "page": "" })).unwrap_or(0);
             self.run();
             pick(&RIGHTS, about)
+        }
+
+        fn done(&mut self, i: usize) {
+            assert_eq!(self.does(i, DONE, json!({ "page": "" })).ok(), Some(0));
+        }
+
+        /// As `set_allowed` does it.
+        fn by_hand(&mut self, i: usize, right: &'static str, on: bool) {
+            let (id, side) = (IDS[1 - i], &mut self.0[i]);
+            side.registry.changed_by_hand(&[id.to_owned()], &[right]);
+            side.changes += 1;
+            let changed = side.registry.trust.set_allowed(id, &[right], on);
+            changed.expect("save");
         }
 
         fn answers(&mut self, i: usize, answers: [Answer; 2]) {
@@ -1154,7 +1205,11 @@ mod tests {
         }
 
         fn is_over_for_time(&mut self, i: usize) {
-            let long_ago = Instant::now().checked_sub(TIME).expect("a time");
+            self.is_since(i, TIME);
+        }
+
+        fn is_since(&mut self, i: usize, time: Duration) {
+            let long_ago = Instant::now().checked_sub(time).expect("a time");
             self.change(i, |setup| setup.since = long_ago);
         }
     }
@@ -1349,28 +1404,38 @@ mod tests {
             let things: &[&str] = if i % 2 == 0 { &["files"] } else { &[] };
             two.sends(0, "choice", &json!({ "things": things, "way": "both" }));
         }
-        assert!(two.0[1].changes <= 30, "{}", two.0[1].changes);
+        // Each time on and off.
+        assert!(two.0[1].changes <= 60, "{}", two.0[1].changes);
     }
 
     #[test]
-    fn what_is_taken_away_and_the_end_always_count() {
+    fn the_last_choice_counts_after_any_number_of_them() {
         let mut two = Two::new([QUIET; 2], [&[]; 2]);
         let mut things: [&[&str]; 2] = [&["control", "files"], &["control"]];
-        for _ in 0..20 {
+        for _ in 0..61 {
             two.choose(0, things[0], "both");
             things.reverse();
         }
-        assert_ne!(two.setup(0).chosen, two.setup(1).chosen, "too many");
-        // A page that comes now does not count, and more does not come on.
-        two.sends(0, "page", &json!({ "page": "go" }));
-        assert_eq!(two.setup(1).page, PAGES[0]);
-        two.choose(0, &["clipboard"], "both");
+        for i in [0, 1] {
+            assert_eq!(two.on(i), json!(["control"]), "no more goes on for now");
+            assert_eq!(two.json(i)["waits"], true);
+        }
+        let (id, side) = (IDS[0], &mut two.0[1]);
+        let looks = side.registry.setup_is(id, &QUIET).expect("open");
+        assert!(looks <= Instant::now() + LOOK);
+        // But it is taken away at once.
+        two.choose(0, &["files"], "both");
         assert!(two.rights(0).is_empty() && two.rights(1).is_empty());
-
-        two.0[0].registry.end_setup(IDS[1], DONE);
+        // The minute is over.
+        for i in [0, 1] {
+            let device = two.0[i].registry.devices.get_mut(IDS[1 - i]);
+            device.expect("listed").setups = None;
+        }
         two.run();
-        assert_eq!(two.json(1)["ended"], DONE);
-        assert!(two.rights(0).is_empty() && two.rights(1).is_empty());
+        for i in [0, 1] {
+            assert_eq!(two.on(i), json!(["files"]));
+            assert_eq!(two.json(i)["waits"], false);
+        }
     }
 
     #[cfg(all(feature = "icon", not(target_os = "macos")))]
@@ -1399,10 +1464,7 @@ mod tests {
         let mut two = Two::new([GNOME, QUIET], [&[]; 2]);
         two.choose(0, &["control", "clipboard", "files"], "both");
         assert!(two.has(1, KVM_SEND) && !two.has(0, KVM_RECEIVE));
-        let registry = &mut two.0[1].registry;
-        registry.changed_by_hand(&[IDS[0].to_owned()], &[FILES_SEND]);
-        let denied = registry.trust.set_allowed(IDS[0], &[FILES_SEND], false);
-        denied.expect("save");
+        two.by_hand(1, FILES_SEND, false);
         two.run();
         let copies = ["clipboard", CLIPBOARD_IMAGES];
         assert_eq!(two.rights(1), [&copies[..], &[FILES_RECEIVE]].concat());
@@ -1455,14 +1517,31 @@ mod tests {
     }
 
     #[test]
+    fn a_desktop_that_controls_is_let_in_before_it_asks() {
+        for way in ["both", "from"] {
+            let mut two = Two::new([QUIET, GNOME], [&[]; 2]);
+            two.choose(0, &["control"], way);
+            if way == "both" {
+                two.ask(1);
+                assert!(!two.has(0, KVM_RECEIVE), "not before its turn");
+                two.answers(1, [Answer::Open, Answer::Waits]);
+            }
+            assert_eq!(two.ask(1), [KVM_SEND]);
+            assert!(two.has(0, KVM_RECEIVE) && two.has(1, KVM_SEND), "{way}");
+            assert_eq!(two.on(0), json!(Vec::<&str>::new()));
+            two.answers(1, [Answer::Open, Answer::Refused]);
+            two.0[0].registry.end_setup(IDS[1], DONE);
+            two.run();
+            assert!(two.rights(0).is_empty() && two.rights(1).is_empty());
+        }
+    }
+
+    #[test]
     fn who_takes_it_chooses() {
         let mut two = Two::new([QUIET; 2], [&[]; 2]);
         let take = |two: &mut Two, i: usize| {
-            two.change(i, |setup| assert!(setup.take()));
-            let turn = two.setup(i).turn;
-            two.0[i]
-                .registry
-                .tell_setup(IDS[1 - i], "take", &json!({ "turn": turn }));
+            let taken = two.does(i, "take", json!({ "page": "" }));
+            assert_eq!(taken.ok(), Some(0));
         };
         for i in [1, 0, 1] {
             take(&mut two, i);
@@ -1500,7 +1579,9 @@ mod tests {
         );
         two.link();
         two.run();
-        // The answer is lost, too.
+        for i in [0, 1] {
+            assert_eq!(two.on(i), json!(ALL));
+        }
         two.choose(0, &["files"], "both");
         for i in [0, 1] {
             assert_eq!(two.on(i), json!(["files"]));
@@ -1558,6 +1639,24 @@ mod tests {
         two.answers(1, [Answer::Waits; 2]);
         assert_eq!(asks(&two, 1)[0], Value::Null);
         assert!(two.ask(1).is_empty());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "kvm-portal"))]
+    #[test]
+    fn a_no_of_the_desktop_is_a_no() {
+        for (why, answer) in [
+            ("portal_refused", Answer::Refused),
+            ("not_possible", Answer::Cannot),
+            ("portal_asks", Answer::Waits),
+            ("nobody_here", Answer::Waits),
+        ] {
+            let status = |open: [&str; 2]| json!({ "backend": open[0], "why": why, "capture": open[1], "captureWhy": why });
+            let nothing = [false; 2];
+            assert_eq!(answers(&status(["none"; 2]), nothing), [answer; 2]);
+            let one = [Answer::Open, answer];
+            assert_eq!(answers(&status(["libei", "none"]), nothing), one);
+            assert_eq!(answers(&status(["none"; 2]), [true, false]), one);
+        }
     }
 
     #[test]
@@ -1630,10 +1729,9 @@ mod tests {
         for i in [0, 1] {
             let mut two = Two::new([QUIET; 2], [&[]; 2]);
             two.choose(0, &["files"], "both");
-            two.0[i].registry.end_setup(IDS[1 - i], DONE);
-            two.change(i, |setup| setup.is_seen = true);
+            two.done(i);
             two.run();
-            assert!(two.0[i].registry.devices[IDS[1 - i]].setup.is_none());
+            assert_eq!(two.json(i), Value::Null);
             let json = two.json(1 - i);
             assert_eq!(
                 (&json["ended"], &json["on"]),
@@ -1649,6 +1747,9 @@ mod tests {
             for side in [0, 1] {
                 assert_eq!(two.rights(side), [FILES_RECEIVE, FILES_SEND]);
             }
+            two.is_since(i, KEPT);
+            two.run();
+            assert!(two.0[i].registry.devices[IDS[1 - i]].setup.is_none());
         }
     }
 
@@ -1657,14 +1758,16 @@ mod tests {
         let mut two = Two::new([QUIET; 2], [&[]; 2]);
         two.choose(0, &["files"], "both");
         two.cut();
-        two.0[1].registry.end_setup(IDS[0], DONE);
-        two.change(1, |setup| setup.is_seen = true);
+        two.done(1);
         two.run();
         assert!(two.setup(0).is_open());
+        // The next one breaks, too, before anything arrives.
+        two.link();
+        two.step(1);
+        two.cut();
         two.link();
         two.run();
         assert_eq!(two.json(0)["ended"], DONE);
-        assert!(two.0[1].registry.devices[IDS[0]].setup.is_none());
         assert_eq!(
             (two.rights(0), two.rights(1)),
             (two.rights(1), two.rights(0))
@@ -1676,15 +1779,11 @@ mod tests {
         for (i, on) in [(0, true), (0, false), (1, true), (1, false)] {
             let mut two = Two::new([QUIET, GNOME], [&[]; 2]);
             two.choose(0, &["control", "files"], "both");
-            // As `set_allowed` does it.
-            let registry = &mut two.0[i].registry;
             let right = if on { KVM_SEND } else { FILES_SEND };
+            let registry = &mut two.0[i].registry;
             registry.changed_by_hand(&[OTHER.to_owned()], &[right]);
-            registry.changed_by_hand(&[IDS[1 - i].to_owned()], &[right]);
-            registry
-                .trust
-                .set_allowed(IDS[1 - i], &[right], on)
-                .expect("save");
+            assert!(two.setup(i).is_open());
+            two.by_hand(i, right, on);
             two.run();
             assert_eq!(two.has(i, right), on, "{i} {on}");
             for side in [0, 1] {
@@ -1709,12 +1808,7 @@ mod tests {
             assert!(two.deliver(0), "the end comes");
         }
         // Before this side did anything about it.
-        let registry = &mut two.0[1].registry;
-        registry.changed_by_hand(&[IDS[0].to_owned()], &[KVM_SEND]);
-        registry
-            .trust
-            .set_allowed(IDS[0], &[KVM_SEND], true)
-            .expect("save");
+        two.by_hand(1, KVM_SEND, true);
         two.run();
         assert!(two.has(1, KVM_SEND) && two.has(1, FILES_SEND));
     }
@@ -1723,13 +1817,9 @@ mod tests {
     fn less_and_done_at_once_takes_it_away() {
         let mut two = Two::new([QUIET; 2], [&[]; 2]);
         two.choose(0, &["clipboard", "files"], "both");
-        let choice = (
-            read_things(Some(&json!(["clipboard"]))).expect("things"),
-            Way::Both,
-        );
-        two.change(0, |setup| setup.chosen = Some(choice));
-        two.0[0].registry.tell_choice(IDS[1], choice);
-        two.0[0].registry.end_setup(IDS[1], DONE);
+        let less = json!({ "things": ["clipboard"], "way": "both" });
+        assert!(two.does(0, "choose", less).is_ok());
+        two.done(0);
         two.run();
         for i in [0, 1] {
             assert_eq!(two.rights(i), ["clipboard", CLIPBOARD_IMAGES]);
@@ -1789,13 +1879,404 @@ mod tests {
         );
     }
 
+    #[test]
+    fn done_right_after_the_choice_waits_for_it() {
+        let mut two = Two::new([QUIET; 2], [&[]; 2]);
+        assert_eq!(two.json(0)["waits"], false, "nothing is chosen");
+        let files = json!({ "things": ["files"], "way": "both" });
+        assert!(two.does(0, "choose", files.clone()).is_ok());
+        assert_eq!(two.json(0)["waits"], true);
+        two.done(0);
+        assert!(two.setup(0).is_open());
+        let refused = two.does(0, "choose", files).map_err(|e| e.2);
+        assert_eq!(refused, Err(Some(OVER)), "for the person here it is over");
+        two.run();
+        assert_eq!(two.json(1)["ended"], DONE);
+        for i in [0, 1] {
+            assert_eq!(two.rights(i), [FILES_RECEIVE, FILES_SEND]);
+        }
+        // A question of the system is no reason to wait.
+        let mut two = Two::new([QUIET, GNOME], [&[]; 2]);
+        two.choose(0, &["control", "files"], "both");
+        assert_eq!(two.json(0)["waits"], false);
+    }
+
+    #[test]
+    fn who_loses_it_forgets_what_was_chosen_there() {
+        let mut two = Two::new([QUIET; 2], [&[]; 2]);
+        two.choose(0, &["files"], "both");
+        // Both at once.
+        let more = json!({ "things": ["control", "files"], "way": "both" });
+        assert!(two.does(0, "choose", more).is_ok());
+        assert!(two.does(1, "take", json!({ "page": "" })).is_ok());
+        assert!(two.deliver(1), "it is taken");
+        two.step(0);
+        assert_eq!(two.setup(0).chosen, None);
+        assert_eq!(two.rights(0), [FILES_RECEIVE, FILES_SEND], "as it was");
+        two.run();
+        for i in [0, 1] {
+            assert_eq!(two.on(i), json!(["files"]));
+            assert_eq!(two.rights(i), [FILES_RECEIVE, FILES_SEND]);
+        }
+    }
+
+    #[test]
+    fn who_takes_it_back_before_the_choice_came_begins_with_nothing() {
+        let mut two = Two::new([QUIET; 2], [&[]; 2]);
+        two.choose(0, &["files"], "both");
+        let take = || json!({ "page": "" });
+        assert!(two.does(1, "take", take()).is_ok());
+        assert!(two.deliver(1), "it is taken");
+        assert!(two.does(0, "take", take()).is_ok());
+        two.run();
+        for i in [0, 1] {
+            assert_eq!(two.json(i)["waits"], false);
+            assert!(two.rights(i).is_empty());
+        }
+    }
+
+    #[test]
+    fn news_that_were_lost_before_the_end_still_count() {
+        for time in [true, false] {
+            let mut two = Two::new([QUIET; 2], [&[]; 2]);
+            two.choose(0, &["control", "files"], "both");
+            two.cut();
+            let less = json!({ "things": ["files"], "way": "both" });
+            assert!(two.does(0, "choose", less).is_ok());
+            two.step(0);
+            for i in [0, 1] {
+                if time {
+                    two.is_over_for_time(i);
+                } else {
+                    two.0[i].registry.end_setup(IDS[1 - i], DONE);
+                }
+                two.step(i);
+            }
+            two.link();
+            two.run();
+            assert_eq!(two.rights(0), two.rights(1));
+            assert_eq!(two.on(0), two.on(1));
+            assert!(!two.has(1, KVM_SEND) && !two.has(1, KVM_RECEIVE));
+        }
+    }
+
+    #[test]
+    fn what_a_hand_turns_on_after_the_end_is_no_news() {
+        let mut two = Two::new([QUIET, GNOME], [&[]; 2]);
+        two.choose(0, &["control"], "from");
+        two.cut();
+        // Both believe that they choose, and each would wait for the other one.
+        assert!(two.does(1, "take", json!({ "page": "" })).is_ok());
+        two.by_hand(0, KVM_RECEIVE, true);
+        two.link();
+        two.run();
+        assert_eq!(two.on(1), json!(Vec::<&str>::new()));
+        assert!(two.has(0, KVM_RECEIVE) && two.rights(1).is_empty());
+    }
+
+    #[test]
+    fn a_choice_alone_never_lets_the_desktop_ask_again() {
+        for between in [(&["files"][..], "to"), (&["control"], "from")] {
+            let mut two = Two::new([QUIET, GNOME], [&[]; 2]);
+            two.choose(0, &["control"], "to");
+            assert_eq!(two.ask(1), [KVM_RECEIVE]);
+            two.answers(1, [Answer::Refused, Answer::Waits]);
+            two.choose(0, between.0, between.1);
+            two.choose(0, &["control"], "to");
+            assert_eq!(asks(&two, 1)[0], json!(CONTROLLED));
+            assert!(!two.has(1, KVM_RECEIVE), "its page comes first");
+            assert_eq!(two.ask(1), [KVM_RECEIVE]);
+            assert!(two.has(1, KVM_RECEIVE));
+        }
+    }
+
+    #[test]
+    fn a_desktop_that_has_nothing_to_ask_with_cannot() {
+        let mut two = Two::new([QUIET, GNOME], [&[]; 2]);
+        two.choose(0, &["control", "files"], "to");
+        two.ask(1);
+        two.answers(1, [Answer::Cannot, Answer::Waits]);
+        // Off again, it only knows that nobody has tried.
+        two.answers(1, [Answer::Waits; 2]);
+        for i in [0, 1] {
+            let json = two.json(i);
+            assert_eq!(
+                (&json["on"], &json["waits"]),
+                (&json!(["files"]), &json!(false))
+            );
+            assert!(
+                json["cannot"]
+                    .as_array()
+                    .expect("a list")
+                    .contains(&json!("control"))
+            );
+            assert_eq!(asks(&two, i), [Value::Null, Value::Null]);
+        }
+        assert_eq!(two.rights(1), [FILES_RECEIVE]);
+        // The other way does not need that.
+        two.choose(0, &["control"], "from");
+        assert_eq!(asks(&two, 1)[0], json!(CONTROLS));
+    }
+
+    #[test]
+    fn who_knows_nothing_of_it_says_that_it_is_over() {
+        let mut two = Two::new([QUIET; 2], [&[]; 2]);
+        two.choose(0, &["files"], "both");
+        // Started again.
+        two.cut();
+        let device = two.0[0].registry.devices.get_mut(IDS[1]);
+        device.expect("listed").setup = None;
+        two.link();
+        // But while the pairing is still being saved it is only early.
+        let registry = &mut two.0[0].registry;
+        registry.new_pairings.insert(IDS[1].to_owned(), 1);
+        while two.deliver(1) {}
+        two.run();
+        assert!(two.setup(1).is_open());
+        two.cut();
+        two.0[0].registry.new_pairings.remove(IDS[1]);
+        two.link();
+        two.run();
+        assert_eq!(two.json(1)["ended"], OVER);
+        assert_eq!(two.rights(1), [FILES_RECEIVE, FILES_SEND]);
+    }
+
+    #[test]
+    fn what_was_said_about_another_way_does_not_count() {
+        let mut two = Two::new([QUIET; 2], [&[]; 2]);
+        two.choose(0, &["files"], "both");
+        let from = json!({ "things": ["files"], "way": "from" });
+        assert!(two.does(0, "choose", from).is_ok());
+        assert_eq!(two.on(0), json!(Vec::<&str>::new()), "nobody has answered");
+        // This side is first, and the other one has not heard of it.
+        two.step(0);
+        assert_eq!(two.on(0), json!(Vec::<&str>::new()));
+        assert_eq!(two.setup(0).there(), None);
+        // The other one has heard of it, and has not done it yet.
+        while two.deliver(0) {}
+        assert_eq!(two.on(1), json!(Vec::<&str>::new()));
+        two.run();
+        assert_eq!(two.on(0), json!(["files"]));
+    }
+
+    #[test]
+    fn a_new_link_tells_all_of_it_again() {
+        let mut two = Two::new([QUIET; 2], [&[]; 2]);
+        two.choose(0, &["files"], "both");
+        two.cut();
+        assert!(two.does(0, "page", json!({ "page": "go" })).is_ok());
+        two.link();
+        two.run();
+        assert_eq!(two.setup(1).page, "go");
+        // The first answer came before the other one had saved the pairing.
+        two.change(1, |setup| setup.there = None);
+        two.change(0, |setup| setup.there = None);
+        let here = two.setup(0).here.expect("told").json();
+        two.sends(0, "is", &here);
+        assert!(two.setup(0).there.is_some(), "it is said once more");
+    }
+
+    impl Two {
+        /// As in life: a right that changes ends the link, and what is on its way is lost.
+        fn walks(&mut self, i: usize) {
+            let before = self.0[i].changes;
+            self.step(i);
+            if self.0[i].changes != before {
+                self.cut();
+            }
+        }
+
+        fn settles(&mut self) -> bool {
+            for _ in 0..200 {
+                if self.0[0].link.is_none() {
+                    self.link();
+                }
+                let is_busy = [0, 1].into_iter().fold(false, |busy, i| {
+                    self.walks(i);
+                    self.0[0].link.is_none() || self.deliver(i) || busy
+                });
+                if !is_busy {
+                    return true;
+                }
+            }
+            false
+        }
+
+        /// What is wrong now that both are quiet.
+        fn wrong(&self) -> Option<&'static str> {
+            let [a, b] = [self.setup(0), self.setup(1)];
+            if a.is_open() != b.is_open() {
+                return Some("only one has ended");
+            }
+            let is_asking = [a, b]
+                .into_iter()
+                .any(|s| s.here.is_some_and(|is| !is.asks.is_empty()));
+            if a.is_open() {
+                if a.asks_here == b.asks_here {
+                    return Some("both choose, or none");
+                }
+                if a.chosen != b.chosen.map(|(set, way)| (set, way.turned())) {
+                    return Some("each has another choice");
+                }
+                if a.waits() || b.waits() {
+                    return Some("one still waits");
+                }
+            }
+            let hand = things_of(a.hand | b.hand);
+            let has = [0, 1].map(|i| those(|right| self.has(i, right)));
+            // The right of the other one that belongs to it.
+            let other = |i: usize| {
+                those(|right| {
+                    let at = RIGHTS
+                        .iter()
+                        .position(|r| *r == right)
+                        .expect("one of them");
+                    // The clipboard is the same at both.
+                    let at = if at / 2 == 2 { at } else { at ^ 1 };
+                    has[1 - i] >> at & 1 != 0
+                })
+            };
+            for (i, setup) in [(0, a), (1, b)] {
+                let (set, way) = setup.chosen.unwrap_or((0, Way::Both));
+                if has[i] & !(rights_for(set) & way.rights() | setup.hand) != 0 {
+                    return Some("something is on that nobody chose");
+                }
+                let is_real = has[i] & other(i) & way.rights();
+                let real = !things_of(!is_real & way.rights());
+                let real = real
+                    & set
+                    & if is_asking && setup.is_open() {
+                        !CONTROL
+                    } else {
+                        Set::MAX
+                    };
+                if (setup.shared() ^ real) & !hand != 0 {
+                    return Some("the app tells what is not so");
+                }
+                let asks = if is_asking && setup.is_open() { 3 } else { 0 };
+                if has[i] & !other(i) & !asks & !rights_for(hand) != 0 {
+                    return Some("only one shares it");
+                }
+            }
+            None
+        }
+    }
+
+    /// Both persons do anything at any time, and links break. Returns what they did, if it ends badly.
+    fn random_walk(seed: u64, systems: [System; 2]) -> Option<String> {
+        let mut random = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut any = move |n: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random >> 11) as usize % n
+        };
+        let mut two = Two::new(systems, [&[]; 2]);
+        let mut said = Vec::new();
+        for _ in 0..4 + any(40) {
+            let i = any(2);
+            // Who does not choose, or has ended it, is refused.
+            let what = match any(26) {
+                0..5 => {
+                    let i = usize::from(!two.setup(0).asks_here);
+                    let things: &[&str] = [&[][..], &["files"], &["control"], &ALL][any(4)];
+                    let way = ["both", "to", "from"][any(3)];
+                    let choice = json!({ "things": things, "way": way });
+                    let done = two.does(i, "choose", choice).is_ok();
+                    format!("{i} chooses {things:?} {way}: {done}")
+                }
+                5 | 6 => {
+                    let done = two.does(i, "take", json!({ "page": "" })).is_ok();
+                    format!("{i} takes: {done}")
+                }
+                7 | 8 => {
+                    two.cut();
+                    "cut".to_owned()
+                }
+                9..12 => {
+                    let about = two.does(i, "ask", json!({ "page": "" })).unwrap_or(0);
+                    let answer =
+                        [Answer::Open, Answer::Refused, Answer::Cannot][any(8).saturating_sub(5)];
+                    for at in [0, 1] {
+                        if about >> at & 1 != 0 {
+                            two.0[i].system.answers[at] = answer;
+                        }
+                    }
+                    format!("{i} asks about {about}: {answer:?}")
+                }
+                12 if any(3) == 0 => {
+                    let done = two.does(i, DONE, json!({ "page": "" })).is_ok();
+                    format!("{i} done: {done}")
+                }
+                13 if any(4) == 0 => {
+                    let (right, on) = (RIGHTS[any(8)], any(2) == 0);
+                    two.by_hand(i, right, on);
+                    two.cut();
+                    format!("{i} by hand {right} {on}")
+                }
+                14 if any(4) == 0 => {
+                    two.is_over_for_time(i);
+                    if any(2) == 0 {
+                        two.is_over_for_time(1 - i);
+                    }
+                    format!("time is over for {i}")
+                }
+                15..20 => {
+                    two.walks(i);
+                    format!("step {i}")
+                }
+                _ if two.0[0].link.is_none() => {
+                    two.link();
+                    "link".to_owned()
+                }
+                _ => format!("from {i}: {}", two.deliver(i)),
+            };
+            said.push(what);
+        }
+        let is_quiet = two.settles();
+        let wrong = if is_quiet {
+            two.wrong()?
+        } else {
+            "they never become quiet"
+        };
+        let rights = [two.rights(0), two.rights(1)];
+        Some(format!(
+            "{wrong}: {rights:?}, seed {seed}\n{}\n{:#?}\n{:#?}",
+            said.join("\n"),
+            two.setup(0),
+            two.setup(1)
+        ))
+    }
+
+    /// Longer: `DESKWEAVE_TEST_WALKS=5000`.
+    #[test]
+    fn whatever_two_persons_do_both_share_the_same() {
+        let walks = std::env::var("DESKWEAVE_TEST_WALKS").ok();
+        let walks = walks.map_or(100, |walks| walks.parse().expect("a number"));
+        for systems in [
+            [QUIET; 2],
+            [QUIET, GNOME],
+            [GNOME; 2],
+            [MAC, QUIET],
+            [GNOME, MAC],
+        ] {
+            let bad: Vec<String> = (1..=walks)
+                .filter_map(|seed| random_walk(seed, systems))
+                .collect();
+            let shortest = bad.iter().min_by_key(|said| said.lines().count());
+            if let Some(shortest) = shortest {
+                panic!("{} of {walks}, the shortest: {shortest}", bad.len());
+            }
+        }
+    }
+
     #[cfg(all(feature = "icon", not(target_os = "macos")))]
     #[test]
     fn what_is_added_is_told_once_each_time() {
         let mut two = Two::new([QUIET; 2], [&[]; 2]);
         let told = |two: &mut Two, i: usize| {
-            let added = two.0[i].registry.setup_added(false);
-            assert!(two.0[i].registry.setup_added(false).is_none(), "once");
+            let added = two.0[i].registry.setup_added();
+            assert!(two.0[i].registry.setup_added().is_none(), "once");
             added.map(|(_, words)| words)
         };
         assert_eq!(told(&mut two, 1), None);
@@ -1808,7 +2289,7 @@ mod tests {
         assert_eq!(told(&mut two, 1), None, "less is no news");
         two.choose(0, &["clipboard", "files"], "both");
         // The app is in front and shows it.
-        assert!(two.0[1].registry.setup_added(true).is_none());
+        while two.0[1].registry.setup_added().is_some() {}
         assert_eq!(told(&mut two, 1), None);
         // Done over there, and once more what is so now.
         two.0[0].registry.end_setup(IDS[1], DONE);

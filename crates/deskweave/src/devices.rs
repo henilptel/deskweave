@@ -352,7 +352,7 @@ pub struct Registry {
     /// New pairings on their way to the disk, for [`end_pairings`].
     paired_tx: Option<UnboundedSender<NewPairing>>,
     /// The number of each of them that still counts: a device can be unpaired and paired again meanwhile.
-    new_pairings: FewMap<String, u64>,
+    pub(crate) new_pairings: FewMap<String, u64>,
     /// Gets each pairing by the number once it is saved.
     /// Gets each paired device that has ended its link, and where it was.
     ended_tx: Option<UnboundedSender<(String, SocketAddr, bool)>>,

@@ -106,7 +106,7 @@ After the number both know that a person sits at both. For the next **10 minutes
 
 The setup packets are in no list: `deskweave.number` is the sign that a computer knows them. They are taken only from a paired computer.
 
-**Control socket:** `setup` with `do`: `take`, `choose` (`things`, `way`), `page`, `ask`, `done`, and always `id`. Each device in `devices` gets `setup`: `null`, or `{ "asks_here": bool, "page", "on", "way", "locked", "cannot", "here", "there", "seconds": left }`, all seen from the computer that reads it. `here` and `there` are `{ "asks", "desktop": "gnome", "kde" or "other", "refused": bool }`.
+**Control socket:** `setup` with `do`: `take`, `choose` (`things`, `way`), `page`, `ask`, `done`, and always `id`. Each device in `devices` gets `setup`: `null`, or `{ "asks_here": bool, "page", "on", "way", "locked", "cannot", "here", "there", "seconds": left, "waits": bool, "ended" }`, all seen from the computer that reads it. `here` and `there` are `{ "asks", "desktop": "gnome", "kde" or "other", "refused": bool }`.
 
 **Also:** one saved yes or no, whether the start at login was asked or switched before (`settings`). And one pop-up when the other computer pressed "Done" while the app is not in front here.
 

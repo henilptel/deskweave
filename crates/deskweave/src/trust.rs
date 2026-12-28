@@ -697,7 +697,9 @@ pub(crate) mod tests {
         // Two ask for the same at once, and only one of them may.
         for first in [true, false] {
             let asked = [(); 2].map(|()| store.ask(&id, &["b", "c"]).expect("paired"));
-            asked.map(|asked| asked.wait().expect("saved"));
+            for asked in asked {
+                asked.wait().expect("saved");
+            }
             store.answer(&id, &["b", "c"], first);
             store.answer(&id, &["b", "c"], !first);
             saving::all_until(Turn::Later).wait().expect("all");

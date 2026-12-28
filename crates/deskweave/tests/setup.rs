@@ -269,21 +269,22 @@ fn what_is_still_being_saved_at_the_end_does_not_come_on() {
         gate.wait();
         let id = &two.0.device_id;
         std::thread::scope(|scope| {
-            let hand = scope.spawn(|| match by_hand {
+            scope.spawn(|| match by_hand {
                 true => two.1.choose("allow", id, &["files-receive"]),
-                false => drop(does(&two.1, id, "done", json!({})).expect("done")),
+                false => assert!(two.1.run_cli(&["pause", "on"]).status.success()),
             });
             // It is over before the disk goes on.
-            wait_until("the end", || {
-                !setup(&two.1, id)["ended"].is_null() || !by_hand && hand.is_finished()
-            });
+            wait_until("the end", || setup(&two.1, id)["ended"] == "changed");
             gate.open();
         });
-        let left: &[&str] = if by_hand { &["files-receive"] } else { &[] };
+        // Whatever waited for the disk was there before this one.
+        two.1.choose("allow", id, &["notifications-receive"]);
+        let left: &[&str] = match by_hand {
+            true => &["files-receive", "notifications-receive"],
+            false => &["notifications-receive"],
+        };
         two.until("it is saved so", || two.rights()[1] == left);
-        let features = two.1.find_device(id).expect("paired")["features"].clone();
-        assert_ne!(features["kvm-receive"], "on", "{features}");
-        assert_ne!(features["kvm-send"], "on", "{features}");
+        assert!(two.rights()[0].is_empty());
     }
 }
 
@@ -318,10 +319,60 @@ fn a_lock_on_either_side_wins() {
     }
 }
 
+#[test]
+fn the_place_is_chosen_before_the_mouse_may_go_there() {
+    let two = Two::new(DaemonOptions::default(), DaemonOptions::default());
+    let (typed, shown) = (&two.0.device_id, &two.1.device_id);
+    let place = json!({ "place": { "device": shown, "edge": "right" } });
+    assert!(two.0.ipc_call("kvm", place).ok);
+    two.choose(&["control"], "to");
+    two.until_on(&["control"]);
+    two.until("the opposite place", || {
+        let kvm = two.1.ipc_call("kvm", json!({})).result.expect("kvm");
+        kvm["neighbours"] == json!({ "left": typed })
+    });
+}
+
+/// Both do it in the same moment.
+#[test]
+fn who_takes_it_while_the_other_one_chooses_counts() {
+    let two = Two::new(DaemonOptions::default(), DaemonOptions::default());
+    std::thread::scope(|scope| {
+        scope.spawn(|| two.choose(&["control", "files"], "both"));
+        scope.spawn(|| does(&two.1, &two.0.device_id, "take", json!({})).expect("taken"));
+    });
+    // Whichever came first, both have the same.
+    two.until("both are quiet", || {
+        let setups = two.setups();
+        setups[0]["asks_here"] == false
+            && setups[1]["asks_here"] == true
+            && setups.iter().all(|setup| setup["waits"] == false)
+    });
+    let setups = two.setups();
+    assert_eq!(setups[0]["on"], setups[1]["on"]);
+    let rights = two.rights();
+    assert_eq!(rights[0], rights[1]);
+    let is_on = setups[0]["on"] == json!(["control", "files"]);
+    assert_eq!(rights[0].is_empty(), !is_on, "{setups:?}");
+}
+
+#[test]
+fn done_right_after_the_choice_is_no_loss() {
+    let two = Two::new(DaemonOptions::default(), DaemonOptions::default());
+    two.choose(&["files"], "both");
+    let done = does(&two.0, &two.1.device_id, "done", json!({}));
+    assert_eq!(done.expect("done")["setup"], Value::Null);
+    two.until("the end", || two.setups()[1]["ended"] == "done");
+    let is = ["files-receive".to_owned(), "files-send".to_owned()];
+    two.until("the files at both", || {
+        two.rights() == [is.clone(), is.clone()]
+    });
+}
+
 /// A Mac is not tried here: the one that runs the tests has given the permission already.
 #[cfg(all(target_os = "linux", feature = "kvm-portal"))]
 #[test]
-fn a_desktop_that_asks_waits_for_its_page_and_the_place_is_not_lost() {
+fn a_desktop_that_asks_waits_for_its_page_and_may_be_unable_to() {
     // No such desktop is there, but the service believes that it would ask.
     let asks = DaemonOptions {
         env: vec![
@@ -331,7 +382,6 @@ fn a_desktop_that_asks_waits_for_its_page_and_the_place_is_not_lost() {
         ..DaemonOptions::default()
     };
     let two = Two::new(DaemonOptions::default(), asks);
-    let (typed, shown) = (&two.0.device_id, &two.1.device_id);
     two.choose(&["control", "files"], "to");
     two.until_on(&["files"]);
     two.until("the question", || {
@@ -342,13 +392,18 @@ fn a_desktop_that_asks_waits_for_its_page_and_the_place_is_not_lost() {
         json!({ "asks": "controlled", "desktop": "gnome", "refused": false })
     );
     assert_eq!(two.rights(), [["files-send"], ["files-receive"]]);
-    // The side is chosen first.
-    let place = json!({ "place": { "device": shown, "edge": "right" } });
-    assert!(two.0.ipc_call("kvm", place).ok);
-    does(&two.1, typed, "ask", json!({})).expect("asked");
-    two.until_on(&["control", "files"]);
-    two.until("the opposite place", || {
-        let kvm = two.1.ipc_call("kvm", json!({})).result.expect("kvm");
-        kvm["neighbours"] == json!({ "left": typed })
+    does(&two.1, &two.0.device_id, "ask", json!({})).expect("asked");
+    // There is nothing that could ask, and that is no question for ever.
+    two.until("it cannot", || {
+        two.setups().iter().all(|setup| {
+            let cannot = setup["cannot"].as_array().expect("a list");
+            cannot.contains(&json!("control")) && setup["waits"] == false
+        })
+    });
+    let setups = two.setups();
+    assert_eq!(setups[0]["there"]["asks"], Value::Null);
+    assert_eq!(setups[0]["on"], json!(["files"]));
+    two.until("the right is off again", || {
+        two.rights() == [["files-send"], ["files-receive"]]
     });
 }

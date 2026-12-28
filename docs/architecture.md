@@ -376,6 +376,7 @@ in says so. Where something is changed but could not be saved, the answer has a 
 | `locked`, `cannot` | what one of the two may not, or is not able to do. `place` in `locked`: where the other one stands cannot be chosen here |
 | `here`, `there` | `asks`: null, or the question of the system that is next; `desktop`; `refused` |
 | `seconds` | what is left of the 10 minutes |
+| `waits` | the last choice is not done at both yet. A question of the system is no reason for that. Offer "Done" only when it is false; `setup` with `done` before that ends it as soon as the choice is done |
 | `ended` | null, `done`, `over` or `changed`. It stays until `setup` with `done` here, so that the app can show it also later |
 
 ## 7. Files and folders
