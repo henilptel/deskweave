@@ -1,0 +1,31 @@
+name: try
+on: { push: { branches: ['try/**'] } }
+permissions: { contents: read }
+jobs:
+  loop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain || rustup show active-toolchain || rustup show active-toolchain
+      - run: sudo apt-get update -q && sudo apt-get install -yq xvfb dbus-daemon libxkbcommon0 xkb-data x11-xkb-utils
+      - run: |
+          T=a_display_that_stands_still_does_not_hold_up_the_rest F=crates/deskweave/tests/kvm_capture.rs
+          export DESKWEAVE_TEST_KVM=x11
+          build() { cargo test -p deskweave --test kvm_capture --locked --no-run 2>&1 | sed -n 's|.*Executable tests/kvm_capture.rs (\(.*\))|\1|p'; }
+          cp "$(build)" /tmp/with
+          python3 - <<'P'
+          p='crates/deskweave/tests/kvm_capture.rs'; s=open(p).read()
+          a='    has_asked_for_the_device(driven);\n    desk.b.signal("-STOP");\n    // The display gets this one only'
+          assert s.count(a)==1; open(p,'w').write(s.replace(a, a.split('\n',1)[1]))
+          P
+          cp "$(build)" /tmp/without
+          cd crates/deskweave; set +e
+          for i in $(seq 16); do (while :; do :; done) & busy+=($!); done
+          for i in $(seq 10); do for b in without with; do
+            for n in $(seq 8); do ( /tmp/$b $T --exact > /tmp/$b.$i.$n 2>&1; echo "$b $?" >> /tmp/result ) & p+=($!); done; wait "${p[@]}"; p=()
+          done; done
+          kill "${busy[@]}"
+          sort /tmp/result | uniq -c
+          grep -ah "panicked" -A1 /tmp/with.* /tmp/without.* | grep -v "^--" | sort | uniq -c | sort -rn | head -20
+          echo; grep -c . /tmp/result; [ "$(grep -c "with 0" /tmp/result)" = 80 ]
