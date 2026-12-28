@@ -54,6 +54,11 @@ const WRITE_WAIT: Duration = Duration::from_mins(1);
 /// So much may wait for one device, in bytes: four of the largest packets, or 16 of the longest texts that are copied.
 /// What a device misses by this, it gets with its next link, as after every lost one.
 const MAX_WAITING: usize = 4 * packet::MAX_PACKET_LEN;
+/// So much may wait for a device that is not paired: only short answers go there. A device that is not paired and does not
+/// read its answers is disconnected.
+const MAX_WAITING_UNPAIRED: usize = 16 * 1024;
+/// And so many of them may still lie in the channel while it sends: there they are not counted in bytes.
+const MAX_QUEUED_UNPAIRED: usize = 256;
 /// So much of what one device sends for the mouse and the keyboard may wait here until it is done, in bytes as they came.
 /// In memory it is up to 100 times as much: numbers and names take far more room there than as text. Then this link is
 /// not read, and TCP lets the other side wait, so nothing gets lost. The fastest mouse sends so much in 60 ms.
@@ -969,6 +974,19 @@ async fn next_line(
     }
 }
 
+/// Whether more waits for this device than it may have: `bytes` to be written, and `queued` in the channel before that.
+fn too_much(ctx: &LinkContext, device_id: &str, bytes: usize, queued: usize) -> bool {
+    let is_paired = (ctx.registry.borrow().devices.get(device_id)).is_some_and(|d| d.paired);
+    let too_much = match is_paired {
+        true => bytes > MAX_WAITING,
+        false => bytes > MAX_WAITING_UNPAIRED || queued > MAX_QUEUED_UNPAIRED,
+    };
+    if too_much && !is_paired {
+        debug!("{device_id} is not paired and does not read its answers");
+    }
+    too_much
+}
+
 /// How a link ended.
 #[derive(Debug, PartialEq, Eq)]
 enum End {
@@ -1016,7 +1034,11 @@ async fn carry(
             } => {
                 match res {
                     Ok(ReadLine::Line(line)) => {
-                        if !take(ctx, (device_id, link_id), &line, &undone) {
+                        let held = take(ctx, (device_id, link_id), &line, &undone);
+                        if too_much(ctx, device_id, 0, rx.len()) {
+                            return End::Ours;
+                        }
+                        if !held {
                             brought += line.len().max(LEAST);
                             if brought >= AT_ONCE {
                                 brought = 0;
@@ -1043,7 +1065,7 @@ async fn carry(
             msg = rx.recv() => match msg {
                 Some(LinkMsg::Send(pkt)) => {
                     waiting.push(pkt);
-                    if waiting.bytes > MAX_WAITING {
+                    if too_much(ctx, device_id, waiting.bytes, 0) {
                         debug!("too much waits for {device_id}, it takes nothing");
                         return End::Broken;
                     }

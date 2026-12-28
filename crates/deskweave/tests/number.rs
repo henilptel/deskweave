@@ -513,3 +513,32 @@ fn a_second_type_hears_busy_and_the_first_one_still_gets_its_answer() {
     assert!(first.ok, "{first:?}");
     assert!(is_paired(&daemon, &peer.peer.id));
 }
+
+/// A device that is not paired and does not read its answers is disconnected: what waits for it takes no room.
+#[cfg(target_os = "linux")]
+#[test]
+fn one_that_does_not_read_its_answers_is_disconnected() {
+    let daemon = start("Alpha");
+    let memory = |name| {
+        let status =
+            std::fs::read_to_string(format!("/proc/{}/status", daemon.pid().expect("pid")));
+        let status = status.expect("status");
+        let line = status.lines().find_map(|l| l.strip_prefix(name));
+        let number = line.and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok());
+        number.expect("a number")
+    };
+    let peer = knowing(&daemon, "c");
+    let before = memory("VmRSS:");
+    let asks = [
+        packet(number::TRY, json!({ "random": "1".repeat(64) })),
+        Packet::pair_request(packet::now_secs()),
+    ];
+    // While it writes them, it reads nothing. Each one gets an answer.
+    let many: Vec<Packet> = asks.iter().cycle().take(100_000).cloned().collect();
+    peer.peer.send_together(&many);
+    wait_until("its link ends", || {
+        daemon.find_device(&peer.peer.id).is_none()
+    });
+    let more = memory("VmHWM:").saturating_sub(before);
+    assert!(more < 8_000, "{more} KB more");
+}
