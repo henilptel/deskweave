@@ -193,6 +193,11 @@ fn three_wrong_ones_stop_it_and_then_each_press_is_good_for_one() {
         net.types((number + 1) % 10_000).expect("a try");
     }
     assert_eq!(net.a.told, State::Stopped);
+    assert_eq!(
+        net.b.told,
+        State::Types,
+        "a stopped one counts as the one that shows"
+    );
     assert_eq!(net.a.view()["stopped"], "here");
     assert_eq!(net.a.view()["shows"], Value::Null);
     // The one that typed stops, too, and names the other one.
@@ -876,4 +881,25 @@ fn a_crossing_try_after_go_or_a_proof_counts() {
     net.by_b(fx);
     assert_eq!(net.heard_b.answers, [Err("wrong")]);
     assert_eq!(net.b.peers[0].typed_wrong, 1, "it counts here, too");
+}
+
+/// Both pages close while the two are paired, and the pairing ends after that: each knows that the other's page is closed. What
+/// a paired device tells is kept for that.
+#[test]
+fn pages_closed_while_paired_are_known_when_the_pairing_ends() {
+    let mut net = Net::new();
+    let number = net.shown();
+    net.types(number).expect("a try");
+    assert_eq!(net.is_paired(), (true, true));
+    let fx = net.a.close(net.now);
+    net.by_a(fx);
+    let fx = net.b.close(net.now);
+    net.by_b(fx);
+    // B's pairing ends first: A, still paired, hears it and keeps it.
+    let fx = net.b.linked(A, false);
+    net.by_b(fx);
+    let fx = net.a.linked(B, false);
+    net.by_a(fx);
+    assert_eq!(net.a.is_ready(B), Some(false));
+    assert_eq!(net.b.is_ready(A), Some(false));
 }

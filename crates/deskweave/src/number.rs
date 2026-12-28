@@ -446,6 +446,8 @@ impl Number {
     /// A device that names the number links, or its pairing ends while it is linked.
     pub fn linked(&mut self, id: &str, paired: bool) -> Vec<Do> {
         let mut out = Vec::new();
+        // While paired it heard nothing, so it can believe an old state: it hears `away`, too.
+        let is_known = self.peers.iter().any(|p| p.id == id);
         match self.peers.iter_mut().find(|p| p.id == id) {
             Some(peer) => peer.paired = paired,
             None => self.peers.push(Peer {
@@ -457,7 +459,7 @@ impl Number {
             }),
         }
         let is_aside = self.aside.iter().any(|aside| aside == id);
-        if self.told != State::Away && !is_aside && !paired {
+        if (is_known || self.told != State::Away) && !is_aside && !paired {
             out.push(Do::Send(id.to_owned(), ready(self.told)));
         }
         self.settle(&mut out);

@@ -145,7 +145,8 @@ its body is never read. All values are exactly 64 small hex characters.
 
 **Who takes part.** Only while the app has the page open (`number` with `do: open` on the control socket, for as long as
 that connection lives). A computer tells each device that it is linked with, is not paired with, and that names the number,
-its `state` when the link starts and whenever it changes. All but `away` count as ready. A device that is ready is shown as
+its `state` when the link starts, whenever it changes, and when a pairing with it ends while the link lives: so it
+also hears `away` then, as nothing was told to it while it was paired. All but `away` count as ready. A device that is ready is shown as
 such in `devices` also while the page here is closed. After "Not this one" it hears `away`, counts as not there until the
 page here closes, and is not offered again until it said `away` itself or its link ended.
 
