@@ -246,16 +246,8 @@ impl Sync {
         }
     }
 
-    pub fn sync_enabled(&self) -> bool {
-        self.sync
-    }
-
     pub fn send_concealed(&self) -> bool {
         self.send_concealed
-    }
-
-    pub fn images_enabled(&self) -> bool {
-        self.images
     }
 
     pub fn max_image_bytes(&self) -> usize {

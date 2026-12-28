@@ -409,7 +409,9 @@ async fn change_rights(
             let lost = before.into_iter().filter(|id| !after.contains(id));
             let lost: Vec<_> = lost.collect();
             #[cfg(feature = "clipboard")]
-            (lost_images |= lost.contains(&features::CLIPBOARD_IMAGES));
+            (lost_images |= [features::IMAGES_RECEIVE, features::IMAGES_SEND]
+                .iter()
+                .any(|id| lost.contains(id)));
             reg.take_away(device, &lost);
             // Before anything waits: until its link ends, a mouse on the lane still works.
             let address = reg.close_outdated_link(device);

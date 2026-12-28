@@ -74,7 +74,7 @@ fn each_device_sees_only_what_it_may_use() {
     one.pair(&d);
     assert!(!one.is_closed(), "pairing changes nothing");
     assert_eq!(
-        d.find_device(ID).expect("it")["features"]["clipboard"],
+        d.find_device(ID).expect("it")["features"]["clipboard-send"],
         "off"
     );
     let mut other = RawLinkPeer::connect_and_pair(&d, OTHER, "Other");
@@ -96,7 +96,7 @@ fn each_device_sees_only_what_it_may_use() {
     assert_eq!(
         (
             &entry["features"]["files-send"],
-            &entry["features"]["clipboard"]
+            &entry["features"]["clipboard-send"]
         ),
         (&json!("on"), &json!("off"))
     );
@@ -128,7 +128,7 @@ fn each_device_sees_only_what_it_may_use() {
     one.connect_again(&d);
     assert_eq!(lists(&one.listed), NOTHING);
     assert!(!other.is_closed());
-    assert_eq!(state(&d, "clipboard"), "off");
+    assert_eq!(state(&d, "clipboard-send"), "off");
     assert_eq!(state(&d, "files-receive"), "on", "for the other device");
 }
 
@@ -842,7 +842,13 @@ fn what_worked_before_the_choice_still_works() {
     old.device(&unknown, "desktop", Some(odd));
     let mut d = old.start(None);
 
-    let common = ["clipboard", "clipboard-images", "files-receive"];
+    let common = [
+        "clipboard-receive",
+        "clipboard-send",
+        "clipboard-images-receive",
+        "clipboard-images-send",
+        "files-receive",
+    ];
     let computer = [
         &common[..],
         &["kvm-receive", "kvm-send", "notifications-receive"],
@@ -892,7 +898,7 @@ fn what_worked_before_the_choice_still_works() {
     choose(&d, "deny", &phone, &phone_words);
     assert_eq!(d.saved_choice(ID), json!([]));
     for id in [
-        "clipboard",
+        "clipboard-send",
         "kvm-receive",
         "kvm-send",
         "notifications-receive",

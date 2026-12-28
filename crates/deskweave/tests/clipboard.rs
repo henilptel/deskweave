@@ -641,6 +641,52 @@ fn a_shared_text_needs_the_right_to_the_clipboard() {
     d.stop();
 }
 
+/// Each way has its own right, for the texts and for the pictures.
+#[test]
+fn a_clipboard_that_goes_one_way_never_goes_the_other() {
+    let Some((mode, _guard)) = alone("a_clipboard_that_goes_one_way") else {
+        return;
+    };
+    let mut d = DaemonGuard::start(DaemonOptions {
+        allow: &["clipboard-images-send"],
+        ..Default::default()
+    });
+    let mut peer = paired(&d, &"3c".repeat(16), "OneWay");
+    let texts = |peer: &RawLinkPeer, wait| peer.recv_type(wait, packet::TYPE_CLIPBOARD);
+    let (soon, quiet) = (Duration::from_secs(2), Duration::from_millis(500));
+
+    // From here to there. It sends all the same, and nothing of that arrives.
+    write_system_clipboard(&mode, "mine");
+    assert!(texts(&peer, soon).is_some());
+    peer.send(&Packet::clipboard("theirs"));
+    peer.send(&Packet::clipboard_connect("theirs", i64::MAX));
+    peer.send(&Packet::clipboard_file("1.png"));
+    thread::sleep(quiet);
+    assert_eq!(read_system_clipboard(&mode), "mine");
+
+    // From there to here.
+    d.choose("deny", &peer.id, &["clipboard"]);
+    peer.choose(&d, "allow", &["clipboard-images-receive"]);
+    write_system_clipboard(&mode, "only here");
+    assert!(texts(&peer, quiet).is_none(), "nobody gets it");
+    for _ in 0..2 {
+        // The second time it is new again, as something was copied here in between.
+        peer.send(&Packet::clipboard("theirs"));
+        wait_for_clipboard(&mode, "theirs", soon);
+        write_system_clipboard(&mode, "secret");
+        assert!(texts(&peer, quiet).is_none(), "nobody gets it");
+    }
+
+    // Both ways again. What was copied before that stays here.
+    peer.choose(&d, "allow", &["clipboard"]);
+    let late = peer.recv_type(quiet, packet::TYPE_CLIPBOARD_CONNECT);
+    assert!(late.is_none(), "{late:?}");
+    write_system_clipboard(&mode, "for both");
+    let sent = texts(&peer, soon).expect("a copy");
+    assert_eq!(sent.body_str("content"), Some("for both"));
+    d.stop();
+}
+
 #[test]
 fn outgoing_sends_clipboard_once() {
     let Some((mode, _guard)) = alone("outgoing_sends_clipboard_once") else {

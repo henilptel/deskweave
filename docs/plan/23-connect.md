@@ -78,7 +78,7 @@ After the number both know that a person sits at both. For the next **10 minutes
 
 - **Who asks:** the one that typed. "Choose here" on the other one moves it: `deskweave.setup.take`. If both take at the same moment, the greater ID has it. Only the one that has it may send `choice`. `take` carries `turn`, which counts up, so that a late one changes nothing; the greater ID only decides at the same turn.
 - **A choice** names things and one way: `control`, `screen`, `clipboard`, `files`; `both`, `to` or `from`, seen from the sender: `to` is that the sender controls the other one, sees it, and sends files to it. The other one turns its own rights for this one device on or off to match, saves them, and answers with what is on now, what is locked by its administrator, what it cannot do, and what its system still has to ask. A thing whose question is still to come is in `asks`, not in `on`: its right stays off until `ask`, so that no question comes before its page. A thing of which the chosen way is locked counts as locked. The sender does the same on its side only for what is `on` there, so that never only one side has it.
-- Until 23e, `clipboard` with one way is answered with `cannot`. Both parts come out together.
+- The clipboard goes one way since 23e. Both parts come out together.
 - Only these four things, and only for the device that asks. The names of the rights on both sides stand in `docs/protocol.md`, for each thing and each way:
 
   | | `to`: the sender acts on the other one |
@@ -121,6 +121,14 @@ The setup packets are in no list: `deskweave.number` is the sign that a computer
 | Windows | 2,644,480 | 2,677,248 | 2,650,112 | 2,695,168 |
 
 A build without anything to share has nothing of this: 2.5 KB more, below its limit. Looked at and not taken: the calls to the portal of the desktop in the program once in place of seven times, estimated 8 to 10 KB less. That is work for the next tidy-up.
+
+## 23e: The clipboard one way
+
+- **Four rights in place of two**, as files have it: `clipboard-receive`, `clipboard-send`, `clipboard-images-receive` and `clipboard-images-send`. The images need the text of the same way. The gate, the lists for the other side and the setup follow from the table in `features.rs`.
+- **The two old names stay good and mean both ways:** in what is saved, in the file of an administrator (a lock on `clipboard` locks both ways), and in what people type. So nobody gets more or less by the update. A choice is saved with the new names from then on. An older version does not know them: there the clipboard is off until it is allowed again, and nothing goes that was not allowed.
+- What was copied while nobody gets the clipboard is not sent when somebody gets it later.
+- Without a phone in mind there is no code for one: its packets are the same, and each way counts for it, too.
+- The service still looks at the clipboard when it only receives. Else the same text from the other side would not count as new after something was copied here. On a Mac that is the check twice a second while such a device is connected, as before with both ways.
 
 ## 23c: Cloth
 
