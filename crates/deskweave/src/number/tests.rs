@@ -526,3 +526,22 @@ fn numbers_are_four_digits_each_as_likely() {
     let good = made(TRY, &[("random", &"0a".repeat(32))]);
     assert_eq!(bytes(&good, "random"), Some([10; 32]));
 }
+
+/// One that only says that it shows a number cannot end a try as paired: its proof has to fit.
+#[test]
+fn an_end_with_a_proof_that_does_not_fit_pairs_nobody() {
+    let mut net = Net::new();
+    let number = net.shown();
+    net.hold = Some(END);
+    net.types(number).expect("a try");
+    let (_, end) = net.held.pop().expect("its end");
+    for proof in ["ab".repeat(32), "0".repeat(64)] {
+        let mut body = end.body.clone();
+        body.insert("proof".to_owned(), json!(proof));
+        let fx = net.b.packet(A, &Packet::new(END, body), KEY_A, net.now);
+        assert!(fx.iter().all(|fx| !matches!(fx, Do::Paired { .. })));
+        assert!(net.b.running.is_none());
+    }
+    let fx = net.b.packet(A, &end, KEY_A, net.now);
+    assert!(fx.is_empty(), "the try is over");
+}
