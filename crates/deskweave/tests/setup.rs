@@ -8,7 +8,7 @@ mod common;
 use std::path::PathBuf;
 
 use common::peer::RawLinkPeer;
-use common::{DaemonGuard, DaemonOptions, pair_by_number, wait_until};
+use common::{DaemonGuard, DaemonOptions, Gate, pair_by_number, wait_until};
 use deskweave::packet::Packet;
 use serde_json::{Value, json};
 
@@ -249,6 +249,42 @@ fn turning_everything_off_ends_it() {
     assert_eq!(refused, Err(Some("over".to_owned())));
     assert!(two.1.run_cli(&["pause", "off"]).status.success());
     assert_eq!(two.rights()[1], ["files-receive", "files-send"]);
+}
+
+/// The disk holds what was chosen, and meanwhile somebody here ends it.
+#[test]
+fn what_is_still_being_saved_at_the_end_does_not_come_on() {
+    for by_hand in [false, true] {
+        let gate = Gate::new();
+        let slow = DaemonOptions {
+            env: vec![(
+                "DESKWEAVE_TEST_SYNC_GATE",
+                gate.path().display().to_string(),
+            )],
+            ..DaemonOptions::default()
+        };
+        let two = Two::new(DaemonOptions::default(), slow);
+        gate.close();
+        two.choose(&["control"], "both");
+        gate.wait();
+        let id = &two.0.device_id;
+        std::thread::scope(|scope| {
+            let hand = scope.spawn(|| match by_hand {
+                true => two.1.choose("allow", id, &["files-receive"]),
+                false => drop(does(&two.1, id, "done", json!({})).expect("done")),
+            });
+            // It is over before the disk goes on.
+            wait_until("the end", || {
+                !setup(&two.1, id)["ended"].is_null() || !by_hand && hand.is_finished()
+            });
+            gate.open();
+        });
+        let left: &[&str] = if by_hand { &["files-receive"] } else { &[] };
+        two.until("it is saved so", || two.rights()[1] == left);
+        let features = two.1.find_device(id).expect("paired")["features"].clone();
+        assert_ne!(features["kvm-receive"], "on", "{features}");
+        assert_ne!(features["kvm-send"], "on", "{features}");
+    }
 }
 
 fn locks(what: &str) -> (tempfile::TempDir, DaemonOptions) {
