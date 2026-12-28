@@ -57,7 +57,7 @@ A comparison bit by bit with HMAC alone, as Bluetooth LE does it, was looked at 
 
 All but `away` count as ready. One that is `stopped` still counts as the one that shows.
 
-**Budgets.** The check needs the arithmetic of a curve: about 66 KB more in the service on Linux, measured. Two limits are raised for it, nothing grows at rest: the service without features on Linux from 2,117,632 to 2,150,400 bytes (it measured 2,132,504), and the service on the Mac from 2,617,344 to 2,650,112 (2,624,392). The others stay. Looked at and not taken: only the serial backend of `curve25519-dalek`, 8 KB less, as it needs a switch for every build and saves too little.
+**Budgets.** The check needs the arithmetic of a curve: about 66 KB more in the service on Linux, measured. Two limits are raised for it, nothing grows at rest: the service without features on Linux from 2,117,632 to 2,150,400 bytes (it measured 2,132,504), and the service on the Mac from 2,617,344 to 2,650,112 (2,624,392). After the repairs of the review the service on Windows needs a few KB more, too: from 2,650,112 to 2,662,400 (it measured 2,644,480 at first, 2,654,208 at the end). The others stay. Looked at and not taken: only the serial backend of `curve25519-dalek`, 8 KB less, as it needs a switch for every build and saves too little.
 
 **Control socket:** `number` with `do`:
 
