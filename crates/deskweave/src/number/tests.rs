@@ -585,3 +585,20 @@ fn not_this_one_holds_over_a_new_link_until_the_page_closes() {
     assert_eq!(net.a.aside.len(), MAX_ASIDE);
     assert_eq!(net.a.aside.last().map(String::as_str), Some("0049"));
 }
+
+/// One that says `stopped` hides nobody that shows a number.
+#[test]
+fn a_stopped_one_counts_only_while_nobody_shows() {
+    let mut net = Net::new();
+    // What B tells C goes nowhere here.
+    drop(net.b.linked(C));
+    let fx = net
+        .b
+        .packet(C, &ready(State::Stopped), b"the key of c", net.now);
+    assert!(fx.is_empty());
+    assert_eq!(net.b.view()["stopped"], Value::Null);
+    assert_eq!(net.b.view()["from"], json!([A]));
+    let fx = net.b.packet(A, &ready(State::Away), KEY_A, net.now);
+    drop(fx);
+    assert_eq!(net.b.view()["stopped"], C);
+}

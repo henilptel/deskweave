@@ -423,17 +423,24 @@ fn cmd_number(sock_path: &Path, show: bool, typed: Option<(&str, &str)>) -> Resu
         }
         before = Some(count);
         let number = &now["number"];
-        let from = number["from"].as_array().and_then(|from| from.first());
-        let say = match (number["shows"].as_str(), number["stopped"].as_str(), from) {
-            (Some(digits), _, _) => format!("number {digits}"),
-            (_, Some("here"), _) => {
+        // Each one that shows, by its name: a stranger can show one, too.
+        let devices = now["devices"].as_array().map_or(&[][..], Vec::as_slice);
+        let from = number["from"].as_array().into_iter().flatten();
+        let from: Vec<String> = from
+            .filter_map(Value::as_str)
+            .map(|id| {
+                let device = devices.iter().find(|d| text(d, "id") == id);
+                let name = for_terminal(device.map_or("", shown_name));
+                format!("type what {name} shows:  deskweave number {id} <number>")
+            })
+            .collect();
+        let say = match (number["shows"].as_str(), number["stopped"].as_str()) {
+            (Some(digits), _) => format!("number {digits}"),
+            (_, Some("here")) => {
                 "three wrong ones; for a new number:  deskweave number new".to_owned()
             }
-            (_, Some(_), _) => "the other computer needs a new number".to_owned(),
-            (_, _, Some(id)) => format!(
-                "type what it shows:  deskweave number {} <number>",
-                id.as_str().unwrap_or("")
-            ),
+            (_, Some(_)) => "the other computer needs a new number".to_owned(),
+            _ if !from.is_empty() => from.join("\n"),
             _ => "waiting for another computer with the page open".to_owned(),
         };
         if say != said {

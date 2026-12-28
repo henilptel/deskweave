@@ -296,20 +296,24 @@ impl Number {
         }
         let state = self.state();
         let shows = self.shown.filter(|_| state == State::Shows);
+        let from = self.ready().filter(|p| p.state == State::Shows);
+        let from: Vec<&str> = from.map(|p| p.id.as_str()).collect();
         let stopped = if self.is_stopped() {
             Some("here")
         } else if self.typed_wrong >= TRIES {
             self.typed_with.as_deref()
-        } else {
+        } else if from.is_empty() {
+            // Only while nobody shows: else anybody could hide the one that does.
             let stopped = self.ready().find(|p| p.state == State::Stopped);
             stopped.map(|p| p.id.as_str())
+        } else {
+            None
         };
-        let from = self.ready().filter(|p| p.state == State::Shows);
         json!({
             "shows": shows.map(|n| format!("{n:04}")),
             "wrong": self.wrong,
             "stopped": stopped,
-            "from": from.map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            "from": from,
         })
     }
 
