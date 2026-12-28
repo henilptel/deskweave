@@ -150,7 +150,7 @@ such in `devices` also while the page here is closed. After "Not this one" it he
 page here closes, and is not offered again until it said `away` itself or its link ended.
 
 **Who shows.** One that pressed "Show it here" (`show`, or `open` with `show: true`) shows the number until its page closes.
-Otherwise the one with the greatest ID of those that are ready shows it, as long as none of them says `shows` or `stopped`; one
+Otherwise the one with the greatest ID of those that are ready shows it (IDs are compared as text, byte by byte), as long as none of them says `shows` or `stopped`; one
 that is `stopped` still counts as the one that shows. The others type, and the person says whose number: a number is tried
 with that one only.
 

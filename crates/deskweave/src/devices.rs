@@ -1749,6 +1749,55 @@ mod tests {
         assert!(matches!(sent, LinkMsg::Send(p) if p.packet_type == packet::TYPE_PAIR));
     }
 
+    /// A pairing by the number: our `end` goes out only once it is saved, or `not_saved` if it cannot be; and the moment and the side
+    /// are told only after the save.
+    #[test]
+    fn a_pairing_by_the_number_tells_nothing_before_it_is_saved() {
+        for (typed_here, is_saved) in [(false, true), (true, true), (false, false)] {
+            let mut probe = Probe::new(&[]);
+            let registry = &mut probe.registry;
+            drop(registry.apply_effects(ID, vec![PairEffect::RemoveTrust]));
+            let (tx, mut new) = unbounded_channel();
+            registry.paired_tx = Some(tx);
+            let (tx, mut told) = unbounded_channel();
+            registry.set_numbered_tx(tx);
+            while probe.link.try_recv().is_ok() {}
+            let end = (!typed_here).then(|| number::end("paired", Some(&[1; 32])));
+            let id = ID.to_owned();
+            registry.number_do(|_| {
+                vec![number::Do::Paired {
+                    id,
+                    typed_here,
+                    end,
+                }]
+            });
+            let entry = &registry.devices[ID];
+            assert!(entry.paired);
+            assert_eq!(entry.numbered.map(|n| n.typed_here), Some(typed_here));
+            assert!(probe.link.try_recv().is_err(), "nothing before it is saved");
+            assert!(told.try_recv().is_err());
+            let pairing = new.try_recv().expect("a pairing");
+            registry.is_saved(ID, pairing.number, pairing.our_yes, is_saved);
+            let sent = std::iter::from_fn(|| probe.link.try_recv().ok());
+            let sent: Vec<_> = sent
+                .filter_map(|msg| match msg {
+                    LinkMsg::Send(p) if p.packet_type == number::END => {
+                        p.body_str("why").map(str::to_owned)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let why = match (typed_here, is_saved) {
+                (true, _) => vec![],
+                (false, true) => vec!["paired".to_owned()],
+                (false, false) => vec!["not_saved".to_owned()],
+            };
+            assert_eq!(sent, why, "{typed_here} {is_saved}");
+            let heard = told.try_recv().ok().map(|(_, n)| n.typed_here);
+            assert_eq!(heard, is_saved.then_some(typed_here));
+        }
+    }
+
     /// It knows the number if it names it in one of its two lists.
     #[test]
     fn who_names_the_number_in_one_list_knows_it() {

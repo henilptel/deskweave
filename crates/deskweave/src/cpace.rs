@@ -254,6 +254,29 @@ pub(crate) mod tests {
         let ya = "283c24dafc9268104b0de01f3a2277331929796fdcb0ca7b0d8666e6f4429416";
         let yb = "32123c2c90c4a2ee92781a7b22b9f05882e820e4dc3a78abc083e539eeb04f2c";
         assert_eq!((shows.point(), types.point()), (array(ya), array(yb)));
+        let g = "c0aa91f7673cd3eab6f75eb323532adc9c626e8d291a9ad67870ebab6e859856";
+        assert_eq!(
+            generator(b"4827", &ci, &sid).compress().to_bytes(),
+            array(g)
+        );
+        let k = "52ed66ca6884b4cb1303a161f98b4f4873d3ffbd4b19d10c2fdfd5045722d15b";
+        assert_eq!(
+            scalar_mult_vfy(&scalar([0x33; 32]), &array(yb)),
+            Some(array(k))
+        );
+        let isk_hex = "db891260a32ffe6a951cda2c880ac8d966883acf6ff3cef4a30f8aa408f9ab24
+            1086bb48567834feb7bba3ec5e6c9bd9fdcb90257f64c255743e0629808fbc6e";
+        let isk = isk(
+            &sid,
+            &array::<32>(k),
+            (&array::<32>(ya), b""),
+            (&array::<32>(yb), b""),
+        );
+        assert_eq!(isk, array(isk_hex));
+        let mac_key = "532744a3961674d760583238eef1f57fa8156fa29458c0a4de43a527b4b577d6
+            1838df139667146ba5c897daceeca5a601c1753ba7439d598f1743f63909c5f7";
+        let mac = digest(&SHA512, &[b"CPaceMac".as_slice(), &sid, &isk].concat());
+        assert_eq!(mac.as_ref(), hex(mac_key));
         let proof_shows = "e20f296724980b31e70bc6ae8b653d9ba416108d4e466e2e911f8f56a45e63cc";
         let proof_types = "5e97ba343dc1bf815a00b1e1f5fb9f52ec048200a1db72fd2c040400601a2b30";
         for keys in [shows.finish(&array(yb)), types.finish(&array(ya))] {

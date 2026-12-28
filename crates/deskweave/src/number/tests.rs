@@ -618,6 +618,9 @@ fn its_own_key_or_one_put_aside_hears_closed() {
     assert_eq!(net.a.wrong, 0);
 
     let mut net = Net::new();
+    // It shows also without B, so that only "Not this one" keeps the try out.
+    let fx = net.a.show();
+    net.by_a(fx);
     let number = net.shown();
     let fx = net.a.aside(B, net.now);
     net.by_a(fx);
@@ -642,6 +645,87 @@ fn a_stopped_one_counts_only_while_nobody_shows() {
     let fx = net.b.packet(A, &ready(State::Away), KEY_A, net.now);
     drop(fx);
     assert_eq!(net.b.view()["stopped"], C);
+}
+
+/// The order of the values on the wire, held against CPace with the roles of protocol.md: the random bytes of the one that types
+/// first in the session, the key of the one that shows first in the channel.
+#[test]
+fn a_try_against_fixed_bytes_on_the_wire() {
+    let (theirs, ours) = ([0x11; 32], [0x22; 32]);
+    let channel = cpace::channel(KEY_A, KEY_B);
+
+    // A shows: the test types.
+    let mut a = Number::new(A, KEY_A);
+    drop(a.linked(B, false));
+    drop(a.packet(B, &ready(State::Types), KEY_B, Instant::now()));
+    drop(a.open(true));
+    let number = a.shown.expect("a number");
+    let asked = made(TRY, &[("random", &hex(&theirs))]);
+    let fx = a.packet(B, &asked, KEY_B, Instant::now());
+    let [Do::Send(_, go)] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    let (rs, ya) = (
+        bytes(go, "random").expect("random"),
+        bytes(go, "point").expect("point"),
+    );
+    let sid_a: [u8; 64] = [theirs, rs].concat().try_into().expect("64");
+    let typer = Party::new(number, Role::Types, sid_a, &channel, [0x44; 32]);
+    let keys = typer.finish(&ya).expect("keys");
+    let answer = made(
+        ANSWER,
+        &[
+            ("point", &hex(&typer.point())),
+            ("proof", &hex(&keys.proof(Role::Types))),
+        ],
+    );
+    let fx = a.packet(B, &answer, KEY_B, Instant::now());
+    let end = fx.iter().find_map(|fx| match fx {
+        Do::Paired { end, .. } => end.clone(),
+        _ => None,
+    });
+    let proof = bytes(&end.expect("paired"), "proof").expect("its proof");
+    assert!(keys.check(Role::Shows, &proof));
+
+    // B types: the test shows.
+    let mut b = Number::new(B, KEY_B);
+    drop(b.linked(A, false));
+    drop(b.packet(A, &ready(State::Shows), KEY_A, Instant::now()));
+    drop(b.open(false));
+    let fx = b
+        .type_number(A, 4827, KEY_A, Instant::now())
+        .expect("a try");
+    let [Do::Send(_, asked)] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    let rt = bytes(asked, "random").expect("random");
+    let sid_b: [u8; 64] = [rt, ours].concat().try_into().expect("64");
+    let shower = Party::new(4827, Role::Shows, sid_b, &channel, [0x33; 32]);
+    let go = made(
+        GO,
+        &[("random", &hex(&ours)), ("point", &hex(&shower.point()))],
+    );
+    let fx = b.packet(A, &go, KEY_A, Instant::now());
+    let [Do::Send(_, answer)] = &fx[..] else {
+        panic!("{fx:?}")
+    };
+    let keys = shower
+        .finish(&bytes(answer, "point").expect("point"))
+        .expect("keys");
+    assert!(keys.check(Role::Types, &bytes(answer, "proof").expect("proof")));
+    let end = end_paired(&keys.proof(Role::Shows));
+    let fx = b.packet(A, &end, KEY_A, Instant::now());
+    assert!(fx.iter().any(|fx| matches!(
+        fx,
+        Do::Paired {
+            typed_here: true,
+            ..
+        }
+    )));
+}
+
+fn end_paired(proof: &[u8]) -> Packet {
+    end("paired", Some(proof))
 }
 
 /// A pairing that ends while the link lives: both take part again at once, and the number pairs them anew.
@@ -720,4 +804,25 @@ fn two_that_type_at_the_same_moment_hear_busy() {
     assert_eq!(net.heard_a.answers, [Err("busy")]);
     assert_eq!(net.heard_b.answers, [Err("busy")]);
     assert_eq!((net.a.wrong, net.b.wrong), (0, 0));
+}
+
+/// "Show it here" and the number do not outlive the page.
+#[test]
+fn show_it_here_and_the_number_end_with_the_page() {
+    let mut net = Net::new();
+    let fx = net.b.show();
+    net.by_b(fx);
+    assert_eq!(net.b.told, State::Shows);
+    let fx = net.b.close(net.now);
+    net.by_b(fx);
+    assert_eq!(net.b.shown, None);
+    let fx = net.b.open(false);
+    net.by_b(fx);
+    assert_eq!(net.b.told, State::Types, "A has the greater ID");
+    let fx = net.a.close(net.now);
+    net.by_a(fx);
+    assert_eq!(net.a.shown, None);
+    let fx = net.a.open(false);
+    net.by_a(fx);
+    assert!(net.a.shown.is_some());
 }

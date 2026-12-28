@@ -648,3 +648,42 @@ fn an_end_after_a_slow_save_pairs_nobody_also_twice_on_one_link() {
         });
     }
 }
+
+/// The app hears each change: a number that is shown, a wrong one, the end by time.
+#[test]
+fn each_change_of_the_number_is_told() {
+    let daemon = start("Alpha");
+    let mut watcher = common::watcher::Watcher::start(&daemon, json!({})).expect("watch");
+    watcher.lines();
+    let _page = daemon.number_page(true);
+    watcher.hears("devices");
+    let mut peer = knowing(&daemon, "c");
+    peer.until(number::READY);
+    watcher.lines();
+    let number = shown(&daemon);
+    peer.type_number(&other(&number));
+    peer.until(number::END);
+    watcher.hears("devices");
+    assert_eq!(wrong_ones(&daemon), 1);
+
+    peer.anew_with_it_showing();
+    let number = shown(&daemon);
+    watcher.lines();
+    peer.type_number(&number);
+    let _answer = peer.hold(number::GO);
+    // The end comes after 10 s; a line waits at most that long.
+    std::thread::sleep(Duration::from_secs(8));
+    watcher.lines();
+    watcher.hears("devices");
+    assert_eq!(wrong_ones(&daemon), 2);
+}
+
+/// The connection that holds the page may be silent for longer than others.
+#[test]
+fn a_page_that_is_held_needs_no_words() {
+    let daemon = start("Alpha");
+    let _page = daemon.number_page(false);
+    // Longer than a silent connection may stay.
+    std::thread::sleep(Duration::from_secs(31));
+    assert!(!daemon.number().is_null());
+}
