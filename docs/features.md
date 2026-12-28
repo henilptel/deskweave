@@ -99,7 +99,8 @@ clipboard and files, both ways or only one. So you do not have to do it twice. T
   Weave again. After that each computer has its own choice again.
 - What your administrator has locked stays off, and then it stays off on both.
 - Your system asks its own questions only after you went on from the page that explains them.
-- If the app is not in front while the other computer adds something or is done, a pop-up says what is shared now.
+- If the app is not in front while the other computer adds something or is done, a pop-up says what is shared now. There are no pop-ups on a Mac
+  yet: there it stands in the app when you open it.
 
 ## The colour of a computer
 
