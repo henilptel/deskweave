@@ -272,6 +272,13 @@ impl Number {
         }
     }
 
+    /// Our `try` is out, and nothing has come back yet.
+    fn is_asking(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|t| matches!(t.step, Step::Asked { .. }))
+    }
+
     /// When a try runs, until when.
     pub fn ends(&self) -> Option<Instant> {
         self.running.as_ref().map(|t| t.ends)
@@ -551,6 +558,11 @@ impl Number {
                     self.end_try("closed", now, &mut out);
                 }
                 self.settle(&mut out);
+            }
+            // Both type at the same moment: both tries end as `busy`, and nothing counts.
+            TRY if is_its_try && self.is_asking() => {
+                out.push(Do::Send(id.to_owned(), end("busy", None)));
+                self.end_try("busy", now, &mut out);
             }
             TRY if is_its_try => self.fail(now, &mut out),
             TRY if self.running.is_some() => out.push(Do::Send(id.to_owned(), end("busy", None))),

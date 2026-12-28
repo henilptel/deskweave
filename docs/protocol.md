@@ -162,7 +162,8 @@ time (10 s in all), by a broken connection, or because a page was closed or the 
 ones no number is shown and none is taken until "New number"; for 10 minutes after such a stop each "New number" is good
 for one try only. The one that types counts its own wrong ones too (after its `answer` went out), for each device on its
 own: after three it says `stopped` with that one's ID and takes no `type` for it, until its page opens anew or that one goes
-from `stopped` to showing again. Only a pairing starts the counts anew; closing the page does not.
+from `stopped` to showing again. Only a pairing starts the counts anew; closing the page does not. A `try` that crosses one
+of ours to the same device ends both as `busy`.
 
 **When a pairing ends while the link lives** (it is unpaired, its saving fails, or one that believes alone hears `pair: false`),
 both take part in the number again at once, on the same link. What a paired device told about its page is kept meanwhile.

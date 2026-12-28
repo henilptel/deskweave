@@ -688,3 +688,36 @@ fn wrong_ones_typed_here_count_for_each_device() {
     let fx = net.b.type_number(C, 1234, b"the key of c", net.now);
     assert!(fx.is_ok(), "C is another one");
 }
+
+/// Both show and both type at the same moment: both hear `busy`, and nothing counts.
+#[test]
+fn two_that_type_at_the_same_moment_hear_busy() {
+    let mut net = Net::new();
+    let fx = net.b.show();
+    net.by_b(fx);
+    let fx = net.a.show();
+    net.by_a(fx);
+    let (number_a, number_b) = (net.a.shown.expect("A"), net.b.shown.expect("B"));
+    let sent = |fx: Vec<Do>| match &fx[..] {
+        [Do::Send(_, p)] => p.clone(),
+        _ => panic!("{fx:?}"),
+    };
+    let try_a = sent(
+        net.a
+            .type_number(B, number_b, KEY_B, net.now)
+            .expect("a try"),
+    );
+    let try_b = sent(
+        net.b
+            .type_number(A, number_a, KEY_A, net.now)
+            .expect("a try"),
+    );
+    // They cross on the wire.
+    let to_a = net.b.packet(A, &try_a, KEY_A, net.now);
+    let to_b = net.a.packet(B, &try_b, KEY_B, net.now);
+    net.by_b(to_a);
+    net.by_a(to_b);
+    assert_eq!(net.heard_a.answers, [Err("busy")]);
+    assert_eq!(net.heard_b.answers, [Err("busy")]);
+    assert_eq!((net.a.wrong, net.b.wrong), (0, 0));
+}
