@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The number between two real services, and with a peer that runs its own machine of the number, so that it can stop at
+//! each step, say something twice, or use other keys.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::peer::{RawLinkPeer, make_cert_with_cn};
+use common::{DaemonGuard, DaemonOptions, Page, pair_by_number, until_some, wait_until};
+use deskweave::number::{self, Do, Number};
+use deskweave::packet::{self, Packet};
+use deskweave::tls;
+use deskweave_core::ipc::Response;
+use serde_json::{Value, json};
+
+fn start(name: &str) -> DaemonGuard {
+    DaemonGuard::start(DaemonOptions {
+        device_name: Some(name.to_owned()),
+        ..DaemonOptions::default()
+    })
+}
+
+fn connect(a: &DaemonGuard, b: &DaemonGuard) {
+    assert!(
+        a.run_cli(&["connect", &format!("127.0.0.1:{}", b.tcp_port)])
+            .status
+            .success()
+    );
+    a.wait_for_link(&b.device_id);
+    b.wait_for_link(&a.device_id);
+}
+
+fn type_on(d: &DaemonGuard, id: &str, number: &str) -> Response {
+    d.ipc_call(
+        "number",
+        json!({ "do": "type", "id": id, "number": number }),
+    )
+}
+
+fn why(answer: &Response) -> Option<String> {
+    answer.error.as_ref().and_then(|e| e.why.clone())
+}
+
+fn shown(d: &DaemonGuard) -> String {
+    until_some("a number", || {
+        d.number()["shows"].as_str().map(str::to_owned)
+    })
+}
+
+fn other(number: &str) -> String {
+    let number: u16 = number.parse().expect("digits");
+    format!("{:04}", (number + 1) % 10_000)
+}
+
+fn is_paired(d: &DaemonGuard, id: &str) -> bool {
+    d.find_device(id).is_some_and(|d| d["paired"] == true)
+}
+
+#[test]
+fn the_right_number_pairs_both_and_a_wrong_one_none() {
+    let (a, b) = (start("Alpha"), start("Beta"));
+    connect(&a, &b);
+    // The ready of the other one is known also while the page here is closed.
+    assert_eq!(a.find_device(&b.device_id).expect("listed")["ready"], false);
+    let _page_b = b.number_page(true);
+    wait_until("B is ready", || {
+        a.find_device(&b.device_id).expect("listed")["ready"] == true
+    });
+    assert_eq!(a.number(), Value::Null);
+    let _page_a = a.number_page(false);
+    let number = shown(&b);
+    wait_until("A knows who shows", || {
+        a.number()["from"] == json!([b.device_id])
+    });
+
+    let answer = type_on(&a, &b.device_id, &other(&number));
+    assert_eq!(why(&answer).as_deref(), Some("wrong"), "{answer:?}");
+    assert!(!is_paired(&a, &b.device_id) && !is_paired(&b, &a.device_id));
+    assert_eq!(b.number()["wrong"], 1);
+    let number = shown(&b);
+
+    let answer = type_on(&a, &b.device_id, &number);
+    assert!(answer.ok, "{answer:?}");
+    assert!(is_paired(&a, &b.device_id) && is_paired(&b, &a.device_id));
+    assert!(a.trusted_path(&b.device_id).exists());
+    wait_until("B saved it", || b.trusted_path(&a.device_id).exists());
+    a.wait_for_log("by the number");
+    // Paired, they take part no more.
+    assert!(b.number()["from"].as_array().is_some_and(Vec::is_empty));
+    assert!(
+        a.find_device(&b.device_id)
+            .expect("listed")
+            .get("ready")
+            .is_none()
+    );
+    // Not four digits: refused before a try.
+    for bad in ["123", "12345", "12a4", " 123"] {
+        let answer = type_on(&b, &a.device_id, bad);
+        assert!(!answer.ok && why(&answer).is_none(), "{bad}");
+    }
+}
+
+#[test]
+fn three_wrong_ones_stop_it_and_then_each_press_is_good_for_one() {
+    let (a, b) = (start("Alpha"), start("Beta"));
+    connect(&a, &b);
+    let _pages = (a.number_page(false), b.number_page(true));
+    for _ in 0..3 {
+        let number = shown(&b);
+        wait_until("A knows who shows", || {
+            a.number()["from"] == json!([b.device_id])
+        });
+        let answer = type_on(&a, &b.device_id, &other(&number));
+        assert_eq!(why(&answer).as_deref(), Some("wrong"));
+    }
+    let on_b = b.number();
+    assert_eq!(
+        (&on_b["stopped"], &on_b["shows"]),
+        (&json!("here"), &Value::Null)
+    );
+    // The one that typed stops too, and names the other one.
+    assert_eq!(a.number()["stopped"], json!(b.device_id));
+    assert_eq!(
+        why(&type_on(&a, &b.device_id, "1234")).as_deref(),
+        Some("stopped")
+    );
+
+    // One press, one try.
+    assert!(b.ipc_call("number", json!({ "do": "new" })).ok);
+    let number = shown(&b);
+    wait_until("A may type again", || a.number()["stopped"].is_null());
+    let answer = type_on(&a, &b.device_id, &other(&number));
+    assert_eq!(why(&answer).as_deref(), Some("wrong"));
+    assert_eq!(b.number()["stopped"], "here");
+    assert!(b.ipc_call("number", json!({ "do": "new" })).ok);
+    let number = shown(&b);
+    wait_until("A may type again", || a.number()["stopped"].is_null());
+    assert!(type_on(&a, &b.device_id, &number).ok);
+}
+
+#[test]
+fn the_old_way_is_closed_between_two_that_know_the_number() {
+    let (a, b) = (start("Alpha"), start("Beta"));
+    connect(&a, &b);
+    let out = a.run_cli(&["pair", &b.device_id]);
+    assert!(!out.status.success());
+    assert_eq!(
+        b.find_device(&a.device_id).expect("listed")["pair_state"],
+        "not_paired"
+    );
+
+    // A peer that names the number and asks the old way hears no.
+    let peer = knowing(&a, "k");
+    peer.peer.send(&Packet::pair_request(packet::now_secs()));
+    until_some("its no", || {
+        let packets = peer.peer.packets.lock().expect("packets");
+        packets
+            .iter()
+            .find(|p| p.packet_type == packet::TYPE_PAIR && p.body_bool("pair") == Some(false))
+            .map(drop)
+    });
+    assert_eq!(
+        a.find_device(&peer.peer.id).expect("listed")["pair_state"],
+        "not_paired"
+    );
+    // One that hides it asks as an older program does.
+    let older = "e".repeat(32);
+    let cert = make_cert_with_cn(&older);
+    let old = RawLinkPeer::connect(&a, &older, "Old", common::capabilities(), cert);
+    a.wait_for_link(&older);
+    old.send(&Packet::pair_request(packet::now_secs()));
+    wait_until("its request", || {
+        a.find_device(&older)
+            .is_some_and(|d| d["pair_state"] == "requested_by_peer")
+    });
+}
+
+/// A peer that knows the number, with a machine of its own, and the page of the service open with "Show it here".
+struct Knowing {
+    peer: RawLinkPeer,
+    machine: Number,
+    daemon: String,
+    /// The key of the service that it uses: somebody in between would have its own.
+    theirs: Vec<u8>,
+    answers: Vec<Result<(), &'static str>>,
+    paired: bool,
+}
+
+fn knowing(daemon: &DaemonGuard, start_of_id: &str) -> Knowing {
+    let id = start_of_id.repeat(32);
+    let mut lists = common::capabilities();
+    lists.incoming.push(number::CAPABILITY);
+    lists.outgoing.push(number::CAPABILITY);
+    let peer = RawLinkPeer::connect(daemon, &id, "Studio", lists, make_cert_with_cn(&id));
+    daemon.wait_for_link(&id);
+    let ours = tls::cert_spki_der(&peer.cert_der);
+    let theirs = tls::cert_spki_der(&peer.daemon_cert);
+    let mut knowing = Knowing {
+        peer,
+        daemon: daemon.device_id.clone(),
+        theirs,
+        answers: Vec::new(),
+        paired: false,
+        machine: Number::new(&id, &ours),
+    };
+    knowing.anew();
+    knowing
+}
+
+impl Knowing {
+    /// A machine as after a start, with its page open.
+    fn anew(&mut self) {
+        let ours = tls::cert_spki_der(&self.peer.cert_der);
+        self.machine = Number::new(&self.peer.id, &ours);
+        let fx = self.machine.linked(&self.daemon);
+        self.carry(fx);
+        let fx = self.machine.open(false);
+        self.carry(fx);
+    }
+
+    /// The same, and it knows already that the service shows.
+    fn anew_with_it_showing(&mut self) {
+        self.anew();
+        let shows = number::ready(number::State::Shows);
+        let fx = self
+            .machine
+            .packet(&self.daemon, &shows, &self.theirs, Instant::now());
+        self.carry(fx);
+    }
+
+    fn carry(&mut self, fx: Vec<Do>) {
+        for effect in fx {
+            match effect {
+                Do::Send(_, packet) => self.peer.send(&packet),
+                Do::Paired { .. } => self.paired = true,
+                Do::Answer(answer) => self.answers.push(answer),
+            }
+        }
+    }
+
+    /// Takes in what came of the number, and answers it. Returns the types that came.
+    fn take(&mut self) -> Vec<String> {
+        let came: Vec<Packet> = {
+            let mut packets = self.peer.packets.lock().expect("packets");
+            let ours = |p: &Packet| p.packet_type.starts_with(number::PREFIX);
+            let (ours, rest) = packets.drain(..).partition(ours);
+            *packets = rest;
+            ours
+        };
+        let mut kinds = Vec::new();
+        for packet in came {
+            kinds.push(packet.packet_type.clone());
+            let fx = self
+                .machine
+                .packet(&self.daemon, &packet, &self.theirs, Instant::now());
+            self.carry(fx);
+        }
+        kinds
+    }
+
+    /// Until a packet of this type came from the service, answered as it comes.
+    fn until(&mut self, kind: &str) {
+        until_some(kind, || self.take().iter().any(|k| k == kind).then_some(()));
+    }
+
+    /// Takes in what came, but answers nothing: its answers are given back.
+    fn hold(&mut self, kind: &str) -> Vec<Packet> {
+        let packet = until_some(kind, || {
+            let mut packets = self.peer.packets.lock().expect("packets");
+            let at = packets.iter().position(|p| p.packet_type == kind)?;
+            Some(packets.remove(at))
+        });
+        let fx = self
+            .machine
+            .packet(&self.daemon, &packet, &self.theirs, Instant::now());
+        let mut sent = Vec::new();
+        for effect in fx {
+            match effect {
+                Do::Send(_, packet) => sent.push(packet),
+                other => self.carry(vec![other]),
+            }
+        }
+        sent
+    }
+
+    fn type_number(&mut self, number: &str) {
+        let number = number.parse().expect("digits");
+        let fx = self
+            .machine
+            .type_number(&self.daemon, number, &self.theirs, Instant::now());
+        self.carry(fx.expect("a try"));
+    }
+}
+
+/// The page of the service is open and shows, and a peer that knows the number is there and types.
+fn showing() -> (DaemonGuard, Page, Knowing) {
+    let daemon = start("Alpha");
+    let page = daemon.number_page(true);
+    let mut peer = knowing(&daemon, "c");
+    peer.until(number::READY);
+    wait_until("it is ready there", || {
+        daemon
+            .find_device(&peer.peer.id)
+            .is_some_and(|d| d["ready"] == true)
+    });
+    (daemon, page, peer)
+}
+
+fn wrong_ones(daemon: &DaemonGuard) -> u64 {
+    daemon.number()["wrong"].as_u64().expect("a count")
+}
+
+#[test]
+fn a_peer_with_the_right_number_is_paired() {
+    let (daemon, _page, mut peer) = showing();
+    let number = shown(&daemon);
+    peer.type_number(&number);
+    peer.until(number::GO);
+    peer.until(number::END);
+    assert!(peer.paired && peer.answers == [Ok(())]);
+    wait_until("paired there", || is_paired(&daemon, &peer.peer.id));
+    assert!(daemon.trusted_path(&peer.peer.id).exists());
+}
+
+fn packet(kind: &str, body: Value) -> Packet {
+    let Value::Object(body) = body else {
+        panic!("an object")
+    };
+    Packet::new(kind, body)
+}
+
+#[test]
+fn every_kind_of_end_after_go_counts() {
+    let (daemon, _page, mut peer) = showing();
+    // Its answer stays here, then each kind of end.
+    let ends: [(&str, Packet); 6] = [
+        ("closed", number::end("closed", None)),
+        ("busy", number::end("busy", None)),
+        ("not_saved", number::end("not_saved", None)),
+        (
+            "a second try",
+            packet(number::TRY, json!({ "random": "1".repeat(64) })),
+        ),
+        ("an end without a reason", packet(number::END, json!({}))),
+        // Longer than 512 bytes: its body is not read.
+        (
+            "too long",
+            packet(
+                number::ANSWER,
+                json!({ "point": "0".repeat(64), "more": "x".repeat(600) }),
+            ),
+        ),
+    ];
+    let mut expected = 0;
+    for (what, end) in ends {
+        let number = shown(&daemon);
+        peer.type_number(&number);
+        let answer = peer.hold(number::GO);
+        assert_eq!(answer.len(), 1, "{what}");
+        peer.peer.send(&end);
+        expected += 1;
+        wait_until(what, || wrong_ones(&daemon) == expected);
+        // The answer that comes late pairs nothing.
+        peer.peer.send(&answer[0]);
+        peer.take();
+        peer.anew_with_it_showing();
+        assert!(!is_paired(&daemon, &peer.peer.id), "{what}");
+        if daemon.number()["stopped"] == "here" {
+            assert!(daemon.ipc_call("number", json!({ "do": "new" })).ok);
+            expected = 0;
+        }
+    }
+}
+
+#[test]
+fn the_page_closed_or_the_connection_lost_in_the_middle_counts() {
+    for lost in [false, true] {
+        let (daemon, page, mut peer) = showing();
+        let number = shown(&daemon);
+        peer.type_number(&number);
+        let _answer = peer.hold(number::GO);
+        if lost {
+            peer.peer.hang_up();
+            wait_until("the link ends", || {
+                daemon.find_device(&peer.peer.id).is_none()
+            });
+            assert_eq!(wrong_ones(&daemon), 1, "lost");
+        } else {
+            drop(page);
+            peer.until(number::END);
+            assert_eq!(peer.answers, [Err("closed")]);
+            let _page = daemon.number_page(false);
+            assert_eq!(wrong_ones(&daemon), 1, "closed");
+        }
+    }
+}
+
+#[test]
+fn a_try_without_an_answer_ends_after_ten_seconds() {
+    let (daemon, _page, mut peer) = showing();
+    let number = shown(&daemon);
+    peer.type_number(&number);
+    let started = Instant::now();
+    let _answer = peer.hold(number::GO);
+    let has_end = || {
+        let packets = peer.peer.packets.lock().expect("packets");
+        packets.iter().any(|p| p.packet_type == number::END)
+    };
+    while !has_end() && started.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(9) && took < Duration::from_secs(15),
+        "{took:?}"
+    );
+    assert_eq!(wrong_ones(&daemon), 1);
+}
+
+#[test]
+fn somebody_in_between_with_own_keys_is_never_paired() {
+    let (daemon, _page, mut peer) = showing();
+    // It sees another key for the service: the one of somebody in between.
+    let (other, _) = make_cert_with_cn(&"d".repeat(32));
+    peer.theirs = tls::cert_spki_der(&other);
+    let number = shown(&daemon);
+    peer.type_number(&number);
+    peer.until(number::GO);
+    peer.until(number::END);
+    assert!(!peer.paired);
+    assert_eq!(peer.answers, [Err("wrong")]);
+    assert!(!is_paired(&daemon, &peer.peer.id));
+    assert_eq!(wrong_ones(&daemon), 1);
+}
+
+#[test]
+fn a_try_for_a_closed_page_hears_closed_and_counts_for_nobody() {
+    let daemon = start("Alpha");
+    let page = daemon.number_page(true);
+    let mut peer = knowing(&daemon, "c");
+    peer.until(number::READY);
+    drop(page);
+    wait_until("the page is closed", || daemon.number().is_null());
+    // It did not take in the `away` yet.
+    let fx = peer
+        .machine
+        .type_number(&daemon.device_id, 0, &peer.theirs, Instant::now());
+    peer.carry(fx.expect("a try"));
+    until_some("its end", || {
+        let packets = peer.peer.packets.lock().expect("packets");
+        let end = packets.iter().find(|p| p.packet_type == number::END);
+        end.map(|p| p.body_str("why").map(str::to_owned))
+    })
+    .filter(|why| why == "closed")
+    .expect("closed");
+    let _page = daemon.number_page(false);
+    assert_eq!(wrong_ones(&daemon), 0);
+}
+
+#[test]
+fn two_services_pair_with_the_helper_of_the_tests() {
+    let (a, b) = (start("Alpha"), start("Beta"));
+    connect(&a, &b);
+    pair_by_number(&a, &b);
+    assert!(is_paired(&a, &b.device_id) && is_paired(&b, &a.device_id));
+}

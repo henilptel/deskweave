@@ -266,6 +266,19 @@ impl PairingMachine {
         Ok(effects)
     }
 
+    /// The number was right on both sides.
+    pub fn by_number(&mut self, peer_name: &str, peer_id: &str) -> Vec<PairEffect> {
+        self.state = PairState::Paired;
+        self.verification = None;
+        vec![
+            PairEffect::SaveTrust,
+            PairEffect::ClearFailures,
+            PairEffect::LogInfo(format!(
+                "paired with \"{peer_name}\" ({peer_id}) by the number"
+            )),
+        ]
+    }
+
     pub fn cmd_reject(&mut self) -> Result<Vec<PairEffect>, BadStateError> {
         match self.state {
             PairState::RequestedByPeer => {

@@ -28,6 +28,7 @@ use crate::identity::Identity;
 use crate::kvm::lane::{self, RawLaneKeys, TlsRole};
 use crate::limits::{MAX_CALLS_PER_SENDER, Place, RATE_LIMIT_WINDOW};
 use crate::netif;
+use crate::number;
 use crate::packet::{self, Packet};
 use crate::tls;
 
@@ -902,6 +903,15 @@ fn take(
             );
             false
         }
+        // Its body is not read: empty, it ends a try that runs.
+        Ok(pkt) if line.len() > number::MAX_LINE && pkt.packet_type.starts_with(number::PREFIX) => {
+            debug!("a packet of the number from {device_id} is too long");
+            let empty = Packet::new(pkt.packet_type, serde_json::Map::new());
+            ctx.registry
+                .borrow_mut()
+                .handle_packet(device_id, link_id, empty, None);
+            false
+        }
         Ok(pkt) => {
             // A ping also goes to the files, and there it holds nothing.
             let has_room = pkt.packet_type.starts_with(packet::KVM_PREFIX)
@@ -1270,7 +1280,7 @@ mod tests {
             let identity = next().await;
             let [incoming, outgoing] = ["incomingCapabilities", "outgoingCapabilities"]
                 .map(|list| identity.body_string_list(list));
-            let always = [packet::TYPE_PING, packet::TYPE_COLOUR];
+            let always = [packet::TYPE_PING, packet::TYPE_COLOUR, number::CAPABILITY];
             assert_eq!(incoming, always);
             let files = [
                 packet::TYPE_SHARE,

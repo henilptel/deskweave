@@ -26,7 +26,10 @@ Commands:
   devices [--json]    List known and connected devices
   connect <ip:port>   Connect to a device by address
   refresh             Re-announce on discovery addresses
-  pair <device>       Ask a device to pair
+  number [show]       Open the page for the number; with show, show it here
+  number <device> <number>  Type the number that the other computer shows: that pairs both
+  number new          A new number after three wrong ones
+  pair <device>       Ask a phone or an older program to pair
   accept <code>       Accept the request with this code
   reject <code>       Reject or cancel the request with this code
   unpair <device>     Unpair a paired device
@@ -352,6 +355,95 @@ fn cmd_device(sock_path: &Path, cmd: &str, word: &str) -> Result<(), Stop> {
     Ok(())
 }
 
+/// A request on a connection that stays.
+fn ask(conn: &mut BufReader<UnixStream>, args: &Value) -> Result<Value, Stop> {
+    let args = args.as_object().cloned().unwrap_or_default();
+    let cmd = if args.contains_key("do") {
+        "number"
+    } else {
+        "devices"
+    };
+    let req = Request {
+        id: 1,
+        cmd: cmd.to_owned(),
+        args,
+    };
+    let mut line = Vec::new();
+    let sent = conn.get_mut().write_all(&ipc::encode_request(&req));
+    let came = sent.and_then(|()| conn.read_until(b'\n', &mut line));
+    let resp = came.ok().and_then(|_| ipc::decode_response(&line).ok());
+    let resp = resp.ok_or_else(bad_response)?;
+    match (resp.result, resp.error) {
+        (Some(result), None) => Ok(result),
+        (_, error) => {
+            let msg = error.map_or_else(|| "unknown error".to_owned(), |e| e.message);
+            eprintln!("error: {}", for_terminal(&msg));
+            Err(Stop::Failed)
+        }
+    }
+}
+
+/// `number`: the page is open for as long as this runs. It types the number, or says what is there until a pairing.
+fn cmd_number(sock_path: &Path, show: bool, typed: Option<(&str, &str)>) -> Result<(), Stop> {
+    let typed = match typed {
+        Some((word, digits)) => {
+            Some((device_id(&all_devices(sock_path)?, "number", word)?, digits))
+        }
+        None => None,
+    };
+    let stream = UnixStream::connect(sock_path).map_err(|_| {
+        eprintln!("deskweaved is not running");
+        Stop::Failed
+    })?;
+    // `type` answers after the try and the disk.
+    let _ = stream.set_read_timeout(Some(SEND_TIMEOUT));
+    let mut conn = BufReader::new(stream);
+    ask(&mut conn, &json!({ "do": "open", "show": show }))?;
+    if let Some((id, digits)) = typed {
+        ask(
+            &mut conn,
+            &json!({ "do": "type", "id": id, "number": digits }),
+        )?;
+        let choices = choices(&all_devices(sock_path)?, &id);
+        println!("{}", choices.unwrap_or_else(|| "paired".to_owned()));
+        return Ok(());
+    }
+    let paired = |now: &Value| {
+        now["devices"]
+            .as_array()
+            .map(|d| d.iter().filter(|d| d["paired"] == true).count())
+    };
+    let (mut said, mut before) = (String::new(), None);
+    loop {
+        let now = ask(&mut conn, &json!({}))?;
+        let count = paired(&now);
+        if before.is_some_and(|before| count > before) {
+            println!("paired");
+            return Ok(());
+        }
+        before = Some(count);
+        let number = &now["number"];
+        let from = number["from"].as_array().and_then(|from| from.first());
+        let say = match (number["shows"].as_str(), number["stopped"].as_str(), from) {
+            (Some(digits), _, _) => format!("number {digits}"),
+            (_, Some("here"), _) => {
+                "three wrong ones; for a new number:  deskweave number new".to_owned()
+            }
+            (_, Some(_), _) => "the other computer needs a new number".to_owned(),
+            (_, _, Some(id)) => format!(
+                "type what it shows:  deskweave number {} <number>",
+                id.as_str().unwrap_or("")
+            ),
+            _ => "waiting for another computer with the page open".to_owned(),
+        };
+        if say != said {
+            println!("{say}");
+            said = say;
+        }
+        thread::sleep(PROGRESS_INTERVAL);
+    }
+}
+
 fn print_json(val: &Value) -> Result<(), Stop> {
     match serde_json::to_string(val) {
         Ok(line) => {
@@ -499,6 +591,10 @@ fn cmd_devices(sock_path: &Path, json_out: bool) -> Result<(), Stop> {
             // The other device shows it no more.
             "accepted_by_peer" => {
                 println!("  If the code was the same there, type:  deskweave accept {code}");
+            }
+            // It knows the number.
+            "not_paired" if dev.get("ready").is_some() => {
+                println!("  to pair, type on both:  deskweave number");
             }
             "not_paired" if connected => {
                 let start = id.get(..8).unwrap_or(id);
@@ -1254,6 +1350,12 @@ fn run() -> Result<(), Stop> {
             println!("announced to {n} address(es)");
             Ok(())
         }
+        ["number"] => cmd_number(&sock_path()?, false, None),
+        ["number", "show"] => cmd_number(&sock_path()?, true, None),
+        ["number", "new"] => {
+            call_daemon(&sock_path()?, "number", &json!({ "do": "new" })).map(drop)
+        }
+        ["number", word, digits] => cmd_number(&sock_path()?, false, Some((word, digits))),
         ["pair" | "accept" | "reject" | "unpair" | "ping"] => missing_arg(),
         [
             cmd @ ("pair" | "accept" | "reject" | "unpair" | "ping"),

@@ -20,22 +20,22 @@ Between two computers with Weave there is no request and no yes any more: typing
 
 **Only while the page is open.** A computer takes part only while its app has the page open (`number open`, held by that control connection; it ends with the connection). It tells each computer it is linked with but not paired: `deskweave.number.ready { state }`, and again when it changes.
 
-**Who shows it.** Of those that are ready and that it sees, the one with the greatest ID shows the number. "Show it here" makes this computer show it, the others then type. One that has shown it for "Show it here" stays with that until its page closes. "Show it here" is always there while this computer types. If several show one, the person says which: a number is tried with that one only, never with all, so that many computers cannot make many guesses. A computer that was put aside with "Not this one" counts as not there, on this computer, until the page closes; it hears `away`, so it goes back to looking by itself.
+**Who shows it.** Of those that are ready and that it sees, the one with the greatest ID shows the number. "Show it here" makes this computer show it, the others then type. One that has shown it for "Show it here" stays with that until its page closes. "Show it here" is always there while this computer types. If several show one, the person says which: a number is tried with that one only, never with all, so that many computers cannot make many guesses. A computer that was put aside with "Not this one" counts as not there, on this computer, until the page closes; it hears `away`, so it goes back to looking by itself. In `devices` it is not `ready` again until it has said `away` itself or its link has ended, so it is not offered again right after.
 
-**One number for the whole screen**, made by the system's random generator, 0000 to 9999, each as likely. It is good for one try only: after a try, right or wrong, there is another one. Only one try at a time; a second one hears `busy`, and that changes nothing for the first. After three wrong ones, whoever made them, no number is shown and none is taken until the person presses "New number". For 10 minutes after such a stop each "New number" is good for one try only. This is counted in the service; closing the page or the app does not start it anew, a pairing does.
+**One number for the whole screen**, made by the system's random generator, 0000 to 9999, each as likely. It is good for one try only: after a try, right or wrong, there is another one. Only one try at a time; a second one hears `busy`, and that changes nothing for the first. After three wrong ones, whoever made them, no number is shown and none is taken until the person presses "New number". For 10 minutes after such a stop each "New number" is good for one try only. This is counted in the service; closing the page or the app does not start it anew, a pairing does. The one that types counts its own three wrong ones too (those after its `answer`): then it says `stopped` with the ID of the other one, as if that one had stopped, and takes no `type` until its page opens anew or the other one goes from `stopped` to showing again, which is "New number" there. One `type` is exactly one `try`: the service never repeats it, also not after a broken connection. The app may repeat it only after `busy`, as then no try was made.
 
 **Every try counts** from the moment `go` is sent: any end other than `paired` is a wrong one and makes a new number, whether by `end` with any reason, by time, by a broken connection or because a page was closed on either side.
 
-**The check.** Neither side ever sends the number, or anything from which it can be worked out, also not after a wrong try. This is what a PAKE is for: both sides work out the same secret only if they have the same number, and one try tells an attacker no more than whether ONE number was right. We take **CPace** as the CFRG of the IRTF describes it, with `ristretto255` and SHA-512, over the TLS connection that is there already.
+**The check.** Neither side ever sends the number, or anything from which it can be worked out, also not after a wrong try. This is what a PAKE is for: both sides work out the same secret only if they have the same number, and one try tells an attacker no more than whether ONE number was right. We take **CPace** as draft-irtf-cfrg-cpace-21 of the CFRG of the IRTF describes it, with `ristretto255` and SHA-512, in the initiator/responder form (`transcript_ir`, not `oc`), over the TLS connection that is there already. A, the initiator, is the one that SHOWS: its point goes first.
 
-- `curve25519-dalek` does the arithmetic (`ristretto255` only); SHA-512, HMAC and random bytes come from `ring`. What is ours are the few lines of CPace between them, in a file of their own, checked with the test vectors of the document.
-- The password is the four digits. The session is the 32 random bytes of the one that types, then those of the one that shows. The channel is the text `weave number 1`, the public key (SPKI) of the one that shows, and that of the one that types. Lengths in front as the document does it. Two equal keys end the try before it begins.
+- `curve25519-dalek` 5.1.1, without its default features and with `zeroize`, does the arithmetic (`ristretto255` only); SHA-512, HMAC and random bytes come from `ring`. What is ours are the few lines of CPace between them, in a file of their own, checked with the test vectors of the document.
+- The password is the four digits as ASCII, with leading zeros. The session is the 32 random bytes of the one that types, then those of the one that shows, 64 raw bytes. The channel is `lv_cat` of the text `weave number 1`, the public key (SPKI) of the one that shows, and that of the one that types. Lengths in LEB128, as the document does it. ADa and ADb are empty. A scalar is 32 random bytes with the top 4 bits cleared (8.3). Two equal keys, or two equal random values, end the try before it begins.
 - Four packets:
   1. `try`: the one that types sends its random bytes.
   2. `go`: the one that shows sends its random bytes and its point.
-  3. `answer`: the one that types sends its point and a proof, HMAC-SHA-256 with a key from the secret, over its role and all that was sent.
+  3. `answer`: the one that types sends its point and a proof, as section 10.4 has it: `mac_key = SHA-512("CPaceMac" || sid || ISK)`, and the proof is HMAC-SHA-256 over `lv_cat(own point, "")`.
   4. The one that shows compares the proof. If it is right, it saves and sends `end` with `paired` and its own proof. The one that types saves only after comparing that one.
-- A point that is not one, or the neutral one, ends the try. All values are compared in constant time, and wiped after use where the library can do it.
+- If K is the neutral element, the try ends; that covers a point that is not one, and the neutral one. Two equal points end it, too. All values are compared in constant time, and wiped after use where the library can do it.
 - If saving fails on one side, it says so and the pairing ends on both. Who believes alone that both are paired hears `pair: false`, as today.
 - The public keys are those of the TLS connection. Somebody in between has other keys, so another secret on each side.
 - A try has 10 s in all.
@@ -61,11 +61,11 @@ All but `away` count as ready. One that is `stopped` still counts as the one tha
 
 | `do` | Also | What |
 |---|---|---|
-| `open` | | the page is open; for as long as this connection lives |
+| `open` | [`show`] | the page is open; for as long as this connection lives, which then has no time limit. `show: true` is "Show it here" in the same step, so that the other one does not show a number for a moment |
 | `close` | | |
 | `show` | | "Show it here" |
 | `new` | | "New number" after three wrong ones |
-| `type` | `id`, `number` | answers when the try is over: `paired`, or refused with `wrong`, `busy`, `gone`, `closed` |
+| `type` | `id`, `number` | answers when the try is over: `paired`, or refused with `wrong`, `busy`, `gone`, `closed`, `stopped` (three wrong ones typed here) or `not_saved` |
 | `aside` | `id` | "Not this one" |
 
 `devices` gets `number`: `null` while the page is closed, else `{ "shows": "4827" or null, "wrong": 0..3, "stopped": null, "here" or an id, "from": [ids of those that show one] }`. Each device that is linked and not paired says whether it is `ready` (yes or no), also while the page is closed here: "Your desk" offers it, no more. The number is never in a log, and never in the answer to anybody but the program of this user, as everything on this socket.
