@@ -300,9 +300,14 @@ if [[ -z "$KIND" ]]; then
     kvm_id="$(its kvm device)"
     driving_id="$(its driving device)"
     cli driving connect "127.0.0.1:${port}" >/dev/null
-    wait_for "the link" cli driving pair "$kvm_id"
-    wait_for "the pairing request" cli kvm accept "$driving_id"
-    wait_for "the pairing" cli driving allow "$kvm_id" control
+    # `driving` shows the number while this runs, and `kvm` types it.
+    cli driving number show > "${TMP}/number" 2>&1 &
+    shows=$!
+    number_of() { sed -n 's/^number \([0-9]\{4\}\)$/\1/p' "${TMP}/number" | head -1 | grep .; }
+    wait_for "the number" number_of
+    wait_for "the pairing" cli kvm number "$driving_id" "$(number_of)"
+    kill "$shows" 2>/dev/null || true
+    wait_for "the pairing there" cli driving allow "$kvm_id" control
     cli kvm allow "$driving_id" be-controlled >/dev/null
     sleep 1  # each change ends the link, and a second one within 0.5 s is refused
     cli driving connect "127.0.0.1:${port}" >/dev/null
