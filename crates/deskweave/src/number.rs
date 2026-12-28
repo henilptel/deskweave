@@ -280,6 +280,12 @@ impl Number {
         Some(peer.state != State::Away && !peer.hidden)
     }
 
+    /// All that `devices` shows of it.
+    pub fn seen(&self) -> (Value, Vec<Option<bool>>) {
+        let ready = self.peers.iter().map(|p| self.is_ready(&p.id));
+        (self.view(), ready.collect())
+    }
+
     /// `number` in `devices`.
     pub fn view(&self) -> Value {
         if !self.is_open() {

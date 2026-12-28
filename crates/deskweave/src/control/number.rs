@@ -95,8 +95,6 @@ async fn type_number(req: &ipc::Request, app: &AppState, id: &str) -> Result<Val
         let key = entry
             .map(|d| tls::cert_spki_der(&d.cert_der))
             .ok_or_else(|| refuse("gone"))?;
-        let (tx, answered) = oneshot::channel();
-        registry.number_answer = Some(tx);
         let mut refused = None;
         registry.number_do(|n| {
             let tried = n.type_number(id, number, &key, Instant::now());
@@ -106,9 +104,11 @@ async fn type_number(req: &ipc::Request, app: &AppState, id: &str) -> Result<Val
             })
         });
         if let Some(why) = refused {
-            registry.number_answer = None;
             return Err(refuse(why));
         }
+        // Only now: a `type` during another try must not take away the answer of that one.
+        let (tx, answered) = oneshot::channel();
+        registry.number_answer = Some(tx);
         answered
     };
     match answered.await {

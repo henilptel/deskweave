@@ -1447,6 +1447,7 @@ impl Registry {
                 first = Some(first.map_or(ends, |first: Instant| first.min(ends)));
             } else {
                 self.number_apply(fx);
+                self.changes.mark(changes::DEVICES);
             }
         }
         first
@@ -1486,13 +1487,16 @@ impl Registry {
                 }
             }
         }
-        self.changes.mark(changes::DEVICES);
     }
 
     /// Gives the machine of the number something to do. The timer hears of a try that begins.
     pub fn number_do(&mut self, what: impl FnOnce(&mut Number) -> Vec<number::Do>) {
-        let had = self.number.ends();
+        let (had, seen) = (self.number.ends(), self.number.seen());
         let fx = what(&mut self.number);
+        // A device that repeats itself wakes nobody.
+        if !fx.is_empty() || self.number.seen() != seen {
+            self.changes.mark(changes::DEVICES);
+        }
         self.number_apply(fx);
         if had.is_none() && self.number.ends().is_some() {
             self.pair_timer.notify_one();

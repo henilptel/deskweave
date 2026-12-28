@@ -234,7 +234,12 @@ impl Knowing {
         for effect in fx {
             match effect {
                 Do::Send(_, packet) => self.peer.send(&packet),
-                Do::Paired { .. } => self.paired = true,
+                Do::Paired { end, .. } => {
+                    self.paired = true;
+                    if let Some(end) = end {
+                        self.peer.send(&end);
+                    }
+                }
                 Do::Answer(answer) => self.answers.push(answer),
             }
         }
@@ -344,14 +349,8 @@ fn every_kind_of_end_after_go_counts() {
             packet(number::TRY, json!({ "random": "1".repeat(64) })),
         ),
         ("an end without a reason", packet(number::END, json!({}))),
-        // Longer than 512 bytes: its body is not read.
-        (
-            "too long",
-            packet(
-                number::ANSWER,
-                json!({ "point": "0".repeat(64), "more": "x".repeat(600) }),
-            ),
-        ),
+        // The right answer, but longer than 512 bytes: its body is not read.
+        ("too long", packet(number::ANSWER, json!({}))),
     ];
     let mut expected = 0;
     for (what, end) in ends {
@@ -359,6 +358,13 @@ fn every_kind_of_end_after_go_counts() {
         peer.type_number(&number);
         let answer = peer.hold(number::GO);
         assert_eq!(answer.len(), 1, "{what}");
+        let end = if what == "too long" {
+            let mut long = answer[0].clone();
+            long.body.insert("more".to_owned(), json!("x".repeat(600)));
+            long
+        } else {
+            end
+        };
         peer.peer.send(&end);
         expected += 1;
         wait_until(what, || wrong_ones(&daemon) == expected);
@@ -465,4 +471,45 @@ fn two_services_pair_with_the_helper_of_the_tests() {
     connect(&a, &b);
     pair_by_number(&a, &b);
     assert!(is_paired(&a, &b.device_id) && is_paired(&b, &a.device_id));
+}
+
+#[test]
+fn a_second_type_hears_busy_and_the_first_one_still_gets_its_answer() {
+    let daemon = start("Alpha");
+    let _page = daemon.number_page(false);
+    let mut peer = knowing(&daemon, "c");
+    let fx = peer.machine.show();
+    peer.carry(fx);
+    let number = peer.machine.view()["shows"]
+        .as_str()
+        .expect("shown")
+        .to_owned();
+    wait_until("it shows there", || {
+        daemon.number()["from"] == json!([peer.peer.id])
+    });
+    until_some("the service types", || {
+        let packets = peer.peer.packets.lock().expect("packets");
+        let types =
+            |p: &Packet| p.packet_type == number::READY && p.body_str("state") == Some("types");
+        packets.iter().any(types).then_some(())
+    });
+    peer.take();
+    let first = daemon.ipc_ask(
+        "number",
+        json!({ "do": "type", "id": peer.peer.id, "number": number }),
+    );
+    let go = peer.hold(number::TRY);
+    let second = type_on(&daemon, &peer.peer.id, &number);
+    assert_eq!(why(&second).as_deref(), Some("busy"), "{second:?}");
+    for packet in go {
+        peer.peer.send(&packet);
+    }
+    peer.until(number::ANSWER);
+    assert!(peer.paired);
+    let mut line = Vec::new();
+    std::io::BufRead::read_until(&mut std::io::BufReader::new(first), b'\n', &mut line)
+        .expect("its answer");
+    let first = deskweave_core::ipc::decode_response(&line).expect("decode");
+    assert!(first.ok, "{first:?}");
+    assert!(is_paired(&daemon, &peer.peer.id));
 }
