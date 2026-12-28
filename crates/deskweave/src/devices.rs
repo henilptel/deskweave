@@ -212,6 +212,16 @@ pub struct DeviceEntry {
     /// What the pop-ups about who goes and is back have told.
     #[cfg(all(feature = "icon", not(target_os = "macos")))]
     pub arrival: Option<crate::arrivals::Known>,
+    /// It was paired by the number, in memory only. Gone with the pairing.
+    pub numbered: Option<Numbered>,
+}
+
+/// A pairing that came by the number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Numbered {
+    pub at: Instant,
+    /// The number was typed on this computer, and shown on the other one.
+    pub typed_here: bool,
 }
 
 impl DeviceEntry {
@@ -240,6 +250,7 @@ impl DeviceEntry {
             followed: None,
             #[cfg(all(feature = "icon", not(target_os = "macos")))]
             arrival: None,
+            numbered: None,
         }
     }
 
@@ -327,6 +338,8 @@ pub struct Registry {
     paired_tx: Option<UnboundedSender<NewPairing>>,
     /// The number of each of them that still counts: a device can be unpaired and paired again meanwhile.
     new_pairings: FewMap<String, u64>,
+    /// Gets each pairing by the number once it is saved.
+    numbered_tx: Option<UnboundedSender<(String, Numbered)>>,
     /// Gets each paired device that has ended its link, and where it was.
     ended_tx: Option<UnboundedSender<(String, SocketAddr, bool)>>,
     pub udp_ip_limiter: RateLimiter<IpAddr>,
@@ -399,6 +412,7 @@ impl Registry {
             pair_timer: Rc::default(),
             paired_tx: None,
             new_pairings: FewMap::default(),
+            numbered_tx: None,
             ended_tx: None,
             udp_ip_limiter: RateLimiter::new(),
             tcp_ip_limiter: RateLimiter::new(),
@@ -553,6 +567,10 @@ impl Registry {
                 content: text.to_owned(),
             });
         }
+    }
+
+    pub fn set_numbered_tx(&mut self, tx: UnboundedSender<(String, Numbered)>) {
+        self.numbered_tx = Some(tx);
     }
 
     pub fn set_ended_tx(&mut self, tx: UnboundedSender<(String, SocketAddr, bool)>) {
@@ -1022,6 +1040,7 @@ impl Registry {
                 PairEffect::RemoveTrust => {
                     if let Some(entry) = self.devices.get_mut(device_id) {
                         entry.paired = false;
+                        entry.numbered = None;
                         if let Some(ref mut link) = entry.link {
                             link.listed = None;
                             link.may_drive = None;
@@ -1308,7 +1327,11 @@ impl Registry {
             drop(self.apply_effects(device_id, no.unwrap_or_default()));
             return;
         }
-        let link = self.devices.get(device_id).and_then(|d| d.link.as_ref());
+        let device = self.devices.get(device_id);
+        if let (Some(numbered), Some(tx)) = (device.and_then(|d| d.numbered), &self.numbered_tx) {
+            let _ = tx.send((device_id.to_owned(), numbered));
+        }
+        let link = device.and_then(|d| d.link.as_ref());
         if let (Some(yes), Some(link)) = (our_yes, link) {
             let _ = link.tx.send(LinkMsg::Send(yes));
         }
@@ -1609,6 +1632,32 @@ mod tests {
         registry.is_saved(ID, second, second_yes, true);
         let sent = probe.link.try_recv().expect("our yes");
         assert!(matches!(sent, LinkMsg::Send(p) if p.packet_type == packet::TYPE_PAIR));
+    }
+
+    #[test]
+    fn a_pairing_by_the_number_is_told_once_it_is_saved() {
+        let mut probe = Probe::new(&[]);
+        let registry = &mut probe.registry;
+        let (tx, mut new) = unbounded_channel();
+        registry.paired_tx = Some(tx);
+        let (tx, mut told) = unbounded_channel();
+        registry.set_numbered_tx(tx);
+        let numbered = Numbered {
+            at: Instant::now(),
+            typed_here: true,
+        };
+        for is_saved in [false, true] {
+            drop(registry.apply_effects(ID, vec![PairEffect::RemoveTrust]));
+            drop(registry.apply_effects(ID, vec![PairEffect::SaveTrust]));
+            registry.devices.get_mut(ID).expect("listed").numbered = Some(numbered);
+            let pairing: NewPairing = new.try_recv().expect("a pairing");
+            registry.is_saved(ID, pairing.number, None, is_saved);
+            let heard = told.try_recv().ok();
+            assert_eq!(heard, is_saved.then(|| (ID.to_owned(), numbered)));
+        }
+        // Unpaired, it is forgotten.
+        drop(registry.apply_effects(ID, vec![PairEffect::RemoveTrust]));
+        assert_eq!(registry.devices[ID].numbered, None);
     }
 
     #[test]
