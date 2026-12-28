@@ -803,12 +803,12 @@ impl Registry {
             is_paired
         );
 
-        if !is_paired && names_number {
+        if names_number {
             // A new link is a new connection: a try on the old one is over.
             let now = Instant::now();
             self.number_do(|n| {
                 let mut fx = n.unlinked(&meta.id, now);
-                fx.extend(n.linked(&meta.id));
+                fx.extend(n.linked(&meta.id, is_paired));
                 fx
             });
         }
@@ -1075,6 +1075,11 @@ impl Registry {
                     }
                     self.new_pairings.remove(device_id);
                     saving = Some(self.trust.remove(device_id));
+                    // On the same link it may pair by the number again.
+                    let linked = self.devices.get(device_id);
+                    if linked.is_some_and(|d| d.link.is_some() && d.names_number()) {
+                        self.number_do(|n| n.linked(device_id, false));
+                    }
                     self.unpaired.notify_one();
                     self.take_away(
                         device_id,

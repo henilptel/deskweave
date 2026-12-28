@@ -214,7 +214,7 @@ impl Knowing {
     fn anew(&mut self) {
         let ours = tls::cert_spki_der(&self.peer.cert_der);
         self.machine = Number::new(&self.peer.id, &ours);
-        let fx = self.machine.linked(&self.daemon);
+        let fx = self.machine.linked(&self.daemon, false);
         self.carry(fx);
         let fx = self.machine.open(false);
         self.carry(fx);
@@ -541,4 +541,110 @@ fn one_that_does_not_read_its_answers_is_disconnected() {
     });
     let more = memory("VmHWM:").saturating_sub(before);
     assert!(more < 8_000, "{more} KB more");
+}
+
+/// After an unpairing on the same link the two pair by the number again, and the next link does not end that.
+#[cfg(feature = "clipboard")]
+#[test]
+fn after_an_unpairing_the_number_pairs_again_and_it_holds() {
+    let (a, b) = (start("Alpha"), start("Beta"));
+    connect(&a, &b);
+    pair_by_number(&a, &b);
+    assert!(a.run_cli(&["unpair", &b.device_id]).status.success());
+    wait_until("both unpaired", || {
+        !is_paired(&a, &b.device_id) && !is_paired(&b, &a.device_id)
+    });
+    pair_by_number(&a, &b);
+    // Each change ends the link. An old no must not end the new pairing at the next one.
+    a.choose("allow", &b.device_id, &["clipboard"]);
+    let address = format!("127.0.0.1:{}", b.tcp_port);
+    wait_until("the next link", || {
+        a.run_cli(&["connect", &address]);
+        [(&a, &b), (&b, &a)].iter().all(|(x, y)| {
+            x.find_device(&y.device_id)
+                .is_some_and(|d| d["connected"] == true)
+        })
+    });
+    // The old no would come at once with the link.
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(is_paired(&a, &b.device_id) && is_paired(&b, &a.device_id));
+    assert!(
+        a.find_device(&b.device_id)
+            .expect("listed")
+            .get("why")
+            .is_none()
+    );
+}
+
+/// Saving fails on the one that shows, then on the one that types: each time the pairing ends on both, and on the same link the
+/// number pairs them once the disk is good again.
+#[test]
+fn a_pairing_that_cannot_be_saved_ends_on_both_and_the_number_works_again() {
+    let (a, b) = (start("Alpha"), start("Beta"));
+    connect(&a, &b);
+    let _pages = (a.number_page(true), b.number_page(false));
+    let mend = |d: &DaemonGuard| {
+        let trusted = d.data_dir.join("trusted");
+        std::fs::remove_file(&trusted).expect("the file in its place");
+        std::fs::rename(d.data_dir.join("away"), &trusted).expect("back");
+    };
+    let shows_on_a = || {
+        let number = shown(&a);
+        wait_until("B knows that A shows", || {
+            b.number()["from"] == json!([a.device_id])
+        });
+        number
+    };
+    for broken in [&a, &b] {
+        common::break_trust(broken);
+        let answer = type_on(&b, &a.device_id, &shows_on_a());
+        assert_eq!(why(&answer).as_deref(), Some("not_saved"), "{answer:?}");
+        wait_until("both unpaired", || {
+            !is_paired(&a, &b.device_id) && !is_paired(&b, &a.device_id)
+        });
+        mend(broken);
+    }
+    let answer = type_on(&b, &a.device_id, &shows_on_a());
+    assert!(answer.ok, "{answer:?}");
+    wait_until("both paired", || {
+        a.trusted_path(&b.device_id).exists() && b.trusted_path(&a.device_id).exists()
+    });
+}
+
+/// The disk of the one that shows stands still: its `end` waits for the save, and the one that types gives up first. The end that
+/// comes later pairs nobody, also the second time on the same link.
+#[test]
+fn an_end_after_a_slow_save_pairs_nobody_also_twice_on_one_link() {
+    let disk = common::Gate::new();
+    let a = DaemonGuard::start(DaemonOptions {
+        device_name: Some("Alpha".to_owned()),
+        env: vec![(
+            "DESKWEAVE_TEST_SYNC_GATE",
+            disk.path().to_string_lossy().into_owned(),
+        )],
+        ..DaemonOptions::default()
+    });
+    let b = start("Beta");
+    connect(&a, &b);
+    let _pages = (a.number_page(true), b.number_page(false));
+    for round in 0..2 {
+        let number = shown(&a);
+        wait_until("B knows that A shows", || {
+            b.number()["from"] == json!([a.device_id])
+        });
+        disk.close();
+        // It waits for the end of its try: 10 s.
+        let typed = b.run_cli(&["number", &a.device_id, &number]);
+        assert!(!typed.status.success(), "{round}: {typed:?}");
+        assert!(
+            !is_paired(&b, &a.device_id),
+            "{round}: no end before the save"
+        );
+        disk.open();
+        wait_until("nobody is paired", || {
+            !is_paired(&a, &b.device_id)
+                && !a.trusted_path(&b.device_id).exists()
+                && !is_paired(&b, &a.device_id)
+        });
+    }
 }

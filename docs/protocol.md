@@ -161,8 +161,11 @@ Every try counts from the moment `go` is sent: any end other than `paired` is a 
 time (10 s in all), by a broken connection, or because a page was closed or the other one was put aside. After three wrong
 ones no number is shown and none is taken until "New number"; for 10 minutes after such a stop each "New number" is good
 for one try only. The one that types counts its own three wrong ones too (after its `answer` went out), and is stopped
-until its page opens anew or the other one goes from `stopped` to showing again. Only a pairing starts the counts anew;
-closing the page does not.
+until its page opens anew or the other one goes from `stopped` to showing again. Only a pairing starts the counts anew; closing the page does not.
+
+**When a pairing ends while the link lives** (it is unpaired, its saving fails, or one that believes alone hears `pair: false`),
+both take part in the number again at once, on the same link. What a paired device told about its page is kept meanwhile.
+An `end` with `paired` that belongs to no try, from a device that is not paired here, is answered with `pair: false`.
 
 **The check** is CPace as draft-irtf-cfrg-cpace-21 describes it, with ristretto255 and SHA-512, in the initiator/responder
 form (`transcript_ir`, not `transcript_oc`). A, the initiator, is the one that shows: its point goes first.

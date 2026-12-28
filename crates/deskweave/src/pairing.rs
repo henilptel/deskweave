@@ -271,6 +271,8 @@ impl PairingMachine {
         self.state = PairState::Paired;
         self.verification = None;
         vec![
+            // A no for an earlier pairing is over: it would end this one at the next link.
+            PairEffect::StartTimer,
             PairEffect::SaveTrust,
             PairEffect::ClearFailures,
             PairEffect::LogInfo(format!(

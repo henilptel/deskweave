@@ -94,6 +94,8 @@ struct Peer {
     state: State,
     /// Not offered either, until it says `away` or its link ends.
     hidden: bool,
+    /// It takes part only while not paired. What it tells is kept: a pairing can end while the link lives.
+    paired: bool,
 }
 
 enum Step {
@@ -130,7 +132,7 @@ pub struct Number {
     /// Our wrong tries as the one that types, and with whom the last one was.
     typed_wrong: u8,
     typed_with: Option<String>,
-    /// Linked, not paired, and they name the number.
+    /// Linked, and they name the number.
     peers: Vec<Peer>,
     /// "Not this one", until the page here closes: also after a new link.
     aside: Vec<String>,
@@ -238,7 +240,7 @@ impl Number {
     fn ready(&self) -> impl Iterator<Item = &Peer> {
         self.peers
             .iter()
-            .filter(|p| !self.aside.contains(&p.id) && p.state != State::Away)
+            .filter(|p| !p.paired && !self.aside.contains(&p.id) && p.state != State::Away)
     }
 
     fn state(&self) -> State {
@@ -266,7 +268,8 @@ impl Number {
         }
         if state != self.told {
             self.told = state;
-            for peer in self.peers.iter().filter(|p| !self.aside.contains(&p.id)) {
+            let hears = |p: &&Peer| !p.paired && !self.aside.contains(&p.id);
+            for peer in self.peers.iter().filter(hears) {
                 out.push(Do::Send(peer.id.clone(), ready(state)));
             }
         }
@@ -279,7 +282,7 @@ impl Number {
 
     /// For `devices`: whether this device has its page open, if it takes part.
     pub fn is_ready(&self, id: &str) -> Option<bool> {
-        let peer = self.peers.iter().find(|p| p.id == id)?;
+        let peer = self.peers.iter().find(|p| p.id == id && !p.paired)?;
         Some(peer.state != State::Away && !peer.hidden)
     }
 
@@ -431,25 +434,27 @@ impl Number {
         Ok(vec![Do::Send(id.to_owned(), body)])
     }
 
-    /// A device links, not paired, and names the number.
-    pub fn linked(&mut self, id: &str) -> Vec<Do> {
+    /// A device that names the number links, or its pairing ends while it is linked.
+    pub fn linked(&mut self, id: &str, paired: bool) -> Vec<Do> {
         let mut out = Vec::new();
-        if !self.peers.iter().any(|p| p.id == id) {
-            self.peers.push(Peer {
+        match self.peers.iter_mut().find(|p| p.id == id) {
+            Some(peer) => peer.paired = paired,
+            None => self.peers.push(Peer {
                 id: id.to_owned(),
                 state: State::Away,
                 hidden: false,
-            });
+                paired,
+            }),
         }
         let is_aside = self.aside.iter().any(|aside| aside == id);
-        if self.told != State::Away && !is_aside {
+        if self.told != State::Away && !is_aside && !paired {
             out.push(Do::Send(id.to_owned(), ready(self.told)));
         }
         self.settle(&mut out);
         out
     }
 
-    /// Its link ended, or it is paired now.
+    /// Its link ended.
     pub fn unlinked(&mut self, id: &str, now: Instant) -> Vec<Do> {
         let mut out = Vec::new();
         if self.running.as_ref().is_some_and(|t| t.peer == id) {
@@ -502,9 +507,11 @@ impl Number {
     fn paired(&mut self, id: &str, typed_here: bool, end: Option<Packet>, out: &mut Vec<Do>) {
         self.running = None;
         (self.wrong, self.may, self.stopped_at) = (0, TRIES, None);
-        (self.typed_wrong, self.typed_with) = (0, None);
         self.shown = None;
-        self.peers.retain(|p| p.id != id);
+        (self.typed_wrong, self.typed_with) = (0, None);
+        for peer in &mut self.peers {
+            peer.paired |= peer.id == id;
+        }
         out.push(Do::Paired {
             id: id.to_owned(),
             typed_here,
@@ -544,6 +551,13 @@ impl Number {
             TRY if is_its_try => self.fail(now, &mut out),
             TRY if self.running.is_some() => out.push(Do::Send(id.to_owned(), end("busy", None))),
             TRY => self.start(at, packet, their_key, now, &mut out),
+            // It believes alone that both are paired: its `end` came after the try was over here.
+            END if !is_its_try
+                && !self.peers[at].paired
+                && packet.body_str("why") == Some("paired") =>
+            {
+                out.push(Do::Send(id.to_owned(), Packet::pair_reject()));
+            }
             _ if !is_its_try => {}
             END if let Some(why) = ENDS.iter().find(|why| packet.body_str("why") == Some(why)) => {
                 self.end_try(why, now, &mut out);
@@ -565,7 +579,7 @@ impl Number {
         let peer = &self.peers[at];
         let id = peer.id.clone();
         let theirs = bytes(packet, "random");
-        let is_there = !self.aside.contains(&peer.id) && peer.state != State::Away;
+        let is_there = !peer.paired && !self.aside.contains(&peer.id) && peer.state != State::Away;
         let (Some(number), Some(theirs), true) = (self.shown, theirs, is_there) else {
             out.push(Do::Send(id, end("closed", None)));
             return;

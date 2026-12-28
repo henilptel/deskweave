@@ -30,6 +30,9 @@ struct Net {
     /// The keys that each side sees of the other one: somebody in between has its own.
     seen_by_a: &'static [u8],
     seen_by_b: &'static [u8],
+    /// How often each side heard `pair: false`.
+    no_to_a: usize,
+    no_to_b: usize,
 }
 
 impl Net {
@@ -45,10 +48,12 @@ impl Net {
             hold: None,
             seen_by_a: KEY_B,
             seen_by_b: KEY_A,
+            no_to_a: 0,
+            no_to_b: 0,
         };
-        let fx = net.a.linked(B);
+        let fx = net.a.linked(B, false);
         net.by_a(fx);
-        let fx = net.b.linked(A);
+        let fx = net.b.linked(A, false);
         net.by_b(fx);
         let fx = net.a.open(false);
         net.by_a(fx);
@@ -109,6 +114,15 @@ impl Net {
     }
 
     fn pass(&mut self, from_a: bool, packet: Packet) {
+        if packet.packet_type == crate::packet::TYPE_PAIR {
+            assert_eq!(packet.body_bool("pair"), Some(false));
+            *if from_a {
+                &mut self.no_to_b
+            } else {
+                &mut self.no_to_a
+            } += 1;
+            return;
+        }
         let mut kinds = [READY, TRY, GO, ANSWER, END].into_iter();
         let kind = kinds.find(|k| *k == packet.packet_type).expect("ours");
         if self.hold == Some(kind) {
@@ -327,6 +341,7 @@ fn what_is_not_expected_ends_the_try() {
                 // answer went out: the one that shows is paired alone then, and hears `pair: false` as today.
                 let both = kind != GO;
                 assert_eq!(net.is_paired(), (true, both), "{what}");
+                assert_eq!(net.no_to_a, usize::from(!both), "{what}");
                 continue;
             }
             let wrong = match change {
@@ -409,7 +424,7 @@ fn somebody_in_between_with_own_keys_is_never_paired() {
 #[test]
 fn a_second_try_hears_busy_and_changes_nothing_for_the_first() {
     let mut net = Net::new();
-    let fx = net.a.linked(C);
+    let fx = net.a.linked(C, false);
     assert!(fx.iter().any(
         |fx| matches!(fx, Do::Send(id, p) if id == C && p.body_str("state") == Some("shows"))
     ));
@@ -426,6 +441,7 @@ fn a_second_try_hears_busy_and_changes_nothing_for_the_first() {
         id: A.to_owned(),
         state: State::Shows,
         hidden: false,
+        paired: false,
     });
     c.holders = 1;
     let fx = c.type_number(A, number, KEY_A, net.now).expect("a try");
@@ -457,8 +473,8 @@ fn show_it_here_and_not_this_one() {
     // Opened with "Show it here" at once: A never shows.
     let mut a = Number::new(A, KEY_A);
     let mut b = Number::new(B, KEY_B);
-    a.linked(B);
-    b.linked(A);
+    a.linked(B, false);
+    b.linked(A, false);
     for fx in b.open(true) {
         let Do::Send(_, p) = fx else { continue };
         a.packet(B, &p, KEY_B, Instant::now());
@@ -541,8 +557,9 @@ fn an_end_with_a_proof_that_does_not_fit_pairs_nobody() {
         assert!(fx.iter().all(|fx| !matches!(fx, Do::Paired { .. })));
         assert!(net.b.running.is_none());
     }
+    // The right one comes too late: whoever believes alone that both are paired hears no.
     let fx = net.b.packet(A, &end, KEY_A, net.now);
-    assert!(fx.is_empty(), "the try is over");
+    assert!(matches!(&fx[..], [Do::Send(_, p)] if p.body_bool("pair") == Some(false)));
 }
 
 /// "Not this one" holds until the page here closes, also when the device links anew. At most 42 are kept.
@@ -553,7 +570,7 @@ fn not_this_one_holds_over_a_new_link_until_the_page_closes() {
     net.by_a(fx);
     let fx = net.a.unlinked(B, net.now);
     net.by_a(fx);
-    let fx = net.a.linked(B);
+    let fx = net.a.linked(B, false);
     let tells = |fx: &[Do]| {
         let told = fx.iter().filter_map(|fx| match fx {
             Do::Send(_, p) => p.body_str("state").map(str::to_owned),
@@ -579,7 +596,7 @@ fn not_this_one_holds_over_a_new_link_until_the_page_closes() {
 
     for i in 0..50 {
         let id = format!("{i:04}");
-        net.a.linked(&id);
+        net.a.linked(&id, false);
         net.a.aside(&id, net.now);
     }
     assert_eq!(net.a.aside.len(), MAX_ASIDE);
@@ -611,7 +628,7 @@ fn its_own_key_or_one_put_aside_hears_closed() {
 fn a_stopped_one_counts_only_while_nobody_shows() {
     let mut net = Net::new();
     // What B tells C goes nowhere here.
-    drop(net.b.linked(C));
+    drop(net.b.linked(C, false));
     let fx = net
         .b
         .packet(C, &ready(State::Stopped), b"the key of c", net.now);
@@ -621,4 +638,30 @@ fn a_stopped_one_counts_only_while_nobody_shows() {
     let fx = net.b.packet(A, &ready(State::Away), KEY_A, net.now);
     drop(fx);
     assert_eq!(net.b.view()["stopped"], C);
+}
+
+/// A pairing that ends while the link lives: both take part again at once, and the number pairs them anew.
+#[test]
+fn after_a_pairing_has_ended_on_the_link_the_number_pairs_again() {
+    let mut net = Net::new();
+    let number = net.shown();
+    net.types(number).expect("a try");
+    assert_eq!(net.is_paired(), (true, true));
+    assert_eq!(net.a.view()["shows"], Value::Null, "nobody to show it to");
+    // What a paired one tells is kept.
+    let fx = net.b.close(net.now);
+    net.by_b(fx);
+    let fx = net.b.open(false);
+    net.by_b(fx);
+    // Unpaired: the registry tells both.
+    let fx = net.a.linked(B, false);
+    net.by_a(fx);
+    let fx = net.b.linked(A, false);
+    net.by_b(fx);
+    assert_eq!((net.a.told, net.b.told), (State::Shows, State::Types));
+    net.heard_a = Heard::default();
+    net.heard_b = Heard::default();
+    let number = net.shown();
+    net.types(number).expect("a try");
+    assert_eq!(net.is_paired(), (true, true));
 }
