@@ -695,6 +695,8 @@ impl Registry {
         };
         let before = setup.here.replace(is);
         if before != Some(is) {
+            // The same thing the other way is news, too.
+            let before = before.filter(|before| before.way == is.way);
             let on = before.map_or(0, |is| is.on);
             setup.has_more |= is.on & !on != 0;
             self.tell_setup(device, "is", &is.json());
@@ -1364,6 +1366,23 @@ mod tests {
         two.run();
         assert_eq!(two.json(1)["ended"], DONE);
         assert!(two.rights(0).is_empty() && two.rights(1).is_empty());
+    }
+
+    #[cfg(all(feature = "icon", not(target_os = "macos")))]
+    #[test]
+    fn the_other_way_is_told_too() {
+        let mut two = Two::new([QUIET; 2], [&[]; 2]);
+        for (way, says) in [
+            ("from", "Only from here to there: mouse and keyboard."),
+            ("both", "Both share: mouse and keyboard."),
+            ("to", "Only from there to here: mouse and keyboard."),
+        ] {
+            two.choose(0, &["control"], way);
+            let registry = &mut two.0[1].registry;
+            let told = registry.setup_added(false).map(|added| added.1);
+            assert_eq!(told.as_deref(), Some(says));
+            assert!(registry.setup_added(false).is_none(), "once");
+        }
     }
 
     #[test]
