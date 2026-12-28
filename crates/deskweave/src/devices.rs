@@ -215,6 +215,10 @@ pub struct DeviceEntry {
     pub arrival: Option<crate::arrivals::Known>,
     /// It was paired by the number, in memory only. Gone with the pairing.
     pub numbered: Option<Numbered>,
+    /// For ten minutes after that.
+    pub(crate) setup: Option<Box<crate::setup::Setup>>,
+    /// Since when its setup packets are counted, and how many came.
+    pub(crate) setups: Option<(Instant, u8)>,
 }
 
 /// A pairing that came by the number.
@@ -252,6 +256,8 @@ impl DeviceEntry {
             #[cfg(all(feature = "icon", not(target_os = "macos")))]
             arrival: None,
             numbered: None,
+            setup: None,
+            setups: None,
         }
     }
 
@@ -339,6 +345,8 @@ pub struct Registry {
     pub coloured: Rc<Notify>,
     /// Told when the place of a device may have to follow what it told.
     pub placed: Rc<Notify>,
+    /// Told when there is something to do for an open setup.
+    pub(crate) setup_news: Rc<Notify>,
     /// Told when the time for a yes begins or ends: `end_requests` must run.
     pub pair_timer: Rc<Notify>,
     /// New pairings on their way to the disk, for [`end_pairings`].
@@ -346,7 +354,6 @@ pub struct Registry {
     /// The number of each of them that still counts: a device can be unpaired and paired again meanwhile.
     new_pairings: FewMap<String, u64>,
     /// Gets each pairing by the number once it is saved.
-    numbered_tx: Option<UnboundedSender<(String, Numbered)>>,
     /// Gets each paired device that has ended its link, and where it was.
     ended_tx: Option<UnboundedSender<(String, SocketAddr, bool)>>,
     pub udp_ip_limiter: RateLimiter<IpAddr>,
@@ -420,10 +427,10 @@ impl Registry {
             unpaired: Rc::default(),
             coloured: Rc::default(),
             placed: Rc::default(),
+            setup_news: Rc::default(),
             pair_timer: Rc::default(),
             paired_tx: None,
             new_pairings: FewMap::default(),
-            numbered_tx: None,
             ended_tx: None,
             udp_ip_limiter: RateLimiter::new(),
             tcp_ip_limiter: RateLimiter::new(),
@@ -480,7 +487,9 @@ impl Registry {
         always.contains(&packet_type)
             || packet_type.starts_with(number::PREFIX)
             || device.is_some_and(|device| {
-                packet_type == packet::TYPE_COLOUR || self.features.may_send(device, packet_type)
+                packet_type == packet::TYPE_COLOUR
+                    || packet_type.starts_with(packet::SETUP_PREFIX)
+                    || self.features.may_send(device, packet_type)
             })
     }
 
@@ -581,10 +590,6 @@ impl Registry {
                 content: text.to_owned(),
             });
         }
-    }
-
-    pub fn set_numbered_tx(&mut self, tx: UnboundedSender<(String, Numbered)>) {
-        self.numbered_tx = Some(tx);
     }
 
     pub fn set_ended_tx(&mut self, tx: UnboundedSender<(String, SocketAddr, bool)>) {
@@ -815,6 +820,7 @@ impl Registry {
         if is_paired {
             self.tell_colour(&meta.id);
             self.tell_place(&meta.id);
+            self.tell_setup_again(&meta.id);
             if let Some(ref tx) = self.clipboard_tx {
                 let _ = tx.send(ClipboardEvent::PeerReady(meta.id.clone()));
             }
@@ -1067,7 +1073,7 @@ impl Registry {
                 PairEffect::RemoveTrust => {
                     if let Some(entry) = self.devices.get_mut(device_id) {
                         entry.paired = false;
-                        entry.numbered = None;
+                        (entry.numbered, entry.setup) = (None, None);
                         if let Some(ref mut link) = entry.link {
                             link.listed = None;
                             link.may_drive = None;
@@ -1217,6 +1223,7 @@ impl Registry {
                 }
             }
             packet::TYPE_COLOUR => self.on_colour(device_id, &pkt),
+            other if other.starts_with(packet::SETUP_PREFIX) => self.on_setup(device_id, &pkt),
             // The gate for all that comes in. Also the packets of a feature that we do not have.
             other if !self.may_receive(device_id, other) => {
                 debug!("dropping packet {other} from {device_id}: not allowed");
@@ -1376,12 +1383,13 @@ impl Registry {
             return;
         }
         let device = self.devices.get(device_id);
-        if let (Some(numbered), Some(tx)) = (device.and_then(|d| d.numbered), &self.numbered_tx) {
-            let _ = tx.send((device_id.to_owned(), numbered));
-        }
+        let numbered = device.and_then(|d| d.numbered);
         let link = device.and_then(|d| d.link.as_ref());
         if let (Some(yes), Some(link)) = (our_yes, link) {
             let _ = link.tx.send(LinkMsg::Send(yes));
+        }
+        if let Some(numbered) = numbered {
+            self.begin_setup(device_id, numbered);
         }
         self.tell_colour(device_id);
     }
@@ -1556,6 +1564,7 @@ impl Registry {
             if device.always_sees.is_some() {
                 entry["screenAlways"] = json!(true);
             }
+            entry["setup"] = self.setup_json(d.setup.as_deref());
             entry["pairedAt"] = json!(device.paired_at);
             entry["lastSeen"] = json!(device.last_seen);
         }
@@ -1745,13 +1754,11 @@ mod tests {
     }
 
     #[test]
-    fn a_pairing_by_the_number_is_told_once_it_is_saved() {
+    fn a_pairing_by_the_number_begins_the_setup_once_it_is_saved() {
         let mut probe = Probe::new(&[]);
         let registry = &mut probe.registry;
         let (tx, mut new) = unbounded_channel();
         registry.paired_tx = Some(tx);
-        let (tx, mut told) = unbounded_channel();
-        registry.set_numbered_tx(tx);
         let numbered = Numbered {
             at: Instant::now(),
             typed_here: true,
@@ -1762,12 +1769,13 @@ mod tests {
             registry.devices.get_mut(ID).expect("listed").numbered = Some(numbered);
             let pairing: NewPairing = new.try_recv().expect("a pairing");
             registry.is_saved(ID, pairing.number, None, is_saved);
-            let heard = told.try_recv().ok();
-            assert_eq!(heard, is_saved.then(|| (ID.to_owned(), numbered)));
+            let begins = is_saved && crate::setup::HAS;
+            assert_eq!(registry.devices[ID].setup.is_some(), begins);
         }
         // Unpaired, it is forgotten.
         drop(registry.apply_effects(ID, vec![PairEffect::RemoveTrust]));
         assert_eq!(registry.devices[ID].numbered, None);
+        assert!(registry.devices[ID].setup.is_none());
     }
 
     #[test]
