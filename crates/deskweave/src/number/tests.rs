@@ -853,3 +853,27 @@ fn after_our_proof_busy_or_closed_is_told_as_wrong() {
         assert_eq!(net.b.peers[0].typed_wrong, 0, "{word}");
     }
 }
+
+/// `busy` costs nothing only while nothing that depends on the number has gone out: after a `go` or a proof, a crossing `try`
+/// counts as every other end.
+#[test]
+fn a_crossing_try_after_go_or_a_proof_counts() {
+    // A has sent its `go`; B's answer stays here, and a `try` comes from B instead.
+    let mut net = Net::new();
+    let number = net.shown();
+    net.hold = Some(ANSWER);
+    net.types(number).expect("a try");
+    let asked = made(TRY, &[("random", &"1".repeat(64))]);
+    let fx = net.a.packet(B, &asked, KEY_B, net.now);
+    net.by_a(fx);
+    assert_eq!(net.a.wrong, 1, "A's number is used up");
+    // B has sent its proof; a `try` comes from A instead of the end.
+    let mut net = Net::new();
+    let number = net.shown();
+    net.hold = Some(END);
+    net.types(number).expect("a try");
+    let fx = net.b.packet(A, &asked, KEY_A, net.now);
+    net.by_b(fx);
+    assert_eq!(net.heard_b.answers, [Err("wrong")]);
+    assert_eq!(net.b.peers[0].typed_wrong, 1, "it counts here, too");
+}
