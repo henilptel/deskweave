@@ -10,37 +10,50 @@ Phones have no page in the new walk. What the service can do with a phone stays 
 | 23b | one computer sets up both | service: `setup.rs` |
 | 23c | the ribbons as cloth | a small crate, `crates/deskweave-cloth` |
 | 23d | the pages | app |
+| 23e | the clipboard one way only | service: one right for each direction |
 
 Switches: 23a and 23b belong to what every build has, as pairing does. An administrator who locks a right locks it here, too.
 
 ## 23a: The number
 
-Between two computers with Weave there is no request and no yes any more: typing the number is both. `kdeconnect.pair` stays for everything that does not name `deskweave.number` in its capabilities. A computer that names it never pairs by `kdeconnect.pair`, in both directions; `pair: false` still ends a pairing.
+Between two computers with Weave there is no request and no yes any more: typing the number is both. `kdeconnect.pair` stays for everything that does not name `deskweave.number` in its capabilities. A computer that names it in one of its two lists never pairs by `kdeconnect.pair`, in both directions: a request is answered with `pair: false`, which also still ends a pairing. Neither the app nor a pop-up offers a yes for a request by `kdeconnect.pair` any more, whoever sends it and whatever it says it is; only the command `deskweave` can still give it. So nobody gets around the number by saying less about himself.
 
-**Only while the page is open.** A computer takes part only while its app has the page open (`number open`, held by that control connection; it ends with the connection). It tells each computer it is linked with but not paired: `deskweave.number.ready { ready, shows }`, and again when one of the two changes.
+**Only while the page is open.** A computer takes part only while its app has the page open (`number open`, held by that control connection; it ends with the connection). It tells each computer it is linked with but not paired: `deskweave.number.ready { state }`, and again when it changes.
 
-**Who shows it.** Of those that are ready and that it sees, the one with the greatest ID shows the number. "Show it here" makes this computer show it, the others then type. One that has shown it for "Show it here" stays with that until its page closes. A computer that was put aside with "Not this one" counts as not there, on this computer, until the page closes; it hears `ready: false`, so it goes back to looking by itself.
+**Who shows it.** Of those that are ready and that it sees, the one with the greatest ID shows the number. "Show it here" makes this computer show it, the others then type. One that has shown it for "Show it here" stays with that until its page closes. "Show it here" is always there while this computer types. If several show one, the person says which: a number is tried with that one only, never with all, so that many computers cannot make many guesses. A computer that was put aside with "Not this one" counts as not there, on this computer, until the page closes; it hears `away`, so it goes back to looking by itself.
 
-**One number for the whole screen**, made by the system's random generator, 0000 to 9999, each as likely. It is good for one try only: after a try, right or wrong, there is another one. Only one try at a time; a second one hears `busy`. After three wrong ones in a row, whoever made them, no number is shown and none is taken until the person presses "New number".
+**One number for the whole screen**, made by the system's random generator, 0000 to 9999, each as likely. It is good for one try only: after a try, right or wrong, there is another one. Only one try at a time; a second one hears `busy`, and that changes nothing for the first. After three wrong ones, whoever made them, no number is shown and none is taken until the person presses "New number". For 10 minutes after such a stop each "New number" is good for one try only. This is counted in the service; closing the page or the app does not start it anew, a pairing does.
+
+**Every try counts** from the moment `go` is sent: any end other than `paired` is a wrong one and makes a new number, whether by `end` with any reason, by time, by a broken connection or because a page was closed on either side.
 
 **The check.** Neither side ever sends the number, or anything from which it can be worked out while it still counts. It follows the known way of entering a passkey in Bluetooth LE (Secure Connections, "Passkey Entry"), over the TLS connection that is there already:
 
-- `ctx` = SHA-256 of a fixed text with the version, the public key of the one that shows, the public key of the one that types, and 32 random bytes of each side. Every field with its length in front.
-- The number is 14 bits. For each bit, one after the other: the typing one sends `C = HMAC-SHA-256(key = N, ctx, "types", round, bit)` with fresh 32 random bytes `N`; the showing one answers with its own `C` ("shows"); the typing one opens its `N`; the showing one checks it, and only then opens its own; the typing one checks that. The first thing that does not fit ends the try, on both sides, as wrong.
-- The public keys are those of the TLS connection. Somebody in between has other keys, so another `ctx`, and has to guess each bit before seeing it.
-- After the last bit both are paired and save it. If saving fails on one side, it says so and the pairing ends on both.
-- A try has 10 s in all. A broken connection in the middle counts as a wrong try on the showing side.
-- What is not expected, comes twice or in another order ends the try as wrong. The body of a packet has a fixed greatest size, checked before anything is read.
+- `ctx` = SHA-256 of `weave number 1`, the public key (SPKI) of the one that shows, the public key of the one that types, the 32 random bytes of the one that shows and those of the one that types. Each field has its length in front, four bytes, the greatest first. Two equal keys, or two equal random values, end the try before it begins.
+- The number is 14 bits, the highest first. For each of them, `round` 0 to 13:
+  1. the showing one sends `C = HMAC-SHA-256(key = N, ctx, role, round, bit)` with 32 fresh random bytes `N`; `role` is one byte, 1 shows, 2 types; `round` and `bit` are one byte each;
+  2. the typing one sends its own `C`;
+  3. **the showing one opens first**: it sends its `N`. The typing one works out `C` for the bit that it has itself, with the role of the other one, and compares;
+  4. only if that fits it opens its own `N`, and the showing one checks in the same way.
+
+  The first thing that does not fit ends the try on both sides. Only the side whose number dies with the try may open first: so somebody who only says that it shows a number learns nothing from the one that types, and somebody who only types learns at most one bit of a number that is good for nothing any more.
+- After the last bit the showing one saves and sends `end` with `paired`; the typing one saves when it hears that. If saving fails on one side, it says so and the pairing ends on both. Who believes alone that both are paired hears `pair: false`, as today.
+- The public keys are those of the TLS connection. Somebody in between has other keys, so another `ctx`, and has to say each bit before seeing it.
+- A try has 10 s in all.
+- What is not expected, comes twice or in another order ends the try. All values are exactly 64 small hex characters. A body has at most 512 bytes, checked before it is read. These packets are the only new ones that are taken before a pairing.
+- A number that is not four digits is refused before a try, in the app and in the service.
+- `docs/protocol.md` gets one worked example with all values, and a test that works it out.
+
+The chance of somebody without the number is about 1 in 10,000 for each try, at most 2 in 10,000 for one that stands between both.
 
 HMAC and SHA-256 come from `ring`, compared with `ring::hmac::verify`. No new library.
 
 | Packet | Body |
 |---|---|
-| `deskweave.number.ready` | `ready`: bool, `shows`: bool |
-| `deskweave.number.try` | `random`: 64 hex; from the typing one |
-| `deskweave.number.go` | `random`: 64 hex; from the showing one |
-| `deskweave.number.bit` | `round`: 0..13, `commit`: 64 hex, or `open`: 64 hex |
-| `deskweave.number.end` | `why`: `wrong`, `busy`, `closed`, `not_saved` |
+| `deskweave.number.ready` | `state`: `looks`, `shows`, `types`, `stopped` (after three wrong ones) or `away` |
+| `deskweave.number.try` | `random`; from the typing one |
+| `deskweave.number.go` | `random`; from the showing one |
+| `deskweave.number.bit` | `round`: 0 to 13, and `commit` or `open` |
+| `deskweave.number.end` | `why`: `paired`, `wrong`, `busy`, `closed`, `not_saved` |
 
 **Control socket:** `number` with `do`:
 
@@ -53,21 +66,33 @@ HMAC and SHA-256 come from `ring`, compared with `ring::hmac::verify`. No new li
 | `type` | `id`, `number` | answers when the try is over: `paired`, or refused with `wrong`, `busy`, `gone`, `closed` |
 | `aside` | `id` | "Not this one" |
 
-`devices` gets `number`: `null` while the page is closed, else `{ "shows": "4827" or null, "wrong": 0..3, "from": [ids of those that show one] }`. The number is never in a log, and never in the answer to anybody but the program of this user, as everything on this socket.
+`devices` gets `number`: `null` while the page is closed, else `{ "shows": "4827" or null, "wrong": 0..3, "stopped": null, "here" or an id, "from": [ids of those that show one] }`. Each device that is linked and not paired says whether it is `ready`, also while the page is closed here: "Your desk" offers it, no more. The number is never in a log, and never in the answer to anybody but the program of this user, as everything on this socket.
 
 ## 23b: One computer sets up both
 
 After the number both know that a person sits at both. For the next **10 minutes**, and only after a number, one of them may choose for both. Nothing is on before.
 
-- **Who asks:** the one that typed. "Choose here" on the other one moves it: `deskweave.setup.take`. If both take at the same moment, the greater ID has it. Only the one that has it may send `choice`.
-- **A choice** names things and one way: `control`, `screen`, `clipboard`, `files`; `both`, `to` or `from`, seen from the sender. The other one turns its own rights for this one device on or off to match, saves them, and answers with what is on now, what is locked by its administrator, what it cannot do, and what its system still has to ask. The sender does the same on its side only after that answer, so that never only one side has it.
-- It only changes the rights for the device that asks. It never touches another device, a switch for all, or the screen's "Always": each look still asks.
-- **It ends** with "Done" on either computer, with 10 minutes since the number, with a restart, with unpairing, or when somebody changes a right for that device by hand. After that a `choice` is refused with `over`. Then each side decides for itself again, on the page of the device.
+- **Who asks:** the one that typed. "Choose here" on the other one moves it: `deskweave.setup.take`. If both take at the same moment, the greater ID has it. Only the one that has it may send `choice`. `take` carries `turn`, which counts up, so that a late one changes nothing; the greater ID only decides at the same turn.
+- **A choice** names things and one way: `control`, `screen`, `clipboard`, `files`; `both`, `to` or `from`, seen from the sender: `to` is that the sender controls the other one, sees it, and sends files to it. The other one turns its own rights for this one device on or off to match, saves them, and answers with what is on now, what is locked by its administrator, what it cannot do, and what its system still has to ask. A thing whose question is still to come is in `asks`, not in `on`: its right stays off until `ask`, so that no question comes before its page. A thing of which the chosen way is locked counts as locked. The sender does the same on its side only for what is `on` there, so that never only one side has it.
+- Until 23e, `clipboard` with one way is answered with `cannot`. Both parts come out together.
+- Only these four things, and only for the device that asks. The names of the rights on both sides stand in `docs/protocol.md`, for each thing and each way:
+
+  | | `to`: the sender acts on the other one |
+  |---|---|
+  | `control` | its mouse and keyboard go over |
+  | `screen` | it may ask to see the other one's screen; each look is still a question there |
+  | `clipboard` | what is copied on it arrives at the other one |
+  | `files` | it sends files |
+
+- It never changes another device, a switch for all, a lock of the administrator, "Always" for the screen, the folder for files, a name, a colour or a pairing. The place goes only through its own packet. No packet makes this computer ask its system something: only `setup ask` here does.
+- It goes on without the page, because the person may have closed the app on the one computer while sitting at the other. Then a pop-up says what is shared now.
+- **It ends** with "Done" on either computer, with 10 minutes since the number, with a restart, with unpairing, with another certificate for this ID, or when somebody changes a right for that device by hand. It begins only after a number, never after `kdeconnect.pair`. After its end a `choice` is refused with `over`. Then each side decides for itself again, on the page of the device.
+- A changed right ends the link for a moment. So the one that asks tells everything again at each new link; the same choice twice changes nothing.
 - If the connection breaks it goes on within the 10 minutes when it is back. After them: "Not finished".
 
 | Packet | Body |
 |---|---|
-| `deskweave.setup.take` | |
+| `deskweave.setup.take` | `turn`: number |
 | `deskweave.setup.choice` | `things`: list, `way` |
 | `deskweave.setup.is` | `on`: list, `way`, `locked`: list, `cannot`: list, `asks`: `accessibility`, `controlled`, `controls`, or empty |
 | `deskweave.setup.page` | `page`: `share`, `system`, `place`, `go`, `over`, `back`; from the one that asks, so that the other one shows the page that belongs to it |
@@ -75,7 +100,11 @@ After the number both know that a person sits at both. For the next **10 minutes
 
 `asks` is sent again whenever it changes, so the waiting page goes on by itself. The place uses the packet that is there (`deskweave.kvm.place`). The system is only asked after its page was read: `setup ask` starts it.
 
-**Control socket:** `setup` with `do`: `take`, `choose` (`things`, `way`), `page`, `ask`, `done`, and always `id`. Each device in `devices` gets `setup`: `null`, or `{ "asks_here": bool, "page", "on", "way", "locked", "cannot", "here": …, "there": …, "seconds": left }`.
+The setup packets are listed as the colour is, and taken only from a paired computer.
+
+**Control socket:** `setup` with `do`: `take`, `choose` (`things`, `way`), `page`, `ask`, `done`, and always `id`. Each device in `devices` gets `setup`: `null`, or `{ "asks_here": bool, "page", "on", "way", "locked", "cannot", "here", "there", "seconds": left }`, all seen from the computer that reads it. `here` and `there` are `{ "asks", "desktop": "gnome", "kde" or "other", "refused": bool }`.
+
+**Also:** one saved yes or no, whether the start at login was asked or switched before (`settings`). And one pop-up when the other computer pressed "Done" while the app is not in front here.
 
 **Order:** first everything on the computer that asks, then the other one: the page before the first start (only where the system will ask), looking, the number, what to share, Accessibility on a Mac, the side; then on the other one what its desktop asks, `controlled` before `controls`; then trying it, over and back. Without mouse and keyboard it is finished after what to share. For one computer more, the side is asked on the computer that has the others already.
 
@@ -94,7 +123,7 @@ Both ribbons are worked out from tables and one piece of 52 x 52 in grey, cut in
 
 ## Is it done?
 
-- Two services in the tests: the right number pairs both; a wrong one pairs none and there is a new number; three wrong ones stop it; one that changes a key in between is never paired; each packet twice, missing, in another order, too long; the page closed in the middle; the connection lost at each step.
+- Two services in the tests: the right number pairs both; a wrong one pairs none and there is a new number; three wrong ones stop it, then each press is good for one; every kind of end counts; the one that types opens nothing before the other one was right; somebody in between with own keys is never paired; the way of `kdeconnect.pair` is closed between two that know the number, and for one that hides it there is no yes in the app; each packet twice, missing, in another order, too long; the page closed in the middle; the connection lost at each step.
 - A `choice` without a number before, after 10 minutes, from the one that does not ask, for a locked right: nothing changes.
 - The whole walk in the app with two services, on Linux, Windows and a Mac.
 - Before and after: size of service and app, memory, processor at rest and while the ribbons move.
