@@ -28,6 +28,8 @@ pub const TRY_TIME: Duration = Duration::from_secs(10);
 /// So long after a stop each "New number" is good for one try only.
 const STOP_TIME: Duration = Duration::from_mins(10);
 const TRIES: u8 = 3;
+/// So many may be put aside at once; the oldest goes first.
+const MAX_ASIDE: usize = 42;
 /// The reasons of an `end` other than `paired`.
 const ENDS: [&str; 4] = ["wrong", "busy", "closed", "not_saved"];
 
@@ -90,8 +92,6 @@ struct Peer {
     id: String,
     /// What it told last.
     state: State,
-    /// "Not this one", until the page here closes.
-    aside: bool,
     /// Not offered either, until it says `away` or its link ends.
     hidden: bool,
 }
@@ -132,6 +132,8 @@ pub struct Number {
     typed_with: Option<String>,
     /// Linked, not paired, and they name the number.
     peers: Vec<Peer>,
+    /// "Not this one", until the page here closes: also after a new link.
+    aside: Vec<String>,
     told: State,
     running: Option<Try>,
 }
@@ -218,6 +220,7 @@ impl Number {
             typed_wrong: 0,
             typed_with: None,
             peers: Vec::new(),
+            aside: Vec::new(),
             told: State::Away,
             running: None,
         }
@@ -235,7 +238,7 @@ impl Number {
     fn ready(&self) -> impl Iterator<Item = &Peer> {
         self.peers
             .iter()
-            .filter(|p| !p.aside && p.state != State::Away)
+            .filter(|p| !self.aside.contains(&p.id) && p.state != State::Away)
     }
 
     fn state(&self) -> State {
@@ -263,7 +266,7 @@ impl Number {
         }
         if state != self.told {
             self.told = state;
-            for peer in self.peers.iter().filter(|p| !p.aside) {
+            for peer in self.peers.iter().filter(|p| !self.aside.contains(&p.id)) {
                 out.push(Do::Send(peer.id.clone(), ready(state)));
             }
         }
@@ -335,9 +338,7 @@ impl Number {
         }
         self.pressed = false;
         self.shown = None;
-        for peer in &mut self.peers {
-            peer.aside = false;
-        }
+        self.aside.clear();
         self.settle(&mut out);
         out
     }
@@ -375,7 +376,13 @@ impl Number {
             self.end_try("closed", now, &mut out);
         }
         if let Some(peer) = self.peers.iter_mut().find(|p| p.id == id) {
-            (peer.aside, peer.hidden) = (true, true);
+            peer.hidden = true;
+        }
+        if !self.aside.iter().any(|aside| aside == id) {
+            if self.aside.len() >= MAX_ASIDE {
+                self.aside.remove(0);
+            }
+            self.aside.push(id.to_owned());
         }
         out.push(Do::Send(id.to_owned(), ready(State::Away)));
         self.settle(&mut out);
@@ -427,11 +434,11 @@ impl Number {
             self.peers.push(Peer {
                 id: id.to_owned(),
                 state: State::Away,
-                aside: false,
                 hidden: false,
             });
         }
-        if self.told != State::Away {
+        let is_aside = self.aside.iter().any(|aside| aside == id);
+        if self.told != State::Away && !is_aside {
             out.push(Do::Send(id.to_owned(), ready(self.told)));
         }
         self.settle(&mut out);
@@ -554,7 +561,7 @@ impl Number {
         let peer = &self.peers[at];
         let id = peer.id.clone();
         let theirs = bytes(packet, "random");
-        let is_there = !peer.aside && peer.state != State::Away;
+        let is_there = !self.aside.contains(&peer.id) && peer.state != State::Away;
         let (Some(number), Some(theirs), true) = (self.shown, theirs, is_there) else {
             out.push(Do::Send(id, end("closed", None)));
             return;

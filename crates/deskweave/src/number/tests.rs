@@ -425,7 +425,6 @@ fn a_second_try_hears_busy_and_changes_nothing_for_the_first() {
     c.peers.push(Peer {
         id: A.to_owned(),
         state: State::Shows,
-        aside: false,
         hidden: false,
     });
     c.holders = 1;
@@ -544,4 +543,45 @@ fn an_end_with_a_proof_that_does_not_fit_pairs_nobody() {
     }
     let fx = net.b.packet(A, &end, KEY_A, net.now);
     assert!(fx.is_empty(), "the try is over");
+}
+
+/// "Not this one" holds until the page here closes, also when the device links anew. At most 42 are kept.
+#[test]
+fn not_this_one_holds_over_a_new_link_until_the_page_closes() {
+    let mut net = Net::new();
+    let fx = net.a.aside(B, net.now);
+    net.by_a(fx);
+    let fx = net.a.unlinked(B, net.now);
+    net.by_a(fx);
+    let fx = net.a.linked(B);
+    let tells = |fx: &[Do]| {
+        let told = fx.iter().filter_map(|fx| match fx {
+            Do::Send(_, p) => p.body_str("state").map(str::to_owned),
+            _ => None,
+        });
+        told.collect::<Vec<_>>()
+    };
+    assert!(tells(&fx).iter().all(|state| state == "away"), "{fx:?}");
+    let fx = net.a.packet(B, &ready(State::Types), KEY_B, net.now);
+    net.by_a(fx);
+    assert_eq!(net.a.told, State::Looks, "B does not count");
+    // It believes that A shows, but its try hears `closed` and counts for nobody.
+    net.b.peers[0].state = State::Shows;
+    net.types(1234).expect("a try");
+    assert_eq!(net.heard_b.answers, [Err("closed")]);
+    assert_eq!(net.a.wrong, 0);
+
+    let fx = net.a.close(net.now);
+    net.by_a(fx);
+    let fx = net.a.open(false);
+    net.by_a(fx);
+    assert_eq!(net.a.told, State::Shows, "B counts again");
+
+    for i in 0..50 {
+        let id = format!("{i:04}");
+        net.a.linked(&id);
+        net.a.aside(&id, net.now);
+    }
+    assert_eq!(net.a.aside.len(), MAX_ASIDE);
+    assert_eq!(net.a.aside.last().map(String::as_str), Some("0049"));
 }
