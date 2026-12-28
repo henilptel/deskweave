@@ -102,7 +102,7 @@ fn answer_timeout(cmd: &str) -> Duration {
     // They may have to wait for a sleeping disk, another device, or until everything is closed.
     if matches!(
         cmd,
-        "send" | "files" | "allow" | "deny" | "feature" | "connect" | "pause"
+        "send" | "files" | "allow" | "deny" | "feature" | "connect" | "pause" | "number"
     ) {
         SEND_TIMEOUT
     } else {
@@ -395,15 +395,13 @@ fn cmd_number(sock_path: &Path, show: bool, typed: Option<(&str, &str)>) -> Resu
         eprintln!("deskweaved is not running");
         Stop::Failed
     })?;
-    // `type` answers after the try and the disk.
-    let _ = stream.set_read_timeout(Some(SEND_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let mut conn = BufReader::new(stream);
     ask(&mut conn, &json!({ "do": "open", "show": show }))?;
     if let Some((id, digits)) = typed {
-        ask(
-            &mut conn,
-            &json!({ "do": "type", "id": id, "number": digits }),
-        )?;
+        // On a connection of its own: the end of this one ends the page, and with it the try.
+        let args = json!({ "do": "type", "id": id, "number": digits });
+        call_daemon(sock_path, "number", &args)?;
         let choices = choices(&all_devices(sock_path)?, &id);
         println!("{}", choices.unwrap_or_else(|| "paired".to_owned()));
         return Ok(());
