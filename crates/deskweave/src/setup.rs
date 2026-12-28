@@ -715,20 +715,21 @@ impl Registry {
         setup.map_or(Value::Null, |s| s.json(&self.features, Instant::now()))
     }
 
-    /// The name of a computer that shares more now, and what the two share. Once each time.
+    /// The name of one computer that shares more now, and what the two share. Once each time.
     #[cfg(all(feature = "icon", not(target_os = "macos")))]
-    pub(crate) fn setup_added(&mut self, is_told_anyway: bool) -> Option<(String, String)> {
-        let mut found = None;
-        for (id, entry) in self.devices.iter_mut() {
-            if let Some(setup) = entry.setup.as_deref_mut()
-                && std::mem::take(&mut setup.has_more)
-                && !is_told_anyway
-            {
-                found = Some((id.clone(), setup.words()));
-            }
-        }
-        let (id, words) = found?;
+    pub(crate) fn setup_added(&mut self) -> Option<(String, String)> {
+        let (id, words) = self.devices.iter_mut().find_map(|(id, entry)| {
+            let setup = entry.setup.as_deref_mut()?;
+            std::mem::take(&mut setup.has_more).then(|| (id.clone(), setup.words()))
+        })?;
         Some((self.shown_name(&id)?.to_owned(), words))
+    }
+
+    /// Whether [`Self::setup_added`] has something to say.
+    #[cfg(all(feature = "icon", not(target_os = "macos")))]
+    pub(crate) fn has_setup_news(&self) -> bool {
+        let mut setups = self.devices.values().filter_map(|d| d.setup.as_deref());
+        setups.any(|setup| setup.has_more)
     }
 }
 
@@ -1383,9 +1384,12 @@ mod tests {
         ] {
             two.choose(0, &["control"], way);
             let registry = &mut two.0[1].registry;
-            let told = registry.setup_added(false).map(|added| added.1);
+            let told = registry.setup_added().map(|added| added.1);
             assert_eq!(told.as_deref(), Some(says));
-            assert!(registry.setup_added(false).is_none(), "once");
+            assert!(
+                !registry.has_setup_news() && registry.setup_added().is_none(),
+                "once"
+            );
         }
     }
 
@@ -1428,6 +1432,26 @@ mod tests {
             assert_eq!(two.rights(0), [FILES_SEND]);
             assert_eq!(two.rights(1), [FILES_RECEIVE]);
         }
+    }
+
+    #[cfg(all(feature = "icon", not(target_os = "macos")))]
+    #[test]
+    fn of_two_computers_both_are_told() {
+        let mut two = Two::new([QUIET; 2], [&[]; 2]);
+        let registry = &mut two.0[1].registry;
+        let meta = LinkMeta::example(OTHER, registry.capabilities_for(&[]));
+        registry
+            .add_link(meta, unbounded_channel().0)
+            .expect("accepted");
+        let (at, typed_here) = (Instant::now(), false);
+        registry.begin_setup(OTHER, Numbered { at, typed_here });
+        for device in [OTHER, IDS[0]] {
+            registry.setup(device).expect("open").has_more = true;
+        }
+        for _ in 0..2 {
+            assert!(registry.has_setup_news() && registry.setup_added().is_some());
+        }
+        assert!(!registry.has_setup_news() && registry.setup_added().is_none());
     }
 
     #[test]

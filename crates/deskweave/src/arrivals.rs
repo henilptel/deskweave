@@ -255,6 +255,11 @@ impl Arrivals {
 }
 
 impl Arrivals {
+    /// When the next one may come.
+    pub fn free_at(&self) -> Time {
+        self.last + self.away * 2 / 3
+    }
+
     /// It comes now.
     pub fn say(&mut self, now: Time, news: News) {
         let number = 1 + LAST.fetch_add(1, Relaxed);
@@ -266,11 +271,6 @@ impl Arrivals {
 /// The files have their pop-ups in the same row: one for both, and time to read each.
 #[cfg(feature = "files")]
 impl Arrivals {
-    /// When the next one may come.
-    pub fn free_at(&self) -> Time {
-        self.last + self.away * 2 / 3
-    }
-
     /// The last one was about files, and now a computer has its turn: else who sends all the time keeps that away.
     pub fn is_next(&self, now: Time) -> bool {
         self.was_files && (START..=now).contains(&self.next)

@@ -173,7 +173,10 @@ fn look_who_is_here(app: &AppState, view: Option<&mut icon::View>, away: Duratio
     // Off, too, while everything is. When it is on again, what was before is no news.
     let is_on = app.applied.borrow().arrivals;
     let has_app = app.tray.is_in_front.get() && app.window.borrow().strong_count() > 0;
-    let added = registry.setup_added(has_app || !is_on || view.is_none());
+    if has_app || !is_on || view.is_none() {
+        // Nobody has to say it, or nobody can.
+        while registry.setup_added().is_some() {}
+    }
     if view.is_none() || !is_on {
         (registry.devices.values_mut()).for_each(|device| device.arrival = None);
     }
@@ -198,6 +201,10 @@ fn look_who_is_here(app: &AppState, view: Option<&mut icon::View>, away: Duratio
     let files_first = |_: &str| false;
     let arrivals = arrivals.get_or_insert_with(|| Arrivals::new(away, lost.1));
     let now = arrivals.now();
+    // Of two computers one after the other, with time to read each.
+    let may_say = arrivals.free_at() <= now;
+    let added = may_say.then(|| registry.setup_added()).flatten();
+    let has_news = registry.has_setup_news();
     #[cfg(feature = "files")]
     let is_next = arrivals.is_next(now);
     #[cfg(feature = "files")]
@@ -245,6 +252,10 @@ fn look_who_is_here(app: &AppState, view: Option<&mut icon::View>, away: Duratio
     }
     view.arrivals = arrivals.news.clone();
     view.again = view.again.into_iter().chain(arrivals.next()).min();
+    if has_news {
+        let free = arrivals.at(arrivals.free_at());
+        view.again = view.again.into_iter().chain(free).min();
+    }
     #[cfg(feature = "files")]
     if may_be_more {
         // Another device can have files that nobody has told yet.
