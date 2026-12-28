@@ -634,7 +634,15 @@ async fn nothing_stands_still() {
     let moves = std::env::var("MADE_UP").unwrap_or_else(|_| "scrolling".to_owned());
     let folder = tempfile::tempdir().expect("a folder");
     let (mut show, mut view) = both(&moves, &folder).await;
-    let port = view.port;
+    let mut relay = std::env::var("LINE").ok().map(|line| {
+        std::process::Command::new(std::env::var("PYTHON").unwrap_or("python3".into())).arg(std::env::var("RELAY").expect("a relay")).arg(view.port.to_string()).args(line.split(' '))
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().expect("python")
+    });
+    let port = relay.as_mut().map_or(view.port, |relay| {
+        let mut said = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(relay.stdout.as_mut().expect("its words")), &mut said).expect("a port");
+        said.trim().parse().expect("a port")
+    });
     introduce(&mut show, &mut view, port).await;
     are_connected(&mut show, &mut view).await;
     let begin = Instant::now();
@@ -662,6 +670,7 @@ async fn nothing_stands_still() {
         .filter_map(|line| line.split(' ').nth(1)?.parse::<u64>().ok());
     let mut ages: Vec<_> = ages.collect();
     ages.sort_unstable();
+    if let Some(relay) = &mut relay { drop(relay.stdin.take()); let _ = relay.wait(); }
     println!(
         "{} pictures, age in ms: half {}, 99 of 100 {}, all {}; memory in KiB: {early:?} {late:?}",
         ages.len(),

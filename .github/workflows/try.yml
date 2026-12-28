@@ -1,0 +1,37 @@
+name: try
+on: { push: { branches: ['try/**'] } }
+permissions: { contents: read }
+env:
+  # A cache download can hang. After this time a job goes on without it; the default is 10 minutes.
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+  # Give up on a request that hangs after 10 s and ask again. By default one that finds no DNS server
+  # takes 30 s, and a job on a Mac lost 97 s that way.
+  CARGO_HTTP_TIMEOUT: 10
+  CARGO_NET_RETRY: 10
+  # What works on Windows so far. scripts/ci_plan.py knows which files the others need.
+  WINDOWS_FEATURES: mdns,notifications,icon,files,clipboard,kvm
+jobs:
+  win:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0 }
+      - run: rustup show active-toolchain || rustup show active-toolchain || rustup show active-toolchain
+      - run: Set-NetFirewallProfile -All -NotifyOnListen False
+        shell: pwsh
+      - run: |
+          set +e
+          for v in new old new old; do
+            if [ $v = old ]; then git checkout -q 51558c23 -- crates/deskweave-media/src/pace.rs crates/deskweave-media/src/way.rs; else git checkout -q HEAD -- crates/deskweave-media/src; fi
+            touch crates/deskweave-media/src/main.rs crates/deskweave-media/src/pace.rs crates/deskweave-media/src/way.rs
+            cargo test --release -q --locked -p deskweave-media --test session --no-run --config 'profile.release.package.deskweave-media.debug-assertions=true' --config 'profile.release.package.deskweave.debug-assertions=true'
+            for l in "" "50 20 0 0 290" "50 20 20 5 1500" "20 10 0 0 250"; do for m in typing scrolling; do
+              [ -n "$l" ] && export LINE="$l" || unset LINE
+              echo "== $v, line [$l], $m"
+              MADE_UP=$m LASTS=15 GAP=30 cargo test --release -q --locked -p deskweave-media --test session --config 'profile.release.package.deskweave-media.debug-assertions=true' --config 'profile.release.package.deskweave.debug-assertions=true' -- --ignored nothing_stands --nocapture 2>&1 | grep -E "pictures|relay|panick" | cut -c1-140
+            done; done
+          done
+        if: ${{ !cancelled() }}
+        shell: bash
+        env: { RELAY: "${{ github.workspace }}/relay.py", PYTHON: python }
