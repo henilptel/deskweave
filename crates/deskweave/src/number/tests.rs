@@ -514,6 +514,23 @@ fn of_two_that_press_show_it_here_the_last_one_shows() {
     );
 }
 
+/// Only one that begins to show and that was not put aside takes the press away.
+#[test]
+fn one_put_aside_or_stopped_takes_no_press_away() {
+    let now = Instant::now();
+    let mut a = Number::new(A, KEY_A);
+    a.linked(B, false);
+    a.open(true);
+    a.packet(B, &ready(State::Stopped), KEY_B, now);
+    assert!(a.pressed, "a stopped one shows nothing");
+    a.aside(B, now);
+    a.packet(B, &ready(State::Shows), KEY_B, now);
+    assert!(a.pressed, "it was put aside");
+    a.linked(B, true);
+    a.linked(B, false);
+    assert!(a.pressed, "also when a pairing with it ends");
+}
+
 #[test]
 fn show_it_here_and_not_this_one() {
     // B shows when it is pressed, and A types then.

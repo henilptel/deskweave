@@ -451,7 +451,8 @@ impl Number {
         match self.peers.iter_mut().find(|p| p.id == id) {
             Some(peer) => {
                 // Both can have been pressed while one counted the other as paired.
-                if peer.paired && !paired && peer.state == State::Shows {
+                let is_aside = self.aside.iter().any(|aside| aside == id);
+                if peer.paired && !paired && peer.state == State::Shows && !is_aside {
                     self.pressed = false;
                 }
                 peer.paired = paired;
