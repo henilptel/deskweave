@@ -261,11 +261,17 @@ impl Sync {
         }
     }
 
-    /// What was copied until now goes to nobody any more.
+    /// What was copied until now goes to nobody any more. An older text of a device still does not replace it.
     pub fn forget(&mut self) {
         self.last = None;
         self.last_image = None;
-        self.last_change_ms = 0;
+        self.forget_current();
+    }
+
+    /// Something was copied here that goes to nobody. It is newer than what a device copied before.
+    #[cfg(target_os = "macos")]
+    pub fn skipped(&mut self, now_ms: i64) {
+        self.last_change_ms = now_ms;
         self.forget_current();
     }
 

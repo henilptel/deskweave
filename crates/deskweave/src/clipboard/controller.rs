@@ -345,19 +345,13 @@ impl ClipboardController {
     /// Brings the clipboard to these settings. What is turned off has ended when this returns.
     pub async fn apply(&self, new_cfg: identity::ClipboardConfig, link_ctx: &Rc<LinkContext>) {
         let max_bytes = clipboard::max_image_bytes_from_mb(new_cfg.max_image_mb);
-        let old_cfg = self.cfg.replace(new_cfg);
+        self.cfg.set(new_cfg);
         let hides_passwords = {
             let mut s = self.sync.borrow_mut();
             let hides = s.send_concealed() && !new_cfg.send_concealed;
             s.set_sync(new_cfg.sync());
             s.set_send_concealed(new_cfg.send_concealed);
             s.set_images(new_cfg.images());
-            // What was copied while nobody got it stays here.
-            if new_cfg.send && !old_cfg.send {
-                s.forget();
-            } else if new_cfg.images_send && !old_cfg.images_send {
-                s.forget_image();
-            }
             s.set_max_image_bytes(max_bytes);
             s.notes.clear();
             hides
@@ -375,6 +369,23 @@ impl ClipboardController {
             self.end_transfers().await;
         }
         self.start_backend(link_ctx).await;
+    }
+
+    /// What was copied while nobody got it stays here. In the step in which the gate opens.
+    pub fn begins(&self, old: identity::ClipboardConfig, new: identity::ClipboardConfig) {
+        let (texts, images) = (new.send && !old.send, new.images_send && !old.images_send);
+        if texts {
+            self.forget();
+        } else if images {
+            self.sync.borrow_mut().forget_image();
+        }
+        // On a Mac it can be there, and nobody has looked yet. Without a backend the next one skips it.
+        #[cfg(target_os = "macos")]
+        if self.cmd_tx.borrow().is_some()
+            && (texts && clipboard::macos::skip() || images && clipboard::macos::skip_image())
+        {
+            self.sync.borrow_mut().skipped(packet::now_millis());
+        }
     }
 
     /// What was copied until now goes to nobody any more.
@@ -1008,6 +1019,7 @@ mod tests {
             send: true,
             ..only_takes
         };
+        ctrl.begins(only_takes, both);
         let applied = tokio::task::LocalSet::new();
         applied.run_until(ctrl.apply(both, &ctx)).await;
         assert!(ctrl.sync.borrow().on_link(false).is_none());

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Derived from TwinDesk (GPL-3.0-only) @ 1004343: mac-helper/Sources/macshare-helper/Pasteboard.swift
 
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use log::debug;
@@ -77,19 +77,33 @@ fn tiff_to_png(tiff: &NSData) -> Option<Vec<u8>> {
     Some(png_data.to_vec())
 }
 
+/// The `changeCount` that is known here: what was there when we looked or wrote last. A Mac has only one clipboard.
+static SEEN: AtomicIsize = AtomicIsize::new(0);
+
+/// What is there now counts as seen. Returns whether it was new: nobody looks while no device is connected.
+pub fn skip() -> bool {
+    let count = NSPasteboard::generalPasteboard().changeCount();
+    SEEN.swap(count, Relaxed) != count
+}
+
+/// The same, but not for a text: somebody may get that already.
+pub fn skip_image() -> bool {
+    let pb = NSPasteboard::generalPasteboard();
+    // SAFETY: `NSPasteboardTypeString` is a constant `NSString` defined by AppKit.
+    let text = pb.stringForType(unsafe { NSPasteboardTypeString });
+    text.is_none() && skip()
+}
+
 pub struct MacosBackend {
     image_cfg: SharedImageConfig,
-    last_change_count: isize,
     pub(super) checks: Checks,
 }
 
 impl MacosBackend {
     pub fn open(image_cfg: SharedImageConfig) -> Result<Self, String> {
-        let pb = NSPasteboard::generalPasteboard();
-        let last_change_count = pb.changeCount();
+        skip();
         Ok(Self {
             image_cfg,
-            last_change_count,
             checks: Checks::default(),
         })
     }
@@ -99,13 +113,16 @@ impl MacosBackend {
             self.checks.next().await;
 
             let pb = NSPasteboard::generalPasteboard();
-            if pb.changeCount() == self.last_change_count {
+            if pb.changeCount() == SEEN.load(Relaxed) {
                 self.checks.may_fill(false);
                 continue;
             }
             // Some writers add the mark that a text is secret only after the text, such as `arboard`.
             tokio::time::sleep(MARK_WAIT).await;
             let count = pb.changeCount();
+            if count == SEEN.load(Relaxed) {
+                continue; // it was skipped meanwhile
+            }
 
             let types: Vec<String> = pb
                 .types()
@@ -126,7 +143,7 @@ impl MacosBackend {
             if self.checks.may_fill(types.is_empty()) {
                 continue;
             }
-            self.last_change_count = count;
+            SEEN.store(count, Relaxed);
             if types.is_empty() {
                 return Change::empty();
             }
@@ -199,7 +216,7 @@ impl MacosBackend {
         // SAFETY: `NSPasteboardTypeString` is a constant `NSString` defined by AppKit.
         let string_type = unsafe { NSPasteboardTypeString };
         let _ = pb.setString_forType(&ns_text, string_type);
-        self.last_change_count = pb.changeCount();
+        skip();
     }
 
     pub fn set_image(&mut self, png: &[u8]) {
@@ -209,13 +226,13 @@ impl MacosBackend {
         // SAFETY: `NSPasteboardTypePNG` is a constant `NSString` defined by AppKit.
         let png_type = unsafe { NSPasteboardTypePNG };
         let _ = pb.setData_forType(Some(&ns_data), png_type);
-        self.last_change_count = pb.changeCount();
+        skip();
     }
 
     /// The picture that is there, if nothing has changed since we looked or wrote.
     pub fn read_again(&self) -> Option<Vec<u8>> {
         let pb = NSPasteboard::generalPasteboard();
-        if pb.changeCount() != self.last_change_count {
+        if pb.changeCount() != SEEN.load(Relaxed) {
             return None;
         }
         // SAFETY: `NSPasteboardTypePNG` is a constant `NSString` defined by AppKit.

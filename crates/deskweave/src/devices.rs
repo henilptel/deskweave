@@ -530,10 +530,12 @@ impl Registry {
             let mut types = features::find(id).into_iter().flat_map(|f| f.outgoing);
             types.any(|t| device.incoming_capabilities.contains(*t))
         };
+        // What only comes from there needs nothing of it.
+        let sends = |id: &&str| features::find(id).is_ok_and(|f| !f.outgoing.is_empty());
         let words = features::WORDS.iter().filter(|w| {
             // Nothing is sent for that one.
             w.word != features::SWAP_CONTROL
-                && w.features.iter().any(|id| ids.contains(id))
+                && w.features.iter().any(|id| ids.contains(id) && sends(id))
                 && !w.features.iter().any(takes)
         });
         words.map(|w| w.word).collect()

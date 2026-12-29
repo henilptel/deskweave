@@ -2417,13 +2417,18 @@ mod tests {
     /// Both persons do anything at any time, and links break. Returns what they did, if it ends badly.
     fn random_walk(seed: u64, systems: [System; 2]) -> Option<String> {
         let mut any = random(seed);
-        let locks: [[&[&str]; 2]; 4] = [
+        let locks: [[&[&str]; 2]; 9] = [
             [&[]; 2],
             [&[KVM_SEND], &[]],
             [&[], &[KVM_SEND]],
             [&[], &[FILES_RECEIVE]],
+            [&[CLIPBOARD_SEND], &[]],
+            [&[CLIPBOARD_RECEIVE], &[]],
+            [&[], &[CLIPBOARD_SEND]],
+            [&[], &[CLIPBOARD_RECEIVE]],
+            [&["clipboard"], &[]],
         ];
-        let mut two = Two::new(systems, locks[any(4)]);
+        let mut two = Two::new(systems, locks[any(9)]);
         let mut said = Vec::new();
         // For each: what may still go on after "Done" there.
         let mut at_done: [Option<Rights>; 2] = [None; 2];
@@ -2436,7 +2441,8 @@ mod tests {
             let what = match any(27) {
                 0..5 => {
                     let i = usize::from(!two.setup(0).asks_here);
-                    let things: &[&str] = [&[][..], &["files"], &["control"], &ALL][any(4)];
+                    let things: &[&str] =
+                        [&[][..], &["files"], &["control"], &ALL, &["clipboard"]][any(5)];
                     let way = ["both", "to", "from"][any(3)];
                     let choice = json!({ "things": things, "way": way });
                     let done = two.does(i, "choose", choice).is_ok();

@@ -647,7 +647,11 @@ fn a_phone_and_a_computer_are_offered_what_fits() {
         assert!(list.contains(nobody), "{list}");
     }
     let list = says(&d, &["allow", ID, "clipboard"]);
-    assert!(list.contains("tap \"Send clipboard\" in the app"), "{list}");
+    let tap = "tap \"Send clipboard\" in the app";
+    assert!(list.contains(tap), "{list}");
+    says(&d, &["deny", ID, "clipboard-receive"]);
+    let list = says(&d, &["allow", ID, "clipboard-send"]);
+    assert!(!list.contains(tap), "nothing comes from it: {list}");
 }
 
 /// The other computer has its own choice. We know it from its lists, while it is connected.
@@ -674,6 +678,10 @@ fn allow_says_if_the_other_side_does_not_allow_it_yet() {
     peer.connect_again(&d);
     let entry = choose(&d, "allow", ID, &["files-send"]);
     assert_eq!(entry["notThere"], json!(["files"]));
+    // That only comes from there, and needs nothing of it.
+    peer.connect_again(&d);
+    let entry = choose(&d, "allow", ID, &["files-receive"]);
+    assert_eq!(entry["notThere"], json!([]));
 
     drop(peer);
     wait_until("it is away", || {

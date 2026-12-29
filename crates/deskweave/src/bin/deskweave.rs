@@ -737,7 +737,7 @@ fn cmd_choice(sock_path: &Path, cmd: &str, device: &str, words: &[&str]) -> Resu
     println!("{name} may now:");
     for (w, note) in allowed(&entry) {
         println!("  {:<13} {}{note}", w.word, w.text);
-        if w.word == "clipboard" && PHONES.contains(&text(&entry, "type")) {
+        if w.word == "clipboard" && note.is_empty() && PHONES.contains(&text(&entry, "type")) {
             println!(
                 "    Copied text goes to it by itself. From it, tap \"Send clipboard\" in the app."
             );

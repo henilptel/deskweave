@@ -11,12 +11,11 @@ const WORDS: [(&str, &[&str]); 9] = [
     ("control", &["kvm-send"]),
     ("notifications", &["notifications-receive"]),
     (
+        // The images need the text of the same way: alone they are chosen, and nothing goes.
         "clipboard",
         &[
             "clipboard-send",
             "clipboard-receive",
-            "clipboard-images-send",
-            "clipboard-images-receive",
             // What a service of 0.3.1 or before calls it, until it starts anew.
             "clipboard",
         ],
@@ -1078,6 +1077,14 @@ mod tests {
         mac(&mut all)["features"] = json!({ "clipboard-send": "off", "kvm-send": "off" });
         assert_eq!(side(&all, "mac").said.text, w::NOTHING_ON);
         assert_eq!(map(&all)[1], w::ALL_IS_OFF);
+        // The images are still chosen, and wait for the text.
+        for images in ["clipboard-images-send", "clipboard-images-receive"] {
+            mac(&mut all)["features"][images] = json!("needs");
+        }
+        assert_eq!(map(&all)[1], w::ALL_IS_OFF);
+        assert!(!is_on(mac(&mut all), "clipboard"));
+        mac(&mut all)["features"]["clipboard-receive"] = json!("on");
+        assert!(is_on(mac(&mut all), "clipboard"), "one way is enough");
     }
 
     #[test]
