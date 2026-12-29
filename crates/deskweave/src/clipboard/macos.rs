@@ -86,12 +86,15 @@ pub fn skip() -> bool {
     SEEN.swap(count, Relaxed) != count
 }
 
-/// The same, but not for a text: somebody may get that already.
+/// The same, but not for a text: somebody may get that already. Asks only for the names of the types: the content can come
+/// from another program or a phone, and nothing here may wait for that.
 pub fn skip_image() -> bool {
-    let pb = NSPasteboard::generalPasteboard();
-    // SAFETY: `NSPasteboardTypeString` is a constant `NSString` defined by AppKit.
-    let text = pb.stringForType(unsafe { NSPasteboardTypeString });
-    text.is_none() && skip()
+    !has_string_type(&types_of(&NSPasteboard::generalPasteboard())) && skip()
+}
+
+fn types_of(pb: &NSPasteboard) -> Vec<String> {
+    let types = pb.types();
+    types.map_or_else(Vec::new, |all| all.iter().map(|t| t.to_string()).collect())
 }
 
 pub struct MacosBackend {
@@ -124,17 +127,7 @@ impl MacosBackend {
                 continue; // it was skipped meanwhile
             }
 
-            let types: Vec<String> = pb
-                .types()
-                .map(|arr| {
-                    let count = arr.count();
-                    let mut out = Vec::with_capacity(count);
-                    for i in 0..count {
-                        out.push(arr.objectAtIndex(i).to_string());
-                    }
-                    out
-                })
-                .unwrap_or_default();
+            let types = types_of(&pb);
 
             // A writer that calls `clearContents` and then `setString` bumps `changeCount` only on
             // the clear. A check that lands between the two sees a changed but empty pasteboard;
