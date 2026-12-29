@@ -233,11 +233,7 @@ fn a_hand_on_one_side_ends_it_for_both() {
     );
     assert_eq!(refused, Err(Some("over".to_owned())));
     assert_eq!(two.rights()[1], ["clipboard", "clipboard-images"]);
-    two.until("nobody tells the files", || {
-        two.setups()
-            .iter()
-            .all(|setup| setup["on"] == json!(["clipboard"]))
-    });
+    assert_eq!(two.setups()[1]["on"], json!(["clipboard"]));
 }
 
 #[test]

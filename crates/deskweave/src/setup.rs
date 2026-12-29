@@ -194,8 +194,6 @@ struct Is {
     asks: &'static str,
     /// The desktop said no, and has not been asked again.
     refused: bool,
-    /// What a hand has changed there. The other one keeps its own, and tells it no more.
-    hand: Set,
     /// One of [`DESKTOPS`].
     desktop: &'static str,
 }
@@ -210,7 +208,6 @@ impl Is {
             cannot: set("cannot")?,
             asks: one_of(from.get("asks"), &QUESTIONS)?,
             refused: from.get("refused") == Some(&Value::Bool(true)),
-            hand: set("hand")?,
             desktop: one_of(from.get("desktop"), &DESKTOPS)?,
         })
     }
@@ -223,7 +220,6 @@ impl Is {
             "cannot": names(self.cannot),
             "asks": self.asks,
             "refused": self.refused,
-            "hand": names(self.hand),
             "desktop": self.desktop,
         })
     }
@@ -303,9 +299,9 @@ impl Setup {
         on(self.here.filter(|here| here.way == self.way())) & on(self.there())
     }
 
-    /// The same for the person: without what a hand has changed on either computer.
+    /// The same for the person here: without what a hand has changed here.
     fn shown(&self) -> Set {
-        self.shared() & !things_of(self.hand) & !self.there.map_or(0, |there| there.hand)
+        self.shared() & !things_of(self.hand)
     }
 
     /// Whether one of the two has not done the last choice yet. A question of the system is no reason to wait.
@@ -455,7 +451,6 @@ impl Setup {
                 CONTROLS => system.answers[1] == Answer::Refused,
                 _ => false,
             },
-            hand: things_of(self.hand),
             desktop: system.desktop,
         }
     }
@@ -1495,9 +1490,7 @@ mod tests {
         assert!(two.has(1, KVM_SEND) && !two.has(0, KVM_RECEIVE));
         two.by_hand(1, FILES_SEND, false);
         two.run();
-        for i in [0, 1] {
-            assert_eq!(two.on(i), json!(["clipboard"]), "nobody tells the files");
-        }
+        assert_eq!(two.on(1), json!(["clipboard"]), "a hand did the rest");
         let copies = ["clipboard", CLIPBOARD_IMAGES];
         assert_eq!(two.rights(1), [&copies[..], &[FILES_RECEIVE]].concat());
         assert_eq!(
@@ -1997,7 +1990,7 @@ mod tests {
                     hears(
                         "is",
                         json!({ "way": way, "on": things, "locked": no, "cannot": lists[4],
-                        "asks": QUESTIONS[any(4)], "refused": false, "hand": things, "desktop": "other" }),
+                        "asks": QUESTIONS[any(4)], "refused": false, "desktop": "other" }),
                     );
                 }
                 10 if any(4) == 0 => hears("end", json!({ "why": OVER })),
@@ -2042,6 +2035,11 @@ mod tests {
                 .chosen
                 .map_or(0, |(set, way)| rights_for(set) & way.rights());
             assert_eq!(new & !chosen, 0, "seed {seed}: nobody chose it");
+            let told = rights_for(setup.shown() | things_of(hand));
+            assert!(
+                setup.is_open() || now & !told == 0,
+                "seed {seed}: it is on, and nobody tells it"
+            );
             if let Some(may) = &mut at_done {
                 assert_eq!(new & !*may, 0, "seed {seed}: after \"Done\"");
                 *may &= !before | now;
@@ -2319,7 +2317,7 @@ mod tests {
                     } else {
                         Set::MAX
                     };
-                if setup.shown() != real & !hand {
+                if (setup.shown() ^ real) & !hand != 0 {
                     return Some("the app tells what is not so");
                 }
                 let asks = if is_asking && setup.is_open() { 3 } else { 0 };

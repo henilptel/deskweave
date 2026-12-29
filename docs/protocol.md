@@ -257,7 +257,7 @@ at both then: one has just read the number, the other one has typed it.
 | `deskweave.setup.take` | `turn`: number | the one that chooses from now on |
 | `deskweave.setup.page` | `page`: `share`, `system`, `place`, `go`, `over` or `back` | the one that chooses: the other one shows the page that belongs to it |
 | `deskweave.setup.choice` | `things`: list of `control`, `screen`, `clipboard`, `files`; `way`: `both`, `to` or `from` | the one that chooses |
-| `deskweave.setup.is` | `way`; `on`, `locked` and `cannot`: lists of the same words; `asks`: `accessibility`, `controlled`, `controls` or empty; `refused`: boolean; `hand`: list of the same words; `desktop`: `gnome`, `kde` or `other` | both, at the start and whenever it changes, for 20 minutes after the number, also after the end |
+| `deskweave.setup.is` | `way`; `on`, `locked` and `cannot`: lists of the same words; `asks`: `accessibility`, `controlled`, `controls` or empty; `refused`: boolean; `desktop`: `gnome`, `kde` or `other` | both, at the start and whenever it changes, for 20 minutes after the number, also after the end |
 | `deskweave.setup.end` | `why`: `done`, `over` or `changed` | both |
 
 **`to` is that the sender acts on the other one:** it controls it, asks to see its screen, and sends it files. These are the rights that each side
@@ -292,7 +292,7 @@ gives the other one, by the names of `docs/features.md`. `both` is `to` and `fro
   `choice` that comes before that ends it at once and counts no more; the app shows then what is shared, because the last choice may be lost. What was locked or missing there for a moment does not come on again.
 - **After the end** nothing goes on any more. Each side keeps what was chosen and is `on` in the last `is` of both, and takes the rest away. It then says `is` again if that
   is less, so an `is` after the end only takes away. What a hand has changed stays as the hand left it. For the other one the thing stays `on`, so it keeps its
-  own right; but it is named in `hand`, and neither app shows it as shared any more.
+  own right.
 - A `take`, `page` or `choice` after the end, or without a number before, is answered with `end` and `over`. So is an `is` of a computer that this one has no open or ended choosing with
   (it was started again), but not while the pairing is still being saved.
 - **A right that changes ends the link,** as always. At each new link both tell again what they told, in this order: `take`, `page` and `choice` from
