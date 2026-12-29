@@ -551,10 +551,16 @@ impl Number {
                 let peer = &mut self.peers[at];
                 let new =
                     peer.state == State::Stopped && !matches!(state, State::Stopped | State::Away);
+                let shows_now = state == State::Shows && peer.state != State::Shows;
                 peer.state = state;
                 peer.hidden &= state != State::Away;
                 if new {
                     peer.typed_wrong = 0;
+                }
+                // "Show it here" was pressed there after it was pressed here: the last press counts. Else both would show
+                // a number, and nobody could type one.
+                if shows_now && !peer.paired && !self.aside.iter().any(|it| it == id) {
+                    self.pressed = false;
                 }
                 if is_its_try && state == State::Away {
                     // After our proof, as an `end`: it counts, and it is told as `wrong`.

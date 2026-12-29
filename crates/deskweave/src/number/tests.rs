@@ -2,6 +2,8 @@
 
 //! Two machines, A with the greater ID and B, and every order of what goes between them.
 
+use std::collections::VecDeque;
+
 use super::*;
 
 const A: &str = "bbbb";
@@ -470,6 +472,48 @@ fn a_second_try_hears_busy_and_changes_nothing_for_the_first() {
     assert_eq!(net.is_paired(), (true, true));
 }
 
+/// Else both would show a number, and nobody could type one.
+#[test]
+fn of_two_that_press_show_it_here_the_last_one_shows() {
+    let mut net = Net::new();
+    let states = |net: &Net| (net.a.told, net.b.told);
+    let fx = net.b.show();
+    net.by_b(fx);
+    assert_eq!(states(&net), (State::Types, State::Shows));
+    let fx = net.a.show();
+    net.by_a(fx);
+    assert_eq!(states(&net), (State::Shows, State::Types));
+    let fx = net.b.show();
+    net.by_b(fx);
+    assert_eq!(states(&net), (State::Types, State::Shows));
+
+    // Both at the same moment, as links carry it: in order, and each on its way while the other one is.
+    let mut both = [Number::new(A, KEY_A), Number::new(B, KEY_B)];
+    let ids = [A, B];
+    let mut way: VecDeque<_> = [0, 1]
+        .into_iter()
+        .flat_map(|i| {
+            both[i].linked(ids[1 - i], false);
+            both[i].open(true).into_iter().map(move |fx| (i, fx))
+        })
+        .collect();
+    let mut sent = 0;
+    while let Some((from, fx)) = way.pop_front() {
+        let Do::Send(_, packet) = fx else { continue };
+        sent += 1;
+        assert!(sent < 20, "it comes to an end");
+        let key = [KEY_A, KEY_B][from];
+        let fx = both[1 - from].packet(ids[from], &packet, key, Instant::now());
+        way.extend(fx.into_iter().map(|fx| (1 - from, fx)));
+    }
+    let told = both.each_ref().map(|it| it.told);
+    assert_eq!(
+        told,
+        [State::Shows, State::Types],
+        "then the greatest ID shows"
+    );
+}
+
 #[test]
 fn show_it_here_and_not_this_one() {
     // B shows when it is pressed, and A types then.
@@ -786,6 +830,8 @@ fn two_that_type_at_the_same_moment_hear_busy() {
     net.by_b(fx);
     let fx = net.a.show();
     net.by_a(fx);
+    // That it types now is still on its way to A.
+    net.a.peers[0].state = State::Shows;
     let (number_a, number_b) = (net.a.shown.expect("A"), net.b.shown.expect("B"));
     let sent = |fx: Vec<Do>| match &fx[..] {
         [Do::Send(_, p)] => p.clone(),
@@ -903,4 +949,246 @@ fn pages_closed_while_paired_are_known_when_the_pairing_ends() {
     net.by_a(fx);
     assert_eq!(net.a.is_ready(B), Some(false));
     assert_eq!(net.b.is_ready(A), Some(false));
+}
+
+/// Three that are all linked. What one tells another comes in order, and what several tell in any order.
+struct Room {
+    all: [Number; 3],
+    ways: [[VecDeque<Packet>; 3]; 3],
+    now: Instant,
+    paired: Vec<(usize, String)>,
+    dice: u64,
+}
+
+impl Room {
+    /// The last one has the greatest ID.
+    const IDS: [&str; 3] = [C, B, A];
+    const KEYS: [&[u8]; 3] = [b"the key of c", KEY_B, KEY_A];
+
+    fn new(dice: u64) -> Self {
+        let mut room = Self {
+            all: [0, 1, 2].map(|i| Number::new(Self::IDS[i], Self::KEYS[i])),
+            ways: Default::default(),
+            now: Instant::now(),
+            paired: Vec::new(),
+            // Small seeds alone begin alike.
+            dice: dice.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        };
+        for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+            room.link(i, j);
+        }
+        room
+    }
+
+    fn dice(&mut self, sides: usize) -> usize {
+        self.dice ^= self.dice << 13;
+        self.dice ^= self.dice >> 7;
+        self.dice ^= self.dice << 17;
+        usize::try_from(self.dice >> 40).expect("small") % sides
+    }
+
+    /// A new link: what was on its way is gone.
+    fn link(&mut self, i: usize, j: usize) {
+        for (i, j) in [(i, j), (j, i)] {
+            self.ways[i][j].clear();
+            let fx = self.all[i].unlinked(Self::IDS[j], self.now);
+            self.sends(i, fx);
+        }
+        for (i, j) in [(i, j), (j, i)] {
+            self.ways[i][j].clear();
+            let fx = self.all[i].linked(Self::IDS[j], false);
+            self.sends(i, fx);
+        }
+    }
+
+    fn sends(&mut self, from: usize, fx: Vec<Do>) {
+        for effect in fx {
+            let (to, packet) = match effect {
+                Do::Send(to, packet) => (to, packet),
+                Do::Paired { id, end, .. } => {
+                    self.paired.push((from, id.clone()));
+                    let Some(end) = end else { continue };
+                    (id, end)
+                }
+                Do::Answer(_) => continue,
+            };
+            let to = Self::IDS.iter().position(|id| *id == to).expect("known");
+            self.ways[from][to].push_back(packet);
+        }
+    }
+
+    /// One packet arrives, if one is on its way.
+    fn step(&mut self) -> bool {
+        let first = self.dice(9);
+        let mut ways = (0..9).map(|n| ((first + n) % 9 / 3, (first + n) % 9 % 3));
+        let Some((from, to)) = ways.find(|(i, j)| !self.ways[*i][*j].is_empty()) else {
+            return false;
+        };
+        let packet = self.ways[from][to].pop_front().expect("one");
+        let (id, key) = (Self::IDS[from], Self::KEYS[from]);
+        let fx = self.all[to].packet(id, &packet, key, self.now);
+        self.sends(to, fx);
+        true
+    }
+
+    fn quiet(&mut self) {
+        let mut steps = 0;
+        while self.step() {
+            steps += 1;
+            assert!(steps < 1000, "it comes to an end");
+        }
+    }
+
+    fn by(&mut self, i: usize, what: impl FnOnce(&mut Number) -> Vec<Do>) {
+        let fx = what(&mut self.all[i]);
+        self.sends(i, fx);
+    }
+
+    fn types(&mut self, i: usize, whose: usize, number: u16) -> Result<(), &'static str> {
+        let (id, key) = (Self::IDS[whose], Self::KEYS[whose]);
+        let fx = self.all[i].type_number(id, number, key, self.now)?;
+        self.sends(i, fx);
+        Ok(())
+    }
+
+    fn told(&self) -> [State; 3] {
+        self.all.each_ref().map(|it| it.told)
+    }
+}
+
+/// Whatever they press, and in whatever order it arrives: when all is quiet, one shows a number and the others can type it.
+#[test]
+fn whatever_is_pressed_one_shows_and_the_others_type() {
+    let mut asked = 0;
+    for seed in 1..=300 {
+        let mut room = Room::new(seed);
+        for _ in 0..20 {
+            for _ in 0..=room.dice(4) {
+                let (i, what) = (room.dice(3), room.dice(9));
+                let other = (i + 1 + room.dice(2)) % 3;
+                let now = room.now;
+                match (what, room.all[i].is_open()) {
+                    (0..=3, false) => room.by(i, |it| it.open(what == 0)),
+                    (0, true) => room.by(i, |it| it.close(now)),
+                    (1..=3, true) => room.by(i, Number::show),
+                    (4, _) => room.by(i, |it| it.new_number(now)),
+                    (5, _) => room.link(i, other),
+                    _ => {
+                        // A wrong one, so that nobody pairs.
+                        let number = room.all[other].shown.map_or(0, |n| (n + 1) % 10_000);
+                        let _ = room.types(i, other, number);
+                    }
+                }
+                for _ in 0..room.dice(6) {
+                    room.step();
+                }
+            }
+            room.quiet();
+            room.now += TRY_TIME;
+            for i in 0..3 {
+                let now = room.now;
+                room.by(i, |it| it.timeout(now));
+            }
+            room.quiet();
+            let mut told = room.told().to_vec();
+            told.retain(|state| *state != State::Away);
+            if told.len() < 2 || told.contains(&State::Stopped) {
+                continue;
+            }
+            asked += 1;
+            let count = |state| told.iter().filter(|it| **it == state).count();
+            let is_good = count(State::Shows) == 1 && count(State::Types) == told.len() - 1;
+            assert!(is_good, "seed {seed}: {told:?}");
+        }
+    }
+    assert!(asked > 1000, "{asked}");
+}
+
+/// The last press takes the number from the one that shows it, and not the try that runs with it.
+#[test]
+fn a_try_goes_on_when_another_one_begins_to_show() {
+    // The third one presses, or the one that types.
+    for (presses, right) in [(0, true), (0, false), (1, true), (1, false)] {
+        let mut room = Room::new(1);
+        for i in 0..3 {
+            room.by(i, |it| it.open(i == 2));
+            room.quiet();
+        }
+        assert_eq!(room.told(), [State::Types, State::Types, State::Shows]);
+        let number = room.all[2].shown.expect("a number");
+        let typed = if right { number } else { (number + 1) % 10_000 };
+        room.types(1, 2, typed).expect("a try");
+        while !matches!(&room.all[2].running, Some(t) if matches!(t.step, Step::Went(_))) {
+            assert!(room.step());
+        }
+        room.by(presses, Number::show);
+        room.quiet();
+        assert!(room.all.iter().all(|it| it.running.is_none()));
+        let pairs = [(2, B.to_owned()), (1, A.to_owned())];
+        assert_eq!(room.paired, if right { &pairs[..] } else { &[] });
+        assert_eq!(room.all[2].wrong, u8::from(!right), "it counts as before");
+        assert_eq!(room.all[presses].told, State::Shows);
+    }
+}
+
+#[test]
+fn a_third_one_with_the_greatest_id_does_not_take_the_number_when_it_opens() {
+    let mut room = Room::new(1);
+    room.by(0, |it| it.open(false));
+    room.by(1, |it| it.open(false));
+    room.quiet();
+    assert_eq!(room.told(), [State::Types, State::Shows, State::Away]);
+    room.by(0, Number::show);
+    room.quiet();
+    let number = room.all[0].shown;
+    room.by(2, |it| it.open(false));
+    room.quiet();
+    assert_eq!(room.told(), [State::Shows, State::Types, State::Types]);
+    assert_eq!(room.all[0].shown, number);
+    // Without its link the greatest one began to show for the other one. With a new link that is the later one.
+    room.link(0, 2);
+    room.quiet();
+    assert_eq!(room.told(), [State::Types, State::Types, State::Shows]);
+}
+
+/// When another one begins to show, a stopped one stays stopped: no new number and no try without "New number".
+#[test]
+fn a_stopped_one_stays_stopped_when_another_one_shows() {
+    let mut room = Room::new(1);
+    room.by(0, |it| it.open(true));
+    room.by(1, |it| it.open(false));
+    room.quiet();
+    for _ in 0..3 {
+        let number = room.all[0].shown.expect("a number");
+        room.types(1, 0, (number + 1) % 10_000).expect("a try");
+        room.quiet();
+    }
+    assert_eq!(room.told()[0], State::Stopped);
+    room.by(1, Number::show);
+    room.quiet();
+    assert!(!room.all[0].pressed);
+    let is_stopped = |room: &mut Room| {
+        assert_eq!((room.told()[0], room.all[0].shown), (State::Stopped, None));
+        let packet = made(TRY, &[("random", &"1".repeat(64))]);
+        let fx = room.all[0].packet(B, &packet, KEY_B, room.now);
+        assert!(
+            matches!(&fx[..], [Do::Send(_, p)] if p.body_str("why") == Some("closed")),
+            "{fx:?}"
+        );
+        assert!(room.all[0].running.is_none());
+    };
+    is_stopped(&mut room);
+    let now = room.now;
+    room.by(1, |it| it.close(now));
+    room.quiet();
+    room.by(1, |it| it.open(false));
+    room.quiet();
+    is_stopped(&mut room);
+    // "New number" while the other one shows: it types, and after that one has gone it has one try, as before.
+    room.by(1, Number::show);
+    room.quiet();
+    room.by(0, |it| it.new_number(now));
+    room.quiet();
+    assert_eq!(room.told()[..2], [State::Types, State::Shows]);
+    assert_eq!((room.all[0].shown, room.all[0].may), (None, 1));
 }

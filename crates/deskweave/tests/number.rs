@@ -265,6 +265,17 @@ impl Knowing {
         kinds
     }
 
+    /// Knows only that the service types. With a greater ID the service may have shown before the peer did, and the machine
+    /// would hear that only now, as if it were the later one.
+    fn hears_only_types(&mut self) {
+        self.peer.packets.lock().expect("packets").clear();
+        let types = number::ready(number::State::Types);
+        let fx = self
+            .machine
+            .packet(&self.daemon, &types, &self.theirs, Instant::now());
+        self.carry(fx);
+    }
+
     /// Until a packet of this type came from the service, answered as it comes.
     fn until(&mut self, kind: &str) {
         until_some(kind, || self.take().iter().any(|k| k == kind).then_some(()));
@@ -494,7 +505,7 @@ fn a_second_type_hears_busy_and_the_first_one_still_gets_its_answer() {
             |p: &Packet| p.packet_type == number::READY && p.body_str("state") == Some("types");
         packets.iter().any(types).then_some(())
     });
-    peer.take();
+    peer.hears_only_types();
     let first = daemon.ipc_ask(
         "number",
         json!({ "do": "type", "id": peer.peer.id, "number": number }),
@@ -706,7 +717,7 @@ fn after_our_proof_the_service_says_wrong_whatever_comes() {
             |p: &Packet| p.packet_type == number::READY && p.body_str("state") == Some("types");
         packets.iter().any(types).then_some(())
     });
-    peer.take();
+    peer.hears_only_types();
     let instead = [
         number::end("busy", None),
         number::end("closed", None),
@@ -731,9 +742,7 @@ fn after_our_proof_the_service_says_wrong_whatever_comes() {
         peer.take();
         // A fresh machine, which knows already that the service types.
         peer.anew();
-        let types = number::ready(number::State::Types);
-        let fx = (peer.machine).packet(&peer.daemon, &types, &peer.theirs, Instant::now());
-        peer.carry(fx);
+        peer.hears_only_types();
         let fx = peer.machine.show();
         peer.carry(fx);
     }

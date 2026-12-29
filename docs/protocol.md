@@ -150,7 +150,9 @@ also hears `away` then, as nothing was told to it while it was paired. All but `
 such in `devices` also while the page here is closed. After "Not this one" it hears `away`, counts as not there until the
 page here closes, and is not offered again until it said `away` itself or its link ended.
 
-**Who shows.** One that pressed "Show it here" (`show`, or `open` with `show: true`) shows the number until its page closes.
+**Who shows.** One that pressed "Show it here" (`show`, or `open` with `show: true`) shows the number until another one that
+is ready begins to show (its `ready` changes to `shows`), or its page closes: the last press counts. If both press at the same moment, both hear
+that, and the one with the greatest ID shows it.
 Otherwise the one with the greatest ID of those that are ready shows it (IDs are compared as text, byte by byte), as long as none of them says `shows` or `stopped`; one
 that is `stopped` still counts as the one that shows. The others type, and the person says whose number: a number is tried
 with that one only.
