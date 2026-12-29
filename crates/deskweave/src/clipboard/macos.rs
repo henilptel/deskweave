@@ -94,7 +94,11 @@ pub fn skip_image() -> bool {
 
 fn types_of(pb: &NSPasteboard) -> Vec<String> {
     let types = pb.types();
-    types.map_or_else(Vec::new, |all| all.iter().map(|t| t.to_string()).collect())
+    types.map_or_else(Vec::new, |all| {
+        (0..all.count())
+            .map(|n| all.objectAtIndex(n).to_string())
+            .collect()
+    })
 }
 
 pub struct MacosBackend {
