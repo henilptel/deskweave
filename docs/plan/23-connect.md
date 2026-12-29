@@ -112,15 +112,16 @@ The setup packets are in no list: `deskweave.number` is the sign that a computer
 
 **Order:** first everything on the computer that asks, then the other one: the page before the first start (only where the system will ask), looking, the number, what to share, Accessibility on a Mac, the side; then on the other one what its desktop asks, `controlled` before `controls`; then trying it, over and back. Without mouse and keyboard it is finished after what to share. For one computer more, the side is asked on the computer that has the others already.
 
-**Budgets.** Choosing for both is about 34 KB more in the service on Linux, measured. Three limits are raised for it, once for 23b and 23e together. Nothing runs at rest, and the memory of the service stays as it is (464 KiB of its own at rest, 460 before).
+**Budgets.** Choosing for both and the clipboard one way are about 38 KB more in the service on Linux, measured; 2 KB of that are the clipboard. Three limits of the service are raised once for both, and one of the command. Nothing runs at rest, and the memory of the service stays as it is (460 KiB of its own at rest).
 
-| The service | 23a | with 23b | Limit before | Limit now |
+| File | 23a | with 23b and 23e | Limit before | Limit now |
 |---|---|---|---|---|
-| Linux | 4,334,496 | 4,368,016 | 4,354,048 | 4,407,296 |
-| Mac | 2,624,392 | 2,653,208 | 2,650,112 | 2,670,592 |
-| Windows | 2,644,480 | 2,677,248 | 2,650,112 | 2,695,168 |
+| Service, Linux | 4,338,600 | 4,378,128 | 4,354,048 | 4,407,296 |
+| Service, Mac | 2,632,584 | 2,661,440 | 2,650,112 | 2,670,592 |
+| Service, Windows | 2,654,208 | 2,684,416 | 2,662,400 | 2,695,168 |
+| Command, Windows | not measured | 328,192 | 327,680 | 331,776 |
 
-A build without anything to share has nothing of this: 2.5 KB more, below its limit. Looked at and not taken: the calls to the portal of the desktop in the program once in place of seven times, estimated 8 to 10 KB less. That is work for the next tidy-up.
+A build without anything to share has nothing of this: 4 KB more, below its limit. Looked at and not taken: the calls to the portal of the desktop in the program once in place of seven times, estimated 8 to 10 KB less. That is work for the next tidy-up.
 
 ## 23e: The clipboard one way
 
