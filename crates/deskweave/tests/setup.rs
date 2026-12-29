@@ -233,6 +233,11 @@ fn a_hand_on_one_side_ends_it_for_both() {
     );
     assert_eq!(refused, Err(Some("over".to_owned())));
     assert_eq!(two.rights()[1], ["clipboard", "clipboard-images"]);
+    two.until("nobody tells the files", || {
+        two.setups()
+            .iter()
+            .all(|setup| setup["on"] == json!(["clipboard"]))
+    });
 }
 
 #[test]
@@ -405,5 +410,12 @@ fn a_desktop_that_asks_waits_for_its_page_and_may_be_unable_to() {
     assert_eq!(setups[0]["on"], json!(["files"]));
     two.until("the right is off again", || {
         two.rights() == [["files-send"], ["files-receive"]]
+    });
+    // Chosen again, it is tried again.
+    two.choose(&["files"], "to");
+    two.until_on(&["files"]);
+    two.choose(&["control", "files"], "to");
+    two.until("the question once more", || {
+        two.setups()[0]["there"]["asks"] == "controlled"
     });
 }

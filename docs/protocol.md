@@ -257,7 +257,7 @@ at both then: one has just read the number, the other one has typed it.
 | `deskweave.setup.take` | `turn`: number | the one that chooses from now on |
 | `deskweave.setup.page` | `page`: `share`, `system`, `place`, `go`, `over` or `back` | the one that chooses: the other one shows the page that belongs to it |
 | `deskweave.setup.choice` | `things`: list of `control`, `screen`, `clipboard`, `files`; `way`: `both`, `to` or `from` | the one that chooses |
-| `deskweave.setup.is` | `way`; `on`, `locked` and `cannot`: lists of the same words; `asks`: `accessibility`, `controlled`, `controls` or empty; `refused`: boolean; `desktop`: `gnome`, `kde` or `other` | both, at the start and whenever it changes, for 20 minutes after the number, also after the end |
+| `deskweave.setup.is` | `way`; `on`, `locked` and `cannot`: lists of the same words; `asks`: `accessibility`, `controlled`, `controls` or empty; `refused`: boolean; `hand`: list of the same words; `desktop`: `gnome`, `kde` or `other` | both, at the start and whenever it changes, for 20 minutes after the number, also after the end |
 | `deskweave.setup.end` | `why`: `done`, `over` or `changed` | both |
 
 **`to` is that the sender acts on the other one:** it controls it, asks to see its screen, and sends it files. These are the rights that each side
@@ -284,13 +284,15 @@ gives the other one, by the names of `docs/features.md`. `both` is `to` and `fro
 - **`locked`** is what an administrator turned off, **`cannot`** what this computer is not able to do, both for the `way`. If a way needs two rights and one of
   them is locked, the thing is locked.
 - **`asks`** is what the system there still wants to know from the person: on a Mac the permission for Accessibility, on GNOME and KDE that it is `controlled`, and
-  then that it `controls`. As long as its page has not been read there, that right stays off, and until the system has said yes the thing is not in `on`. `refused`: it said no. A desktop that has nothing to ask with is `cannot`.
+  then that it `controls`. As long as its page has not been read there, that right stays off, and until the system has said yes the thing is not in `on`. `refused`: it said no. A desktop that has nothing to ask with is `cannot`, until `control` is chosen anew.
   `controls` comes when the other one lets this one in: who chooses turns its right on as soon as it reads `controls`, and then has the thing not in its own `on`, either.
   No packet makes a system ask: when `control` was not chosen in between, the page comes again.
 - **The end:** "Done" on either computer (`done`), 10 minutes (`over`, each by its own clock), a right for this device that a hand changes on either
-  computer, the emergency keys, or "turn everything off" (`changed`). A restart and unpairing end it without a word. "Done" waits until the last choice is done at both.
+  computer, the emergency keys, or "turn everything off" (`changed`). A restart and unpairing end it without a word. "Done" waits until the last choice is done at both. A new `take` or
+  `choice` that comes before that ends it at once and counts no more; the app shows then what is shared, because the last choice may be lost. What was locked or missing there for a moment does not come on again.
 - **After the end** nothing goes on any more. Each side keeps what was chosen and is `on` in the last `is` of both, and takes the rest away. It then says `is` again if that
-  is less, so an `is` after the end only takes away. What a hand has changed stays as the hand left it, and is no news for the other one.
+  is less, so an `is` after the end only takes away. What a hand has changed stays as the hand left it. For the other one the thing stays `on`, so it keeps its
+  own right; but it is named in `hand`, and neither app shows it as shared any more.
 - A `take`, `page` or `choice` after the end, or without a number before, is answered with `end` and `over`. So is an `is` of a computer that this one has no open or ended choosing with
   (it was started again), but not while the pairing is still being saved.
 - **A right that changes ends the link,** as always. At each new link both tell again what they told, in this order: `take`, `page` and `choice` from
@@ -304,7 +306,7 @@ gives the other one, by the names of `docs/features.md`. `both` is `to` and `fro
 |---|---|---|---|
 | 1 | A, B | `is`: `both`, all lists empty, `asks` empty | the page of A shows what can be chosen |
 | 2 | A | `choice`: `control`, `files`; `both` | B turns on `files-receive` and `files-send`, and the link ends |
-| 3 | A | on the new link once more `page`, `choice`, `is` | nothing new |
+| 3 | A, B | on each new link once more what was told: A `page`, `choice` and `is`, B `is` | nothing new |
 | 4 | B | `is`: `both`, `on` `files`, `asks` `controlled`, `desktop` `gnome` | A turns on the same two, and the link ends. B shows the page before the question |
 | 5 | A | `is`: `both`, `on` `files` | |
 | 6 | B | the page was read: B turns on `kvm-receive`, so its desktop asks. Yes: `is` with `on` `files`, `asks` `controls` | A turns on `kvm-receive`. B shows the next page |
