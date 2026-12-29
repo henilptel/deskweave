@@ -449,7 +449,13 @@ impl Number {
         // While paired it heard nothing, so it can believe an old state: it hears `away`, too.
         let is_known = self.peers.iter().any(|p| p.id == id);
         match self.peers.iter_mut().find(|p| p.id == id) {
-            Some(peer) => peer.paired = paired,
+            Some(peer) => {
+                // Both can have been pressed while one counted the other as paired.
+                if peer.paired && !paired && peer.state == State::Shows {
+                    self.pressed = false;
+                }
+                peer.paired = paired;
+            }
             None => self.peers.push(Peer {
                 id: id.to_owned(),
                 state: State::Away,

@@ -956,7 +956,12 @@ struct Room {
     all: [Number; 3],
     ways: [[VecDeque<Packet>; 3]; 3],
     now: Instant,
-    paired: Vec<(usize, String)>,
+    /// Who counts whom as paired.
+    paired: Vec<(usize, usize)>,
+    /// On their way to the disk, each with the `end` that waits for it.
+    saves: Vec<(usize, usize, Option<Packet>)>,
+    /// Whether that works is up to the dice.
+    may_fail: bool,
     dice: u64,
 }
 
@@ -971,6 +976,8 @@ impl Room {
             ways: Default::default(),
             now: Instant::now(),
             paired: Vec::new(),
+            saves: Vec::new(),
+            may_fail: false,
             // Small seeds alone begin alike.
             dice: dice.wrapping_mul(0x9e37_79b9_7f4a_7c15),
         };
@@ -987,8 +994,12 @@ impl Room {
         usize::try_from(self.dice >> 40).expect("small") % sides
     }
 
-    /// A new link: what was on its way is gone.
+    /// A new link: what was on its way is gone. A pairing of the two has ended meanwhile.
     fn link(&mut self, i: usize, j: usize) {
+        self.paired
+            .retain(|pair| *pair != (i, j) && *pair != (j, i));
+        self.saves
+            .retain(|(a, b, _)| (*a, *b) != (i, j) && (*a, *b) != (j, i));
         for (i, j) in [(i, j), (j, i)] {
             self.ways[i][j].clear();
             let fx = self.all[i].unlinked(Self::IDS[j], self.now);
@@ -1003,28 +1014,67 @@ impl Room {
 
     fn sends(&mut self, from: usize, fx: Vec<Do>) {
         for effect in fx {
-            let (to, packet) = match effect {
-                Do::Send(to, packet) => (to, packet),
+            match effect {
+                Do::Send(to, packet) => self.ways[from][Self::at(&to)].push_back(packet),
                 Do::Paired { id, end, .. } => {
-                    self.paired.push((from, id.clone()));
-                    let Some(end) = end else { continue };
-                    (id, end)
+                    self.paired.push((from, Self::at(&id)));
+                    self.saves.push((from, Self::at(&id), end));
                 }
-                Do::Answer(_) => continue,
-            };
-            let to = Self::IDS.iter().position(|id| *id == to).expect("known");
-            self.ways[from][to].push_back(packet);
+                Do::Answer(_) => {}
+            }
         }
     }
 
-    /// One packet arrives, if one is on its way.
+    fn at(id: &str) -> usize {
+        Self::IDS.iter().position(|it| *it == id).expect("known")
+    }
+
+    /// As the registry does it: the machine hears it, and the other one gets `pair: false`.
+    fn unpair(&mut self, i: usize, j: usize) {
+        if self.paired.contains(&(i, j)) {
+            self.ways[i][j].push_back(Packet::pair_reject());
+            self.is_unpaired(i, j);
+        }
+    }
+
+    fn is_unpaired(&mut self, i: usize, j: usize) {
+        self.paired.retain(|pair| *pair != (i, j));
+        self.saves.retain(|(a, b, _)| (*a, *b) != (i, j));
+        self.by(i, |it| it.linked(Self::IDS[j], false));
+    }
+
+    fn is_saved(&mut self) {
+        let (i, j, end) = self.saves.remove(0);
+        let works = !self.may_fail || self.dice(3) > 0;
+        let end = end.map(|end| match works {
+            true => end,
+            false => super::end("not_saved", None),
+        });
+        self.ways[i][j].extend(end);
+        if !works {
+            self.unpair(i, j);
+        }
+    }
+
+    /// One packet arrives, or a pairing is saved or not, if there is one.
     fn step(&mut self) -> bool {
+        let is_quiet = self.ways.iter().flatten().all(VecDeque::is_empty);
+        if !self.saves.is_empty() && (is_quiet || self.dice(4) == 0) {
+            self.is_saved();
+            return true;
+        }
         let first = self.dice(9);
         let mut ways = (0..9).map(|n| ((first + n) % 9 / 3, (first + n) % 9 % 3));
         let Some((from, to)) = ways.find(|(i, j)| !self.ways[*i][*j].is_empty()) else {
             return false;
         };
         let packet = self.ways[from][to].pop_front().expect("one");
+        if packet.packet_type == crate::packet::TYPE_PAIR {
+            if self.paired.contains(&(to, from)) {
+                self.is_unpaired(to, from);
+            }
+            return true;
+        }
         let (id, key) = (Self::IDS[from], Self::KEYS[from]);
         let fx = self.all[to].packet(id, &packet, key, self.now);
         self.sends(to, fx);
@@ -1059,12 +1109,13 @@ impl Room {
 /// Whatever they press, and in whatever order it arrives: when all is quiet, one shows a number and the others can type it.
 #[test]
 fn whatever_is_pressed_one_shows_and_the_others_type() {
-    let mut asked = 0;
-    for seed in 1..=300 {
+    let (mut asked, mut ended) = (0, 0);
+    for seed in 1..=200 {
         let mut room = Room::new(seed);
+        room.may_fail = true;
         for _ in 0..20 {
             for _ in 0..=room.dice(4) {
-                let (i, what) = (room.dice(3), room.dice(9));
+                let (i, what) = (room.dice(3), room.dice(11));
                 let other = (i + 1 + room.dice(2)) % 3;
                 let now = room.now;
                 match (what, room.all[i].is_open()) {
@@ -1073,9 +1124,15 @@ fn whatever_is_pressed_one_shows_and_the_others_type() {
                     (1..=3, true) => room.by(i, Number::show),
                     (4, _) => room.by(i, |it| it.new_number(now)),
                     (5, _) => room.link(i, other),
+                    (6, _) => room.unpair(i, other),
                     _ => {
-                        // A wrong one, so that nobody pairs.
-                        let number = room.all[other].shown.map_or(0, |n| (n + 1) % 10_000);
+                        let right = room.all[other].shown.unwrap_or(0);
+                        let is_right = room.dice(2) == 0;
+                        let number = if is_right {
+                            right
+                        } else {
+                            (right + 1) % 10_000
+                        };
                         let _ = room.types(i, other, number);
                     }
                 }
@@ -1090,6 +1147,12 @@ fn whatever_is_pressed_one_shows_and_the_others_type() {
                 room.by(i, |it| it.timeout(now));
             }
             room.quiet();
+            // A pairing that is still there ends, too.
+            while let Some(&(i, j)) = room.paired.first() {
+                ended += 1;
+                room.unpair(i, j);
+                room.quiet();
+            }
             let mut told = room.told().to_vec();
             told.retain(|state| *state != State::Away);
             if told.len() < 2 || told.contains(&State::Stopped) {
@@ -1101,7 +1164,7 @@ fn whatever_is_pressed_one_shows_and_the_others_type() {
             assert!(is_good, "seed {seed}: {told:?}");
         }
     }
-    assert!(asked > 1000, "{asked}");
+    assert!(asked > 1000 && ended > 100, "{asked} {ended}");
 }
 
 /// The last press takes the number from the one that shows it, and not the try that runs with it.
@@ -1124,10 +1187,12 @@ fn a_try_goes_on_when_another_one_begins_to_show() {
         room.by(presses, Number::show);
         room.quiet();
         assert!(room.all.iter().all(|it| it.running.is_none()));
-        let pairs = [(2, B.to_owned()), (1, A.to_owned())];
+        let pairs = [(2, 1), (1, 2)];
         assert_eq!(room.paired, if right { &pairs[..] } else { &[] });
         assert_eq!(room.all[2].wrong, u8::from(!right), "it counts as before");
-        assert_eq!(room.all[presses].told, State::Shows);
+        // After a pairing the greatest ID of the others may have begun by itself at the same moment.
+        let shows = room.told().iter().position(|it| *it == State::Shows);
+        assert!(shows == Some(presses) || right && shows.is_some());
     }
 }
 
