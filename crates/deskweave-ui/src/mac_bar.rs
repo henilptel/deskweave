@@ -3,7 +3,7 @@
 //! pressed there; we only give them their place. Should it refuse a part of that, they stand a little higher.
 use block2::RcBlock;
 use deskweave_ui::frame::MAC;
-use deskweave_ui::{App, Look, Theme};
+use deskweave_ui::{App, Look, Page, Theme, Tone};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, Imp, Sel};
 use objc2::{ffi, sel};
@@ -14,6 +14,7 @@ use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::platform::macos::WindowAttributesExtMacOS;
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::winit::window::{Window, WindowAttributes};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -44,12 +45,32 @@ fn view(window: &Window) -> Option<&NSView> {
     Some(unsafe { handle.ns_view.cast().as_ref() })
 }
 
-/// Whoever chose another look for the app than for macOS would hardly see them while another program is in front.
+/// While another program is in front macOS draws them in a grey that fits a light or a dark ground. It has to know which one
+/// lies there: whoever chose another look for the app than for macOS, or opened a dark page, would hardly see them.
 /// Not for the whole window: then the app would no longer hear of a new look of macOS.
-/// Call it before the app has that look. In the function that draws, this would make the program 16 KB larger.
+/// In the function that draws, this would make the program 16 KB larger.
 #[inline(never)]
-pub fn look(app: &App, theme: Theme) {
-    if app.global::<Look>().get_theme() == theme {
+pub fn look(app: &App) {
+    thread_local!(static LOOK: Cell<Theme> = const { Cell::new(Theme::System) });
+    // As `narrow` in app.slint: there the page of a device reaches to the left edge.
+    let is_narrow = |window: &Window| {
+        let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+        size.width <= 740.0
+    };
+    // Connecting and slate are dark in both looks.
+    let on_dark = match app.get_page() {
+        Page::Pair => true,
+        Page::Side if app.get_right().tone == Tone::Slate => {
+            app.window().with_winit_window(is_narrow) == Some(true)
+        }
+        _ => false,
+    };
+    let theme = if on_dark {
+        Theme::Dark
+    } else {
+        app.global::<Look>().get_theme()
+    };
+    if LOOK.get() == theme {
         return;
     }
     let look = match theme {
@@ -62,6 +83,7 @@ pub fn look(app: &App, theme: Theme) {
     app.window().with_winit_window(|window| {
         if let Some(bar) = view(window).and_then(NSView::window).and_then(Bar::of) {
             bar.bar.setAppearance(look.as_deref());
+            LOOK.set(theme);
         }
     });
 }
