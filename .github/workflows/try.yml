@@ -1,0 +1,25 @@
+on: push
+permissions:
+  contents: read
+jobs:
+  try:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - { os: macos-26-intel, v: now }
+          - { os: macos-26, v: now }
+          - { os: macos-26-intel, v: before }
+          - { os: macos-26-intel, v: locked-now }
+          - { os: macos-26, v: before }
+          - { os: macos-15-intel, v: now }
+          - { os: macos-15, v: now }
+          - { os: macos-26-intel, v: locked-before }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/rust
+      - run: scripts/fetch.sh
+      - run: bash trial2.sh ${{ matrix.v }}
