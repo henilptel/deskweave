@@ -2,3 +2,5 @@
 (allow mach-lookup
   (global-name "com.apple.replayd")
   (global-name "com.apple.tccd.system"))
+; Whose the console is: of the person at the screen, or of the login window.
+(allow file-read-metadata (literal "/dev/console"))

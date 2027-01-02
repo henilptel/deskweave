@@ -1074,9 +1074,13 @@ fn a_dark_display_hides_all_until_it_is_lit() {
 }
 
 fn lock() {
+    login("SACLockScreenImmediate");
+}
+
+fn login(does: &str) {
     let login = "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
-    let lock = format!("import ctypes; ctypes.CDLL('{login}').SACLockScreenImmediate()");
-    let asked = Command::new("python3").args(["-c", &lock]).status();
+    let does = format!("import ctypes; ctypes.CDLL('{login}').{does}()");
+    let asked = Command::new("python3").args(["-c", &does]).status();
     assert!(asked.expect("python3").success());
 }
 
@@ -1118,6 +1122,34 @@ fn what_the_look_costs() {
     }
     let (took, used) = (begin.elapsed() / 1000, (used() - before) / 1000);
     println!("a look takes {took:?}, {used:?} of it of our own processor time");
+}
+
+/// The very last one, with `DESKWEAVE_TEST_SWITCH=macos`: afterwards the login window is there. This Mac may be locked already.
+#[test]
+fn at_the_login_window_nothing_begins() {
+    if std::env::var("DESKWEAVE_TEST_SWITCH").as_deref() != Ok("macos") {
+        println!("the login window: skipped (requires DESKWEAVE_TEST_SWITCH=macos)");
+        return;
+    }
+    let switch = || login("SACSwitchToLoginWindow");
+    if front() == Front::Here {
+        let (end, took) = ends(ms(5000), switch);
+        println!("{end:?} after {took:?}");
+    } else {
+        switch();
+    }
+    let begin = Instant::now();
+    while front() != Front::Away {
+        assert!(begin.elapsed() < ms(1000), "{:?}", front());
+        sleep(ms(20));
+    }
+    println!("away {:?} later", begin.elapsed());
+    while begin.elapsed() < ms(10_000) {
+        assert_eq!(front(), Front::Away);
+        let is = open().err();
+        assert!(matches!(is, Some(NotOpen::Locked)), "{is:?}");
+        sleep(ms(50));
+    }
 }
 
 /// Alone, with `DESKWEAVE_TEST_PERMISSION=macos`: afterwards no program of this machine may film.

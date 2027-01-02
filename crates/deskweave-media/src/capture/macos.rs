@@ -15,6 +15,7 @@
 //! here.
 
 use std::ffi::{CStr, c_char, c_int};
+use std::os::unix::fs::MetadataExt;
 use std::slice;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -103,7 +104,7 @@ fn front() -> Front {
         value.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool)
     };
     let locked = session.get(&CFString::from_static_str("CGSSessionScreenIsLocked"));
-    if says("kCGSSessionOnConsoleKey") != Some(true) {
+    if says("kCGSSessionOnConsoleKey") != Some(true) || !has_console() {
         Front::Away
     } else if is_dark {
         Front::Dark
@@ -112,6 +113,13 @@ fn front() -> Front {
     } else {
         Front::Here
     }
+}
+
+/// The console belongs to whoever is at the screen, and to the system while the login window is there.
+fn has_console() -> bool {
+    // SAFETY: takes nothing and cannot fail.
+    let me = unsafe { libc::getuid() };
+    std::fs::metadata("/dev/console").is_ok_and(|console| console.uid() == me)
 }
 
 /// macOS says something only while it is locked. In a form that is not known it counts, too.

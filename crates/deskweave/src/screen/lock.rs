@@ -34,6 +34,7 @@ fn is_locked() -> bool {
     crate::mac_session::Session::current().is_some_and(|session| {
         session.is("CGSSessionScreenIsLocked") == Some(true)
             || session.is("kCGSSessionOnConsoleKey") == Some(false)
+            || !crate::mac_session::has_console()
     })
 }
 
