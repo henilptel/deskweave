@@ -1,0 +1,29 @@
+on: push
+permissions:
+  contents: read
+jobs:
+  windows:
+    strategy: { fail-fast: false, max-parallel: 2, matrix: { os: [windows-2025, windows-11-arm] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      DESKWEAVED: ${{ github.workspace }}\target\drawn\deskweaved.exe
+      WINDOWS_FEATURES: mdns,notifications,icon,files,clipboard,kvm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain || rustup show active-toolchain
+      - run: cargo build -p deskweave --profile drawn --locked --no-default-features --features $env:WINDOWS_FEATURES
+      # The first start of a rented Windows 11 asks two things, over everything else.
+      - run: |
+          reg add HKLM\SOFTWARE\Policies\Microsoft\Windows\OOBE /v DisablePrivacyExperience /t REG_DWORD /d 1 /f
+          if ('${{ matrix.os }}' -eq 'windows-11-arm') {
+            Get-Process UserOOBEBroker, WWAHost, CloudExperienceHost*, explorer -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep 20
+          }
+          (New-Object -ComObject Shell.Application).MinimizeAll()
+          Start-Sleep 3
+      - shell: bash
+        run: bash trial3.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: "pics-${{ matrix.os }}", path: pics, retention-days: 3 }
