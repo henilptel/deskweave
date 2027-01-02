@@ -38,8 +38,8 @@ thread_local! {
     static SIZE: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     /// What is asked for now is the size of the picture.
     static OF_PICTURE: Cell<bool> = const { Cell::new(false) };
-    /// The colour behind them, and whether their signs are light.
-    static LOOK: Cell<(u32, bool)> = const { Cell::new((DWMWA_COLOR_DEFAULT, false)) };
+    /// The colour behind them: blue, green, red.
+    static GROUND: Cell<u32> = const { Cell::new(DWMWA_COLOR_DEFAULT) };
 }
 
 /// Call it before the app is shown. `None` if Windows refuses a part of it. Then it has no buttons there.
@@ -108,8 +108,7 @@ pub fn of_picture<T>(sets: impl FnOnce() -> T) -> T {
 /// Another page, look or question: the buttons stand on the same ground as what is beside them.
 pub fn tint(app: &App, window: HWND) {
     let look = app.global::<Look>();
-    let page = app.get_page();
-    let mut ground = match page {
+    let mut ground = match app.get_page() {
         Page::Pair => Color::from_rgb_u8(0x1c, 0x21, 0x26), // `Dark.ground`
         Page::Side => look.invoke_ink(app.get_right().tone).surface,
         Page::Map => look.get_plain().surface,
@@ -118,11 +117,8 @@ pub fn tint(app: &App, window: HWND) {
         ground = under(look.get_behind(), ground);
     }
     let [red, green, blue] = [ground.red(), ground.green(), ground.blue()].map(u32::from);
-    let now = (
-        blue << 16 | green << 8 | red,
-        page == Page::Pair || look.get_dark(),
-    );
-    if LOOK.replace(now) != now {
+    let now = blue << 16 | green << 8 | red;
+    if GROUND.replace(now) != now {
         paint(window);
     }
 }
@@ -144,7 +140,7 @@ fn paint(window: HWND) {
     if HOLE.get().is_invalid() {
         return;
     }
-    let (mut ground, is_dark) = LOOK.get();
+    let mut ground = GROUND.get();
     let mut contrast = HIGHCONTRASTW {
         cbSize: size_of::<HIGHCONTRASTW>() as u32,
         ..HIGHCONTRASTW::default()
@@ -161,6 +157,9 @@ fn paint(window: HWND) {
     if asked.is_ok() && contrast.dwFlags.contains(HCF_HIGHCONTRASTON) {
         ground = DWMWA_COLOR_DEFAULT;
     } else {
+        // Their signs are white or black. A grey of 118 is where both can be seen equally well.
+        let [red, green, blue, _] = ground.to_le_bytes().map(u32::from);
+        let is_dark = red * 299 + green * 587 + blue * 114 < 118_000;
         set(DWMWA_USE_IMMERSIVE_DARK_MODE, is_dark.into());
     }
     set(DWMWA_CAPTION_COLOR, ground);
