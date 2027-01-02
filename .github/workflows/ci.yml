@@ -511,8 +511,9 @@ jobs:
             sleep 2
           done
           exit 1
-      # It locks this Mac, and nothing unlocks it again.
+      # It locks this Mac, and nothing unlocks it again. The one after it leads to the login window.
       - run: DESKWEAVE_TEST_LOCK=macos cargo test -p deskweave-media --test session --locked when_macos_locks -- --nocapture
+      - run: DESKWEAVE_TEST_SWITCH=macos cargo test -p deskweave-media --lib --locked at_the_login_window -- --nocapture
       - name: Build what a release would have, for both kinds of Mac, and look at the size
         run: |
           rustup target add aarch64-apple-darwin

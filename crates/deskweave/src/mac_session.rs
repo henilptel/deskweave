@@ -54,3 +54,12 @@ impl Session {
         self.0.find(key)?.downcast::<CFNumber>()?.to_i64()
     }
 }
+
+/// The console belongs to whoever is at the screen, and to the system while the login window is there.
+#[cfg(feature = "screen")]
+pub fn has_console() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: takes nothing and cannot fail.
+    let me = unsafe { libc::getuid() };
+    std::fs::metadata("/dev/console").is_ok_and(|console| console.uid() == me)
+}
