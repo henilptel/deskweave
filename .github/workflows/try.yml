@@ -1,0 +1,18 @@
+on: push
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/rust
+      - run: cargo build -p deskweave --profile drawn --locked
+      - run: python3 pics.py mac && mkdir pics && cargo test -p deskweave-ui --profile drawn --locked --bin deskweave-ui an_app_on_a_mac -- --nocapture
+        env:
+          DESKWEAVED: ${{ github.workspace }}/target/drawn/deskweaved
+          TRY: ${{ github.workspace }}/pics
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: pics-mac, path: pics, retention-days: 3 }
